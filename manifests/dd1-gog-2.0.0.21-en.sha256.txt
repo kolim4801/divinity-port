@@ -1,0 +1,2 @@
+# GOG intake, verified 2026-12-26; SHA-256, bytes, relative path.
+6d5f886bcecb4560a9698f171a41e1845ab93eecadb8fdf22748151ec6caea6a  1803983792  setup_divine_divinity_2.0.0.21.exe

@@ -1,0 +1,11 @@
+build/
+build-*/
+dist/
+Testing/
+notes-private/
+*.o
+*.a
+*.ali
+b__*
+.cache/
+.DS_Store

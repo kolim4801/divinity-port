@@ -1,0 +1,3 @@
+# GOG intake, verified 2026-12-26; SHA-256, bytes, relative path.
+fec45fd0367cd8b74adba2bb3a7b501df0385b02b6f1b3c4a726575ed63a71bb  1619392  setup_beyond_divinity_1.4.9_(23028).exe
+31851589d2ac2418aabcacf26ba3afc532f0a1c8f71b3324db61cf5cb241d5e6  1175470864  setup_beyond_divinity_1.4.9_(23028)-1.bin
