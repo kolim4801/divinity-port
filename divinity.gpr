@@ -1,0 +1,52 @@
+library project Divinity is
+   type Mode_Kind is ("verification", "release");
+   type Arch_Kind is ("x86_64", "aarch64", "win64", "macos_arm64");
+
+   Mode : Mode_Kind := external ("MODE", "verification");
+   Arch : Arch_Kind := external ("ARCH", "x86_64");
+   Ada_Out := external ("ADA_OUT", "build/ada/" & Arch & "/" & Mode);
+
+   case Arch is
+      when "aarch64" =>
+         for Target use "aarch64-linux-gnu";
+      when "win64" =>
+         for Target use "x86_64-w64-mingw32";
+      when "x86_64" | "macos_arm64" =>
+         null;
+   end case;
+
+   for Languages use ("Ada");
+   for Create_Missing_Dirs use "True";
+   for Source_Dirs use ("src_ada", "src_ada/core", "src_ada/rules",
+                        "src_ada/osiris", "src_ada/quest", "src_ada/campaign",
+                        "src_ada/coop", "src_ada/legacy", "src_ada/replay");
+   for Object_Dir use Ada_Out & "/obj";
+   for Library_Dir use Ada_Out & "/lib";
+   for Library_Name use "divinity_core";
+   for Library_Kind use "static";
+   for Library_Auto_Init use "false";
+   for Library_Interface use ("Divinity", "Divinity.FFI", "Divinity.Core",
+                              "Divinity.Rules", "Divinity.Osiris",
+                              "Divinity.Quest", "Divinity.Campaign",
+                              "Divinity.Coop", "Divinity.Legacy",
+                              "Divinity.Replay", "Divinity.Rifts",
+                              "Divinity.Randomizer", "Divinity.QoL");
+
+   Common_Ada_Switches := ("-gnat2022", "-gnata", "-gnato", "-gnatwa", "-gnatwe",
+                           "-gnatec=gnat.adc");
+
+   package Compiler is
+      case Mode is
+         when "verification" =>
+            for Default_Switches ("Ada") use
+              Common_Ada_Switches & ("-gnatVa", "-fstack-check", "-O1", "-g");
+         when "release" =>
+            for Default_Switches ("Ada") use
+              Common_Ada_Switches & ("-O2", "-ffunction-sections", "-fdata-sections");
+      end case;
+   end Compiler;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-n", "-Ldivinity_");
+   end Binder;
+end Divinity;
