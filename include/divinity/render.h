@@ -200,6 +200,7 @@ typedef struct {
     uint64_t current_tick;
     uint64_t prev_tick;
     uint32_t last_door_mask;
+    div_render_profile_t last_profile;
     bool initialized;
 } div_renderer_t;
 
@@ -232,6 +233,7 @@ div_status_t div_upscale_cache_step_upgrade(div_upscale_cache_t *cache);
 /* Samples use packed 0xRRGGBBAA colors. */
 uint32_t div_water_sample_classic(float x, float y, float anim_time);
 uint32_t div_water_sample_hd2d(float x, float y, const div_weather_state_t *weather);
+/* Composites water and reflections from fb using the interpolated, resolution-scaled camera. */
 void div_water_apply_reflection_pass(const div_renderer_t *renderer, div_framebuffer_t *fb);
 
 uint64_t div_render_hash_fnv1a64(const uint8_t *data, size_t size);
