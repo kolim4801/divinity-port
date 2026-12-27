@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <sys/stat.h>
 #endif
 
 #define PATH_CAP 4096u
@@ -130,14 +131,47 @@ static int compare_entry_names(const void *a, const void *b)
 typedef struct { int v[4]; } dialog_ref_t;
 typedef struct { dialog_ref_t id, target; int kind, index; bool has_id, has_target; } dialog_node_t;
 
-static void scan_bd_dialog(div_story_runtime_t *rt, const char *path, const char *name)
+static bool size_mul_ok(size_t a, size_t b, size_t *out)
+{
+    if (b != 0u && a > SIZE_MAX / b) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool grow_quests(div_story_runtime_t *rt)
+{
+    if (rt->all_quest_count < rt->all_quest_cap) return true;
+    if (rt->all_quest_cap > UINT32_MAX / 2u) return false;
+    uint32_t next = rt->all_quest_cap ? rt->all_quest_cap * 2u : 16u;
+    size_t bytes = 0;
+    if (!size_mul_ok((size_t)next, sizeof *rt->all_quests, &bytes)) return false;
+    div_story_quest_t *p = realloc(rt->all_quests, bytes);
+    if (!p) return false;
+    rt->all_quests = p; rt->all_quest_cap = next;
+    return true;
+}
+
+static bool grow_bd_dialogs(div_story_runtime_t *rt)
+{
+    if (rt->all_bd_dialog_count < rt->all_bd_dialog_cap) return true;
+    if (rt->all_bd_dialog_cap > UINT32_MAX / 2u) return false;
+    uint32_t next = rt->all_bd_dialog_cap ? rt->all_bd_dialog_cap * 2u : 16u;
+    size_t bytes = 0;
+    if (!size_mul_ok((size_t)next, sizeof *rt->all_bd_dialogs, &bytes)) return false;
+    div_story_bd_dialog_t *p = realloc(rt->all_bd_dialogs, bytes);
+    if (!p) return false;
+    rt->all_bd_dialogs = p; rt->all_bd_dialog_cap = next;
+    return true;
+}
+
+static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, const char *name, bool populate_preview)
 {
     char file[PATH_CAP];
     int n = snprintf(file, sizeof file, "%s/%s", path, name);
-    if (n < 0 || (size_t)n >= sizeof file) return;
+    if (n < 0 || (size_t)n >= sizeof file) return DIV_OK;
     size_t len;
     uint8_t *buf = read_file(file, &len);
-    if (!buf) return;
+    if (!buf) return DIV_OK;
     div_story_bd_dialog_t dlg = {0};
     copy_text(dlg.speaker, sizeof dlg.speaker, name);
     char *dot = strrchr(dlg.speaker, '.');
@@ -188,6 +222,7 @@ static void scan_bd_dialog(div_story_runtime_t *rt, const char *path, const char
         }
     }
     free(buf);
+    if (n < 4) return DIV_OK;
     memcpy(file + n - 4, ".gsm", 5);
     buf = read_file(file, &len);
     if (buf) {
@@ -230,49 +265,87 @@ if (dlg.hero_choices[i][0]) {
     }
     dlg.hero_reply_stage[h] = reply; ++dlg.hero_choice_count;
 }
-    if (rt->bd_dialog_count < 8u) rt->bd_dialogs[rt->bd_dialog_count++] = dlg;
-    else if (dlg.npc_line_count && dlg.hero_choice_count)
+    if (!grow_bd_dialogs(rt)) return DIV_ERR_INTERNAL;
+    rt->all_bd_dialogs[rt->all_bd_dialog_count++] = dlg;
+    ++rt->dialog_id_count;
+    if (populate_preview && rt->bd_dialog_count < 8u) rt->bd_dialogs[rt->bd_dialog_count++] = dlg;
+    else if (populate_preview && dlg.npc_line_count && dlg.hero_choice_count)
         for (uint32_t i = 0; i < 8u; ++i) if (!rt->bd_dialogs[i].hero_choice_count) { rt->bd_dialogs[i] = dlg; break; }
+    return DIV_OK;
 }
 
-static uint32_t unique_quest_id(const div_story_runtime_t *rt, uint32_t preferred)
+static bool quest_id_used(const div_story_runtime_t *rt, uint32_t id)
 {
-    uint32_t id = preferred ? preferred : 1u;
-    for (;;) {
-        bool used = false;
-        for (uint32_t i = 0; i < rt->quest_count; ++i)
-            if (rt->quests[i].id == id) { used = true; break; }
-        if (!used) return id;
-        if (preferred) { preferred = 0; id = 1u; }
-        else ++id;
+    for (uint32_t i = 0; i < rt->quest_count; ++i)
+        if (rt->quests[i].id == id) return true;
+    for (uint32_t i = 0; i < rt->all_quest_count; ++i)
+        if (rt->all_quests[i].id == id) return true;
+    return false;
+}
+
+static uint32_t unique_quest_id(div_story_runtime_t *rt, uint32_t preferred)
+{
+    if (preferred != 0u && !quest_id_used(rt, preferred)) return preferred;
+    uint32_t id = rt->next_quest_id ? rt->next_quest_id : 1u;
+    uint32_t start = id;
+    while (quest_id_used(rt, id)) {
+        id = (id == UINT32_MAX) ? 1u : (id + 1u);
+        if (id == start) return 0u;
     }
+    rt->next_quest_id = (id == UINT32_MAX) ? 1u : (id + 1u);
+    return id;
 }
 
-static void scan_dir(div_story_runtime_t *rt, const char *root, const char *rel, bool quests)
+static bool classify_scan_entry(const char *child_path, bool *out_is_dir)
 {
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(child_path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return false;
+    *out_is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return !*out_is_dir || (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+#else
+    struct stat lst, st;
+    if (lstat(child_path, &lst) != 0) return false;
+    if (S_ISLNK(lst.st_mode)) {
+        *out_is_dir = false;
+        return stat(child_path, &st) == 0 && S_ISREG(st.st_mode);
+    }
+    *out_is_dir = S_ISDIR(lst.st_mode);
+    return *out_is_dir || S_ISREG(lst.st_mode);
+#endif
+}
+
+static div_status_t scan_dir_recursive(div_story_runtime_t *rt, const char *root, const char *rel, bool quests, bool populate_preview, const char *skip_subdir, unsigned depth)
+{
+    div_status_t status = DIV_OK;
     char path[PATH_CAP];
-    if (!resolve(path, root, rel)) return;
+    if (depth > 6u || !resolve(path, root, rel)) return DIV_OK;
     char **names = NULL;
     size_t count = 0, capacity = 0;
     bool collected = true;
 #ifdef _WIN32
     char pattern[PATH_CAP];
     int pattern_len = snprintf(pattern, sizeof(pattern), "%s\\*", path);
-    if (pattern_len < 0 || (size_t)pattern_len >= sizeof(pattern)) return;
+    if (pattern_len < 0 || (size_t)pattern_len >= sizeof(pattern)) return DIV_OK;
     WIN32_FIND_DATAA entry;
     HANDLE dir = FindFirstFileA(pattern, &entry);
-    if (dir == INVALID_HANDLE_VALUE) return;
+    if (dir == INVALID_HANDLE_VALUE) return DIV_OK;
     do {
-        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         const char *entry_name = entry.cFileName;
 #else
     DIR *dir = opendir(path);
-    if (!dir) return;
+    if (!dir) return DIV_OK;
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
         const char *entry_name = entry->d_name;
 #endif
-        if (!suffix(entry_name, quests ? ".qst" : ".dlg")) continue;
+        if (strcmp(entry_name, ".") == 0 || strcmp(entry_name, "..") == 0) continue;
+        char child_path[PATH_CAP];
+        int child_len = snprintf(child_path, sizeof child_path, "%s/%s", path, entry_name);
+        if (child_len < 0 || (size_t)child_len >= sizeof child_path) continue;
+        bool is_dir;
+        if (!classify_scan_entry(child_path, &is_dir)) continue;
+        if (!is_dir && !suffix(entry_name, quests ? ".qst" : ".dlg")) continue;
         if (count == capacity) {
             if (capacity > SIZE_MAX / sizeof *names / 2) {
                 collected = false;
@@ -301,20 +374,32 @@ static void scan_dir(div_story_runtime_t *rt, const char *root, const char *rel,
     }
     closedir(dir);
 #endif
-    if (!collected) goto done;
+    if (!collected) { status = DIV_ERR_INTERNAL; goto done; }
     if (count > 1) qsort(names, count, sizeof *names, compare_entry_names);
     for (size_t i = 0; i < count; ++i) {
         const char *entry_name = names[i];
+        char child_rel[PATH_CAP], child_path[PATH_CAP];
+        int rn = snprintf(child_rel, sizeof child_rel, "%s/%s", rel, entry_name);
+        int pn = snprintf(child_path, sizeof child_path, "%s/%s", path, entry_name);
+        if (rn < 0 || (size_t)rn >= sizeof child_rel || pn < 0 || (size_t)pn >= sizeof child_path) continue;
+        bool is_dir;
+        if (!classify_scan_entry(child_path, &is_dir)) continue;
+        if (is_dir) {
+            if (depth == 0u && skip_subdir && strlen(entry_name) == strlen(skip_subdir) && suffix(entry_name, skip_subdir)) continue;
+            div_status_t st = scan_dir_recursive(rt, root, child_rel, quests, populate_preview, NULL, depth + 1u);
+            if (st != DIV_OK) { status = st; goto done; }
+            continue;
+        }
         if (!quests) {
-            scan_bd_dialog(rt, path, entry_name);
-            ++rt->dialog_id_count;
-            if (rt->npc_dlg_count < 8u) {
+            div_status_t st = scan_bd_dialog(rt, path, entry_name, populate_preview);
+            if (st != DIV_OK) { status = st; goto done; }
+            if (populate_preview && rt->npc_dlg_count < 8u) {
                 char *name = rt->npc_dlg_names[rt->npc_dlg_count++];
                 copy_text(name, 64u, entry_name);
                 char *dot = strrchr(name, '.');
                 if (dot) *dot = '\0';
             }
-        } else if (rt->quest_count < 12u) {
+        } else {
             char file[PATH_CAP];
             int n = snprintf(file, sizeof(file), "%s/%s", path, entry_name);
             if (n < 0 || (size_t)n >= sizeof(file)) continue;
@@ -323,7 +408,8 @@ static void scan_dir(div_story_runtime_t *rt, const char *root, const char *rel,
             div_qst_quest_t q;
             if (div_qst_parse((const char *)buf, len, &q) == DIV_OK) {
                 uint32_t id = unique_quest_id(rt, q.has_id ? q.quest_id : 0u);
-                div_story_quest_t *dst = &rt->quests[rt->quest_count++];
+                div_story_quest_t quest = {0};
+                div_story_quest_t *dst = &quest;
                 dst->id = id;
                 char title[PATH_CAP];
                 clean_quest_name(title, sizeof(title), q.name);
@@ -338,6 +424,9 @@ static void scan_dir(div_story_runtime_t *rt, const char *root, const char *rel,
                 copy_text(dst->description, sizeof(dst->description), q.description);
                 copy_text(dst->reward, sizeof(dst->reward), q.reward);
                 dst->morality = q.deed_morality; dst->state = DIV_QUEST_ACTIVE;
+                if (!grow_quests(rt)) { free(buf); status = DIV_ERR_INTERNAL; goto done; }
+                if (populate_preview && rt->quest_count < 12u) rt->quests[rt->quest_count++] = quest;
+                rt->all_quests[rt->all_quest_count++] = quest;
             }
             free(buf);
         }
@@ -345,12 +434,15 @@ static void scan_dir(div_story_runtime_t *rt, const char *root, const char *rel,
 done:
     for (size_t i = 0; i < count; ++i) free(names[i]);
     free(names);
+    return status;
 }
 
+/* Caller must pass uninitialized/zeroed *rt; call div_story_runtime_free() before reusing. */
 div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_dir, bool is_bd)
 {
     if (!rt) return DIV_ERR_INVALID;
     memset(rt, 0, sizeof(*rt));
+    rt->next_quest_id = 1u;
     div_ada_osiris_reset(); div_ada_quest_reset();
     for (uint32_t i = 1; i <= 4u; ++i) (void)div_ada_osiris_register_goal(i, 0);
     (void)div_ada_osiris_register_rule(1, 10, DIV_OSIRIS_ACT_ASSERT_FACT, 11, 0, 0);
@@ -372,12 +464,35 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
                         free(strings);
                     }
                 }
-            } else if (div_story000_parse(buf, len, &info, NULL, 0) == DIV_OK) rt->osiris_string_count = info.section_word1;
+            } else {
+                div_osiris_compiled_story_t cs = {0};
+                if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
+                    rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
+                    rt->osiris_string_count = cs.info.section_word1;
+                    for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i)
+                        (void)div_ada_osiris_assert_fact(1000u + i, cs.funcs[i].arity, cs.funcs[i].tail_count);
+                    div_story000_compiled_free(&cs);
+                } else if (div_story000_parse(buf, len, &info, NULL, 0) == DIV_OK) rt->osiris_string_count = info.section_word1;
+            }
             free(buf);
         }
         if (!is_bd) {
             buf = load(data_dir, "localizations/english/dialogids.dat", &len);
-            if (buf) { if (len >= 8u && le32(buf + 4) <= (len - 8u) / 16u) rt->dialog_id_count = le32(buf + 4); free(buf); }
+            bool ids_ok = buf && div_dd1_dialog_ids_parse(buf, len, &rt->dd1_ids) == DIV_OK;
+            free(buf);
+            buf = load(data_dir, "localizations/english/dialogtxt.dat", &len);
+            bool txt_ok = buf && div_dd1_dialog_txt_parse(buf, len, &rt->dd1_txt) == DIV_OK;
+            free(buf);
+            buf = load(data_dir, "localizations/english/dialogs.div", &len);
+            bool div_ok = buf && div_dd1_dialogs_div_parse(buf, len, &rt->dd1_div) == DIV_OK;
+            free(buf);
+            if (ids_ok) rt->dialog_id_count = rt->dd1_ids.dialog_count;
+            if (ids_ok && txt_ok && div_ok) {
+                rt->has_dd1_dialogs = true;
+            } else {
+                div_dd1_dialog_ids_free(&rt->dd1_ids); div_dd1_dialog_txt_free(&rt->dd1_txt);
+                div_dd1_dialogs_div_free(&rt->dd1_div);
+            }
             buf = load(data_dir, "localizations/english/hints.txt", &len);
             if (buf) {
                 size_t pos = 0;
@@ -395,8 +510,30 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
             }
         }
         else {
-            scan_dir(rt, data_dir, "Acts/Act1/Quests", true);
-            scan_dir(rt, data_dir, "Acts/Act1/Dialogs/01 Torture Level", false);
+            buf = load(data_dir, "savegames/BD_ACT1_START/story.000", &len);
+            if (buf) {
+                div_osiris_compiled_story_t cs = {0};
+                if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
+                    rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
+                    for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i)
+                        (void)div_ada_osiris_assert_fact(1000u + i, cs.funcs[i].arity, cs.funcs[i].tail_count);
+                    div_story000_compiled_free(&cs);
+                }
+                free(buf);
+            }
+            for (unsigned act = 1; act <= 5u; ++act) {
+                char rel[64];
+                (void)snprintf(rel, sizeof rel, "Acts/Act%u/Quests", act);
+                div_status_t st = scan_dir_recursive(rt, data_dir, rel, true, act == 1u, NULL, 0);
+                if (st != DIV_OK) { div_story_runtime_free(rt); return st; }
+                if (act == 1u) {
+                    st = scan_dir_recursive(rt, data_dir, "Acts/Act1/Dialogs/01 Torture Level", false, true, NULL, 0);
+                    if (st != DIV_OK) { div_story_runtime_free(rt); return st; }
+                }
+                (void)snprintf(rel, sizeof rel, "Acts/Act%u/Dialogs", act);
+                st = scan_dir_recursive(rt, data_dir, rel, false, act == 1u && rt->bd_dialog_count == 0u, act == 1u ? "01 Torture Level" : NULL, 0);
+                if (st != DIV_OK) { div_story_runtime_free(rt); return st; }
+            }
         }
     }
     static const char *const dd[] = { "Aleroth Tavern Rumors", "Clear the South Road", "Speak with the Elder Healer", "Recover the Supply Chest" };
@@ -422,15 +559,172 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
     return DIV_OK;
 }
 
+void div_story_runtime_set_dd1_flag(div_story_runtime_t *rt, uint32_t flag_id, bool value)
+{
+    if (!rt || flag_id >= 2048u) return;
+    uint64_t mask = UINT64_C(1) << (flag_id % 64u);
+    if (value) rt->dd1_flags[flag_id / 64u] |= mask;
+    else rt->dd1_flags[flag_id / 64u] &= ~mask;
+}
+
+bool div_story_runtime_get_dd1_flag(const div_story_runtime_t *rt, uint32_t flag_id)
+{
+    return rt && flag_id < 2048u && (rt->dd1_flags[flag_id / 64u] & (UINT64_C(1) << (flag_id % 64u))) != 0;
+}
+
+static bool dd1_read_text(const div_dd1_dialog_txt_t *txt, uint32_t gidx, char *out, size_t cap)
+{
+    if (!txt || !out || cap == 0u) return false;
+    out[0] = '\0';
+    if (gidx >= txt->count || !txt->pool) return false;
+    const div_dd1_dialog_txt_entry_t *e = &txt->entries[gidx];
+    if ((e->byte_length % 2u) != 0u ||
+        (size_t)e->byte_offset > txt->pool_size ||
+        (size_t)e->byte_length > txt->pool_size - (size_t)e->byte_offset) return false;
+    div_status_t st = div_dd1_dialog_txt_get(txt, gidx, out, cap);
+    return st == DIV_OK || (st == DIV_ERR_BOUNDS && out[0] != '\0');
+}
+
+static bool dd1_node_allowed(const div_story_runtime_t *rt, const div_dd1_dialog_node_t *node)
+{
+    div_dd1_u32_span_t span = node->cond_flags;
+    if (span.offset > rt->dd1_div.flag_pool_count || span.count > rt->dd1_div.flag_pool_count - span.offset) return false;
+    for (uint32_t i = 0; i < span.count; ++i)
+        if (!div_story_runtime_get_dd1_flag(rt, rt->dd1_div.flag_pool[span.offset + i])) return false;
+    return true;
+}
+
+static void dd1_node_apply_flags(div_story_runtime_t *rt, const div_dd1_dialog_node_t *node)
+{
+    div_dd1_u32_span_t spans[2] = {node->set_flags, node->clear_flags};
+    for (unsigned j = 0; j < 2; ++j)
+        if (spans[j].offset <= rt->dd1_div.flag_pool_count && spans[j].count <= rt->dd1_div.flag_pool_count - spans[j].offset)
+            for (uint32_t i = 0; i < spans[j].count; ++i)
+                div_story_runtime_set_dd1_flag(rt, rt->dd1_div.flag_pool[spans[j].offset + i], j == 0);
+}
+
+bool div_story_runtime_build_dd1_tree(div_story_runtime_t *rt, uint32_t dialog_id, uint32_t node_gidx, div_story_dialog_t *out_dlg)
+{
+    if (!out_dlg) return false;
+    memset(out_dlg, 0, sizeof *out_dlg);
+    if (!rt || !rt->has_dd1_dialogs) return false;
+    const div_dd1_dialog_tree_t *tree = NULL;
+    for (uint32_t i = 0; i < rt->dd1_div.dialog_count; ++i)
+        if (rt->dd1_div.dialogs[i].dialog_id == dialog_id) { tree = &rt->dd1_div.dialogs[i]; break; }
+    if (!tree || tree->node_offset > rt->dd1_div.node_count || tree->node_count == 0 ||
+        tree->node_count > rt->dd1_div.node_count - tree->node_offset) {
+        if (node_gidx == UINT32_MAX) { rt->current_dd1_open = false; rt->dd1_choice_page = 0u; }
+        return false;
+    }
+    const div_dd1_dialog_node_t *node = NULL;
+    bool is_current = false;
+    if (node_gidx != UINT32_MAX) {
+        if (!rt->current_dd1_open || rt->current_dd1_dialog_id != dialog_id ||
+            rt->current_dd1_node_gidx != node_gidx) return false;
+        is_current = true;
+        for (uint32_t i = 0; i < tree->node_count; ++i) {
+            const div_dd1_dialog_node_t *candidate = &rt->dd1_div.nodes[tree->node_offset + i];
+            if (candidate->global_index == node_gidx) { node = candidate; break; }
+        }
+    } else {
+        if (rt->current_dd1_open && rt->current_dd1_dialog_id == dialog_id) {
+            for (uint32_t i = 0; i < tree->node_count; ++i) {
+                const div_dd1_dialog_node_t *cur = &rt->dd1_div.nodes[tree->node_offset + i];
+                if (cur->global_index == rt->current_dd1_node_gidx && cur->is_root) {
+                    node = cur; is_current = true; break;
+                }
+            }
+        }
+        for (uint32_t i = 0; !node && i < tree->node_count; ++i) {
+            const div_dd1_dialog_node_t *candidate = &rt->dd1_div.nodes[tree->node_offset + i];
+            if (candidate->global_index != UINT32_MAX && candidate->is_root && dd1_node_allowed(rt, candidate)) { node = candidate; break; }
+        }
+    }
+    if (!node) {
+        if (node_gidx == UINT32_MAX) { rt->current_dd1_open = false; rt->dd1_choice_page = 0u; }
+        return false;
+    }
+    if (!is_current) {
+        rt->dd1_choice_page = 0u;
+        dd1_node_apply_flags(rt, node);
+        rt->current_dd1_open = true; rt->current_dd1_dialog_id = dialog_id; rt->current_dd1_node_gidx = node->global_index;
+    }
+    out_dlg->dialog_id = dialog_id; out_dlg->voice_cue_id = node->text_or_voice_id;
+    const char *name = div_dd1_dialog_ids_find_dialog(&rt->dd1_ids, dialog_id);
+    copy_text(out_dlg->speaker, sizeof out_dlg->speaker, name ? name : "NPC");
+    if (!dd1_read_text(&rt->dd1_txt, node->global_index, out_dlg->body, sizeof out_dlg->body) || !out_dlg->body[0])
+        copy_text(out_dlg->body, sizeof out_dlg->body, node->label[0] ? node->label : "...");
+    uint32_t eligible_count = 0, ordinal = 0, start = 0, page_count = 0, page = 0;
+    bool valid_links = node->link_offset <= rt->dd1_div.link_count && node->link_count <= rt->dd1_div.link_count - node->link_offset;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass == 1 && eligible_count > 5u) {
+            page_count = eligible_count / 4u + (eligible_count % 4u != 0u);
+            page = rt->dd1_choice_page % page_count;
+            start = page * 4u;
+        }
+        for (uint32_t i = 0; valid_links && i < node->link_count; ++i) {
+            const div_dd1_dialog_link_t *link = &rt->dd1_div.links[node->link_offset + i];
+            for (uint32_t j = 0; j < tree->node_count; ++j) {
+                const div_dd1_dialog_node_t *target = &rt->dd1_div.nodes[tree->node_offset + j];
+                if (target->tag != link->target_tag) continue;
+                if (target->global_index != UINT32_MAX && dd1_node_allowed(rt, target)) {
+                    if (pass == 0) ++eligible_count;
+                    else {
+                        if (eligible_count <= 5u || (ordinal >= start && ordinal - start < 4u)) {
+                            char choice_buf[128];
+                            bool txt_ok = dd1_read_text(&rt->dd1_txt, target->global_index, choice_buf, sizeof choice_buf);
+                            div_story_dialog_choice_t *c = &out_dlg->choices[out_dlg->choice_count++];
+                            c->effect = DIV_DLG_EFF_NEXT; c->dialog_id = dialog_id; c->node_gidx = target->global_index; c->is_dd1 = true;
+                            c->next_stage = target->global_index + 1u;
+                            copy_text(c->text, sizeof c->text, (txt_ok && choice_buf[0]) ? choice_buf : (target->label[0] ? target->label : "Continue"));
+                        }
+                        ++ordinal;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (eligible_count > 5u) {
+        div_story_dialog_choice_t *c = &out_dlg->choices[out_dlg->choice_count++];
+        copy_text(c->text, sizeof c->text, page + 1u < page_count ? "More options..." : "First options...");
+        c->effect = DIV_DLG_EFF_NEXT; c->is_dd1 = true; c->is_page_turn = true;
+        c->dialog_id = dialog_id; c->node_gidx = node->global_index;
+        c->next_stage = node->global_index < UINT32_MAX ? node->global_index + 1u : UINT32_MAX;
+        c->choice_page = (page + 1u) % page_count;
+    }
+    if (!out_dlg->choice_count) {
+        copy_text(out_dlg->choices[0].text, sizeof out_dlg->choices[0].text, "Farewell");
+        out_dlg->choices[0].effect = DIV_DLG_EFF_CLOSE; out_dlg->choices[0].is_dd1 = true;
+        out_dlg->choices[0].dialog_id = dialog_id; out_dlg->choices[0].node_gidx = node->global_index;
+        out_dlg->choice_count = 1;
+    }
+    return true;
+}
+
 static void choice(div_story_dialog_t *d, uint32_t i, const char *text, uint32_t fact, uint32_t quest, uint8_t effect)
 {
     copy_text(d->choices[i].text, sizeof(d->choices[i].text), text);
     d->choices[i].osiris_fact_id = fact; d->choices[i].quest_id = quest; d->choices[i].effect = effect;
 }
-void div_story_runtime_build_dialog(const div_story_runtime_t *rt, bool is_bd, uint32_t npc_index, uint32_t stage, div_story_dialog_t *d)
+void div_story_runtime_build_dialog(div_story_runtime_t *rt, bool is_bd, uint32_t npc_index, uint32_t stage, div_story_dialog_t *d)
 {
     if (!d) return;
     memset(d, 0, sizeof(*d)); d->choice_count = 3;
+    if (!is_bd && rt && rt->has_dd1_dialogs && rt->dd1_div.dialog_count > 0) {
+        uint32_t dialog_id = rt->dd1_div.dialogs[npc_index % rt->dd1_div.dialog_count].dialog_id;
+        uint32_t node_gidx = stage == 0u ? UINT32_MAX : stage - 1u;
+        if (div_story_runtime_build_dd1_tree(rt, dialog_id, node_gidx, d)) return;
+        rt->current_dd1_open = false; rt->dd1_choice_page = 0u;
+        const char *name = div_dd1_dialog_ids_find_dialog(&rt->dd1_ids, dialog_id);
+        d->dialog_id = dialog_id;
+        copy_text(d->speaker, sizeof d->speaker, name ? name : "NPC");
+        copy_text(d->body, sizeof d->body, "No dialogue available.");
+        choice(d, 0, "Farewell", 0, 0, DIV_DLG_EFF_CLOSE);
+        d->choice_count = 1;
+        return;
+    }
+    if (rt) { rt->current_dd1_open = false; rt->dd1_choice_page = 0u; }
     const char *body;
     if (is_bd) {
         copy_text(d->speaker, sizeof(d->speaker), rt && rt->npc_dlg_count ? rt->npc_dlg_names[0] : "Bound Spirit");
@@ -514,6 +808,8 @@ static bool complete(div_story_runtime_t *rt, uint32_t i)
 {
     if (i < rt->quest_count && rt->quests[i].state == DIV_QUEST_ACTIVE) {
         rt->quests[i].state = DIV_QUEST_COMPLETED; (void)div_ada_quest_complete(i + 1u);
+        for (uint32_t k = 0; k < rt->all_quest_count; ++k)
+            if (rt->all_quests[k].id == rt->quests[i].id) rt->all_quests[k].state = DIV_QUEST_COMPLETED;
         return true;
     }
     return false;
@@ -521,6 +817,46 @@ static bool complete(div_story_runtime_t *rt, uint32_t i)
 div_status_t div_story_runtime_choose(div_story_runtime_t *rt, const div_story_dialog_choice_t *c, char *out_msg, size_t cap)
 {
     if (!rt || !c || (!out_msg && cap)) return DIV_ERR_INVALID;
+    if (c->is_dd1) {
+        if (!rt->has_dd1_dialogs || !rt->current_dd1_open || rt->current_dd1_dialog_id != c->dialog_id) return DIV_ERR_INVALID;
+        const div_dd1_dialog_node_t *found = NULL, *cur = NULL;
+        for (uint32_t t = 0; t < rt->dd1_div.dialog_count; ++t) {
+            const div_dd1_dialog_tree_t *tree = &rt->dd1_div.dialogs[t];
+            if (tree->dialog_id != c->dialog_id) continue;
+            if (tree->node_offset > rt->dd1_div.node_count || tree->node_count > rt->dd1_div.node_count - tree->node_offset) break;
+            for (uint32_t n = 0; n < tree->node_count; ++n) {
+                const div_dd1_dialog_node_t *node = &rt->dd1_div.nodes[tree->node_offset + n];
+                if (node->global_index == c->node_gidx) found = node;
+                if (node->global_index == rt->current_dd1_node_gidx) cur = node;
+            }
+            break;
+        }
+        if (!found || !cur) return DIV_ERR_INVALID;
+        if (c->effect == DIV_DLG_EFF_CLOSE && !c->is_page_turn) {
+            if (c->node_gidx != rt->current_dd1_node_gidx) return DIV_ERR_INVALID;
+            rt->current_dd1_open = false; rt->dd1_choice_page = 0u;
+            if (cap) copy_text(out_msg, cap, "Farewell.");
+            return DIV_OK;
+        }
+        if (c->is_page_turn) {
+            if (c->effect != DIV_DLG_EFF_NEXT || rt->current_dd1_node_gidx != c->node_gidx) return DIV_ERR_INVALID;
+            rt->dd1_choice_page = c->choice_page;
+            if (cap) copy_text(out_msg, cap, "Showing more options.");
+            return DIV_OK;
+        }
+        if (c->effect != DIV_DLG_EFF_NEXT) return DIV_ERR_INVALID;
+        if (cur->link_offset > rt->dd1_div.link_count ||
+            cur->link_count > rt->dd1_div.link_count - cur->link_offset) return DIV_ERR_INVALID;
+        bool linked = false;
+        for (uint32_t k = 0; k < cur->link_count; ++k)
+            if (rt->dd1_div.links[cur->link_offset + k].target_tag == found->tag) { linked = true; break; }
+        if (!linked || found->global_index == UINT32_MAX || !dd1_node_allowed(rt, found)) return DIV_ERR_INVALID;
+        dd1_node_apply_flags(rt, found);
+        rt->dd1_choice_page = 0u;
+        rt->current_dd1_open = true; rt->current_dd1_dialog_id = c->dialog_id; rt->current_dd1_node_gidx = c->node_gidx;
+        if (cap) copy_text(out_msg, cap, "The conversation continues.");
+        return DIV_OK;
+    }
     if (c->osiris_fact_id) { (void)div_ada_osiris_assert_fact(c->osiris_fact_id, c->quest_id, c->effect); step(rt); }
     bool completed = false;
     if (c->effect == DIV_DLG_EFF_COMPLETE_QUEST && c->quest_id) {
@@ -553,5 +889,9 @@ uint32_t div_story_runtime_completed_count(const div_story_runtime_t *rt)
 }
 void div_story_runtime_free(div_story_runtime_t *rt)
 {
-    if (rt) { div_text_cmp_free(&rt->text_table); memset(rt, 0, sizeof(*rt)); }
+    if (rt) {
+        div_text_cmp_free(&rt->text_table); div_dd1_dialog_ids_free(&rt->dd1_ids);
+        div_dd1_dialog_txt_free(&rt->dd1_txt); div_dd1_dialogs_div_free(&rt->dd1_div);
+        free(rt->all_quests); free(rt->all_bd_dialogs); memset(rt, 0, sizeof(*rt));
+    }
 }
