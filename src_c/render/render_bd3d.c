@@ -1,0 +1,1014 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "divinity/bd3d.h"
+
+#include <float.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef div_bd_vec3_t vec3;
+enum { ROOT, PELVIS, SPINE, CHEST, HEAD, LS, RS, LA, RA, LL, RL, WEAPON, GUARD, CLOAK, JOINTS };
+
+static float clamp(float x, float lo, float hi) { return fminf(hi, fmaxf(lo, x)); }
+
+static vec3 sub(vec3 a, vec3 b) { return (vec3){a.x-b.x, a.y-b.y, a.z-b.z}; }
+
+static vec3 cross(vec3 a, vec3 b)
+{
+    return (vec3){a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
+}
+
+static vec3 unit(vec3 v)
+{
+    float length = sqrtf(v.x*v.x + v.y*v.y + v.z*v.z);
+    return length > 0 ? (vec3){v.x/length, v.y/length, v.z/length} : (vec3){0,1,0};
+}
+
+typedef struct { float x, y, z, width, depth; } ring_t;
+typedef struct { div_bd_mesh_t *mesh; float scale; bool full; } builder_t;
+enum { MAX_VERTICES = 4096, MAX_INDICES = 6144 };
+
+static void face(builder_t *b, const vec3 *points, const vec3 *normals,
+                 unsigned count, uint8_t joint, uint8_t blend, uint32_t color)
+{
+    div_bd_mesh_t *m = b->mesh;
+    vec3 n = cross(sub(points[1], points[0]), sub(points[2], points[0]));
+    if (n.x == 0 && n.y == 0 && n.z == 0) return;
+    n = unit(n);
+    if (m->vertex_count + count > MAX_VERTICES || m->index_count + 3*(count-2) > MAX_INDICES) {
+        b->full = true;
+        return;
+    }
+    uint32_t start = m->vertex_count;
+    static const float uv[][2] = {{0,0},{1,0},{1,1},{0,1}};
+    for (unsigned i = 0; i < count; ++i) {
+        vec3 p = points[i];
+        m->vertices[m->vertex_count++] = (div_bd_vertex_t){
+            .pos = {p.x*b->scale, p.y*b->scale, p.z*b->scale},
+            .normal = normals ? normals[i] : n, .u = uv[i][0], .v = uv[i][1],
+            .bone_indices = {joint, blend}, .bone_weights = {joint == blend ? 1 : .86f,
+                                                            joint == blend ? 0 : .14f},
+            .color_rgba = (color << 8) | 255
+        };
+    }
+    for (unsigned i = 1; i + 1 < count; ++i) {
+        m->indices[m->index_count++] = start;
+        m->indices[m->index_count++] = start + i;
+        m->indices[m->index_count++] = start + i + 1;
+    }
+}
+
+/* Beveled cross sections serve as plates, tapered limbs and offset blade segments. */
+static void loft(builder_t *b, ring_t lo, ring_t hi, uint8_t joint, uint8_t blend,
+                 uint32_t color, bool smooth)
+{
+    static const float corners[8][2] = {
+        {-.65f,-1},{.65f,-1},{1,-.65f},{1,.65f},{.65f,1},{-.65f,1},{-1,.65f},{-1,-.65f}
+    };
+    vec3 lower[8], upper[8], normal[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        float x = corners[i][0], z = corners[i][1];
+        lower[i] = (vec3){lo.x + lo.width*x, lo.y, lo.z + lo.depth*z};
+        upper[i] = (vec3){hi.x + hi.width*x, hi.y, hi.z + hi.depth*z};
+        normal[i] = unit((vec3){x, 0, z});
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned j = (i+1)%8;
+        if (hi.width == 0 && hi.depth == 0)
+            face(b, (vec3[]){lower[i],upper[i],lower[j]}, NULL, 3, joint, blend, color);
+        else if (lo.width == 0 && lo.depth == 0)
+            face(b, (vec3[]){lower[i],upper[i],upper[j]}, NULL, 3, joint, blend, color);
+        else
+            face(b, (vec3[]){lower[i],upper[i],upper[j],lower[j]},
+                 smooth ? (vec3[]){normal[i],normal[i],normal[j],normal[j]} : NULL,
+                 4, joint, blend, color);
+    }
+    for (unsigned i = 1; i < 7; ++i) {
+        face(b, (vec3[]){lower[0], lower[i], lower[i+1]}, NULL, 3, joint, blend, color);
+        face(b, (vec3[]){upper[0], upper[i+1], upper[i]}, NULL, 3, joint, blend, color);
+    }
+}
+
+static void plate(builder_t *b, float x, float y, float z, float w, float h, float d,
+                  uint8_t joint, uint32_t color)
+{
+    loft(b, (ring_t){x,y-h,z,w,d}, (ring_t){x,y+h,z,w,d}, joint, joint, color, false);
+}
+
+static void make_skeleton(div_bd_mesh_t *m, float scale, float shoulders)
+{
+    static const char *const names[JOINTS] = {
+        "root","pelvis","spine","chest","head","l_shoulder","r_shoulder","l_arm","r_arm",
+        "l_leg","r_leg","weapon","shield","cape"
+    };
+    static const int parent[JOINTS] = {-1,ROOT,PELVIS,SPINE,CHEST,CHEST,CHEST,LS,RS,
+                                       PELVIS,PELVIS,RA,LA,CHEST};
+    const vec3 pivots[JOINTS] = {
+        {0,0,0},{0,.83f,0},{0,1.02f,0},{0,1.30f,0},{0,1.59f,0},
+        {-shoulders,1.43f,0},{shoulders,1.43f,0},{-shoulders,1.19f,.04f},
+        {shoulders,1.19f,.04f},{-.16f,.86f,0},{.16f,.86f,0},
+        {shoulders+.11f,.99f,.25f},{-shoulders-.10f,1.04f,.25f},{0,1.41f,-.19f}
+    };
+    for (unsigned i = 0; i < JOINTS; ++i) {
+        div_bd_bone_t *bone = &m->bones[i];
+        vec3 p = pivots[i], d = i ? sub(p, pivots[parent[i]]) : p;
+        strcpy(bone->name, names[i]);
+        bone->parent_index = parent[i];
+        div_bd_mat4_translate(&bone->local_pose, d.x*scale, d.y*scale, d.z*scale);
+        div_bd_mat4_translate(&bone->world_pose, p.x*scale, p.y*scale, p.z*scale);
+        div_bd_mat4_translate(&bone->inv_bind, -p.x*scale, -p.y*scale, -p.z*scale);
+    }
+}
+
+static void build_body(builder_t *b, unsigned kind, float shoulder)
+{
+    static const uint32_t palette[][4] = {
+        {0x9caec0,0x354459,0xecc379,0x254d98}, {0x343448,0x1e1b28,0xff653e,0x44202f},
+        {0xb37839,0x59402d,0xf5c05c,0x765030}, {0xead8ac,0x806d55,0x734234,0x50342e},
+        {0xb4e3e1,0x352c4e,0x75fff9,0x605083}
+    };
+    const uint32_t *p = palette[kind];
+    bool knight = kind == DIV_BD_CHAR_DEATH_KNIGHT, imp = kind == DIV_BD_CHAR_IMP_RAIDER;
+    bool bones = kind == DIV_BD_CHAR_SKELETON_GUARD, mage = kind == DIV_BD_CHAR_BONE_MAGE;
+    bool armor = !imp && !bones && !mage;
+    float head_z = imp ? .18f : 0, arm = armor ? .12f : .07f;
+    loft(b, (ring_t){0,.77f,0,.24f,.15f}, (ring_t){0,1.04f,0,.20f,.14f},
+         PELVIS, SPINE, p[1], false);
+    loft(b, (ring_t){0,.98f,0,bones ? .08f : .20f,.14f},
+         (ring_t){0,1.46f,imp ? .11f : 0,bones ? .09f : shoulder,.19f},
+         CHEST, SPINE, mage ? p[1] : p[0], imp);
+    plate(b, 0,.94f,.03f,.25f,.047f,.17f,PELVIS,armor ? p[2] : p[1]);
+    loft(b, (ring_t){0,1.45f,head_z,.09f,.09f}, (ring_t){0,1.65f,head_z,.11f,.11f},
+         HEAD, CHEST, p[1], true);
+    loft(b, (ring_t){0,1.56f,head_z,.12f,.135f}, (ring_t){0,1.86f,head_z,.18f,.144f},
+         HEAD, HEAD, p[0], false);
+    loft(b, (ring_t){0,1.86f,head_z,.18f,.144f},
+         (ring_t){0,1.96f,head_z-.02f,.10f,.09f}, HEAD, HEAD, mage ? p[3] : p[0], false);
+    plate(b,0,1.76f,head_z+.13f,.138f,.043f,.025f,HEAD,p[1]);
+    for (int side = -1; side <= 1; side += 2) {
+        uint8_t s = side < 0 ? LS : RS, a = side < 0 ? LA : RA, l = side < 0 ? LL : RL;
+        float x = shoulder*side, foot = side*.16f;
+        plate(b,side*.075f,1.765f,head_z+.156f,.045f,.017f,.012f,HEAD,
+              (knight || mage || imp) ? p[2] : 0x161b22);
+        if (knight || imp)
+            loft(b, (ring_t){side*.15f,1.80f,head_z,.084f,.09f},
+                 (ring_t){side*(imp ? .42f : .30f),imp ? 2.00f : 2.18f,head_z-.04f,0,0},
+                 HEAD, HEAD, knight ? 0x706775 : p[2], false);
+        loft(b, (ring_t){x,1.22f,0,arm,.105f}, (ring_t){x,1.46f,0,arm,.112f},
+             s, CHEST, mage ? p[3] : p[0], imp);
+        loft(b, (ring_t){x+side*.11f,.98f,.22f,arm*.8f,.084f},
+             (ring_t){x,1.25f,.02f,arm,.102f}, a, s, armor ? p[1] : p[0], imp);
+        plate(b,x+side*.11f,.98f,.23f,.077f,.071f,.072f,a,p[0]);
+        if (armor || mage)
+            loft(b, (ring_t){x,1.33f,0,.19f,.16f},
+                 (ring_t){x+side*.06f,knight ? 1.73f : 1.53f,0,knight ? 0 : .13f,knight ? 0 : .12f},
+                 s, CHEST, knight ? p[0] : p[3], false);
+        if (kind == DIV_BD_CHAR_PALADIN)
+            plate(b,x,1.36f,.02f,.18f,.027f,.16f,s,p[2]);
+        if (!mage) {
+            float w = bones ? .057f : .109f;
+            loft(b,(ring_t){foot,.11f,.01f,w*.84f,w},
+                 (ring_t){foot,.50f,.04f,w,w},l,l,p[0],false);
+            loft(b,(ring_t){foot,.45f,.04f,w,w},
+                 (ring_t){foot,.88f,0,w*1.12f,w*1.14f},l,PELVIS,p[0],false);
+            plate(b,foot,.095f,.076f,w*1.12f,.095f,.155f,l,bones ? p[0] : p[1]);
+        }
+    }
+    if (armor || mage) {
+        for (int strip = -1; strip <= 1; ++strip) {
+            float end = mage ? .02f + .07f*abs(strip) : .24f + (knight ? .11f*(strip+1) : 0);
+            loft(b,(ring_t){strip*.21f,end,mage ? 0 : -.34f,.13f,mage ? .23f : .028f},
+                 (ring_t){strip*.12f,mage ? 1.08f : 1.43f,mage ? 0 : -.17f,.12f,
+                          mage ? .14f : .035f},CLOAK,mage ? PELVIS : CHEST,p[3],false);
+        }
+    }
+    if (kind == DIV_BD_CHAR_PALADIN)
+        loft(b,(ring_t){0,.48f,.16f,.12f,.024f},(ring_t){0,1.42f,.18f,.105f,.026f},
+             PELVIS,CHEST,p[3],false);
+    if (bones || knight) {
+        for (int rib = 0; rib < 4; ++rib)
+            plate(b,0,1.11f+rib*.09f,.12f,.15f+rib*.034f,bones ? .025f : .011f,
+                  bones ? .103f : .081f,CHEST,bones ? p[0] : p[2]);
+    }
+    if (imp) {
+        loft(b,(ring_t){0,.60f,-.54f,.05f,.046f},(ring_t){0,.92f,-.12f,.085f,.081f},
+             CLOAK,PELVIS,p[0],true);
+        loft(b,(ring_t){0,.60f,-.54f,.05f,.046f},(ring_t){0,.84f,-.69f,0,0},
+             CLOAK,PELVIS,p[1],false);
+    }
+
+    float hand = shoulder+.11f;
+    if (mage || bones) {
+        loft(b,(ring_t){hand,.15f,.24f,.035f,.035f},(ring_t){hand+.06f,2.06f,.24f,.036f,.036f},
+             WEAPON,WEAPON,mage ? 0x49405b : 0x634733,true);
+        uint32_t tip = mage ? p[2] : 0xa39e91;
+        loft(b,(ring_t){hand+.06f,1.91f,.24f,.047f,.045f},
+             (ring_t){hand+.09f,2.09f,.24f,mage ? .125f : .19f,.08f},WEAPON,WEAPON,tip,false);
+        loft(b,(ring_t){hand+.09f,2.09f,.24f,mage ? .125f : .19f,.08f},
+             (ring_t){hand+.07f,2.25f,.24f,0,0},WEAPON,WEAPON,tip,false);
+    } else {
+        uint32_t blade = knight ? 0x635263 : imp ? 0xe6ac59 : 0xe4f6ff;
+        float w = knight ? .145f : .079f, tip = knight ? 2.21f : imp ? 1.54f : 1.94f;
+        plate(b,hand,1.08f,.28f,w*1.62f,.039f,.056f,WEAPON,p[2]);
+        loft(b,(ring_t){hand,1.11f,.28f,w,.043f},
+             (ring_t){hand+.15f,tip-.17f,.32f,w,.031f},WEAPON,WEAPON,blade,false);
+        loft(b,(ring_t){hand+.15f,tip-.17f,.32f,w,.031f},
+             (ring_t){hand+(imp ? .34f : .18f),tip,.33f,0,0},WEAPON,WEAPON,blade,false);
+        if (knight) plate(b,hand+.07f,1.54f,.338f,.026f,.22f,.015f,WEAPON,0xde4132);
+    }
+    if (bones || kind == DIV_BD_CHAR_PALADIN) {
+        float x = -hand;
+        uint32_t border = bones ? 0x92654b : p[2], field = bones ? 0x63483d : p[3];
+        loft(b,(ring_t){x,.52f,.39f,0,0},(ring_t){x,1.11f,.45f,.236f,.064f},
+             GUARD,LA,border,false);
+        loft(b,(ring_t){x,1.11f,.45f,.236f,.064f},(ring_t){x,1.36f,.42f,.184f,.058f},
+             GUARD,LA,border,false);
+        loft(b,(ring_t){x,.63f,.455f,0,0},(ring_t){x,1.11f,.513f,.184f,.018f},
+             GUARD,LA,field,false);
+        plate(b,x,1.12f,.51f,.065f,.07f,.044f,GUARD,border);
+    }
+}
+
+div_status_t div_bd_build_character_mesh(div_bd_char_archetype_t archetype, div_bd_mesh_t *out_mesh)
+{
+    static const char *const names[] = {"Paladin","Death Knight","Imp Raider","Skeleton Guard","Bone Mage"};
+    static const float scales[] = {1,1.16f,.72f,.98f,1.04f}, shoulders[] = {.32f,.37f,.29f,.30f,.29f};
+    if (!out_mesh || archetype >= sizeof names / sizeof names[0]) return DIV_ERR_INVALID;
+    div_bd_mesh_t m = {.bone_count = JOINTS};
+    m.vertices = malloc(MAX_VERTICES * sizeof *m.vertices);
+    m.indices = malloc(MAX_INDICES * sizeof *m.indices);
+    m.bones = calloc(JOINTS, sizeof *m.bones);
+    div_status_t status = DIV_ERR_INTERNAL;
+    if (m.vertices && m.indices && m.bones) {
+        builder_t builder = {&m, scales[archetype], false};
+        strcpy(m.name, names[archetype]);
+        make_skeleton(&m, builder.scale, shoulders[archetype]);
+        build_body(&builder, archetype, shoulders[archetype]);
+        m.bounds_min = m.bounds_max = m.vertices[0].pos;
+        for (uint32_t i = 1; i < m.vertex_count; ++i) {
+            vec3 p = m.vertices[i].pos;
+            m.bounds_min = (vec3){fminf(m.bounds_min.x,p.x),fminf(m.bounds_min.y,p.y),fminf(m.bounds_min.z,p.z)};
+            m.bounds_max = (vec3){fmaxf(m.bounds_max.x,p.x),fmaxf(m.bounds_max.y,p.y),fmaxf(m.bounds_max.z,p.z)};
+        }
+        m.foot_y_min = m.bounds_min.y;
+        for (uint32_t i = 0; i < m.vertex_count; ++i) {
+            vec3 p = m.vertices[i].pos;
+            m.radius = fmaxf(m.radius, hypotf(hypotf(p.x,p.z),p.y-m.foot_y_min));
+        }
+        if (!builder.full) status = div_bd_partition_joint_palette(&m, DIV_BD_MAX_BONES_PER_BATCH);
+    }
+    if (status == DIV_OK) *out_mesh = m;
+    else div_bd_gr2_free_mesh(&m);
+    return status;
+}
+
+void div_bd_sample_light_grid(const div_light_grid_t *grid, float world_x, float world_y,
+                              float out_rgb[3])
+{
+    if (!out_rgb) return;
+    if (!grid || !grid->width || !grid->height ||
+        (uint64_t)grid->width * grid->height > DIV_RENDER_MAP_W * DIV_RENDER_MAP_H) {
+        memset(out_rgb, 0, 3 * sizeof *out_rgb);
+        return;
+    }
+
+    float x = clamp(world_x, 0, grid->width - 1);
+    float y = clamp(world_y, 0, grid->height - 1);
+    uint32_t x0 = (uint32_t)x, y0 = (uint32_t)y;
+    uint32_t x1 = x0 + (x0 + 1 < grid->width), y1 = y0 + (y0 + 1 < grid->height);
+    float fx = x - x0, fy = y - y0;
+    const float *channels[] = {grid->r, grid->g, grid->b};
+    float rgb[3];
+    for (unsigned c = 0; c < 3; ++c) {
+        const float *samples = channels[c];
+        float top = (1 - fx) * samples[y0 * grid->width + x0] + fx * samples[y0 * grid->width + x1];
+        float bottom = (1 - fx) * samples[y1 * grid->width + x0] + fx * samples[y1 * grid->width + x1];
+        rgb[c] = (1 - fy) * top + fy * bottom;
+    }
+    memcpy(out_rgb, rgb, sizeof rgb);
+}
+
+typedef struct {
+    uint32_t left, top, right, bottom;
+} bd_rect_t;
+
+typedef struct {
+    bd_rect_t clip;
+    double ox, oy, half_w, half_h;
+    float zoom;
+    const div_renderer_t *renderer;
+    const div_bd_occlusion_mask_t *mask;
+} bd_view_t;
+
+static bool bd_valid_framebuffer(const div_framebuffer_t *fb)
+{
+    if (!fb || !fb->rgba || !fb->width || !fb->height || (uint64_t)fb->width * 4 > SIZE_MAX)
+        return false;
+    size_t row = (size_t)fb->width * 4;
+    return row <= fb->stride_bytes && row <= fb->capacity_bytes &&
+           fb->height - 1 <= (fb->capacity_bytes - row) / fb->stride_bytes;
+}
+
+static bd_rect_t bd_clip_rect(bd_rect_t clip, double left, double top, double right, double bottom)
+{
+    return (bd_rect_t){
+        (uint32_t)fmin(clip.right, fmax(clip.left, floor(left))),
+        (uint32_t)fmin(clip.bottom, fmax(clip.top, floor(top))),
+        (uint32_t)fmax(clip.left, fmin(clip.right, ceil(right))),
+        (uint32_t)fmax(clip.top, fmin(clip.bottom, ceil(bottom)))
+    };
+}
+
+static bd_view_t bd_make_view(const div_renderer_t *renderer, const div_bd_occlusion_mask_t *mask,
+                              const div_framebuffer_t *fb, div_bd_split_viewport_t viewport,
+                              float camera_x, float camera_y)
+{
+    float zoom = renderer->camera.zoom;
+    return (bd_view_t){
+        .clip = bd_clip_rect((bd_rect_t){0, 0, fb->width, fb->height}, viewport.x, viewport.y,
+                             (double)viewport.x + viewport.width, (double)viewport.y + viewport.height),
+        .ox = viewport.x + viewport.width * .5 - camera_x,
+        .oy = viewport.y + viewport.height * .5 - camera_y,
+        .half_w = DIV_RENDER_TILE_W * .5 * zoom, .half_h = DIV_RENDER_TILE_H * .5 * zoom,
+        .zoom = zoom, .renderer = renderer, .mask = mask
+    };
+}
+
+enum { BD_ROOF_HEIGHT = 26, BD_ROOF_THICKNESS = 4, BD_STAIR_HEIGHT = 8 };
+
+static float bd_roof_coverage(double edge, double raised_y, double zoom)
+{
+    double distance = fmin(raised_y + edge, edge + BD_ROOF_THICKNESS * zoom - raised_y);
+    /* Roof pixels are drawn before actors, so use the same binary coverage for both. */
+    return distance >= 0 ? 1.0f : 0.0f;
+}
+
+static float bd_visibility(const bd_view_t *view, double px, double py, double actor_ground_y,
+                           double actor_elevation)
+{
+    const div_bd_occlusion_mask_t *mask = view->mask;
+    if (!mask || !mask->tiles || !mask->width || !mask->height) return 1;
+
+    double u = (px - view->ox) / view->half_w, v = (py - view->oy) / view->half_h;
+    double tile_x = (v + u) * .5, tile_y = (v - u) * .5;
+    /* Raised tiles that cover this pixel project toward it from farther down-screen. */
+    double reach = (BD_ROOF_HEIGHT * view->zoom + .5) / (2 * view->half_h) + .5;
+    if (tile_x < -reach || tile_y < -reach ||
+        tile_x > mask->width || tile_y > mask->height) return 1;
+    int64_t left = (int64_t)fmax(0, ceil(tile_x - .5));
+    int64_t top = (int64_t)fmax(0, ceil(tile_y - .5));
+    int64_t right = (int64_t)fmin(mask->width - 1, floor(tile_x + reach));
+    int64_t bottom = (int64_t)fmin(mask->height - 1, floor(tile_y + reach));
+    float visibility = 1;
+    for (int64_t y = top; y <= bottom; ++y) {
+        for (int64_t x = left; x <= right; ++x) {
+            uint8_t flags = mask->tiles[(size_t)y * mask->width + (size_t)x];
+            if (!flags) continue;
+            double ground_y = view->oy + (x + y) * view->half_h;
+            double side = u - (x - y), edge = 1 - fabs(side);
+            if (edge < 0) continue;
+            double relative_y = py - ground_y;
+            if ((flags & DIV_BD_OCCLUSION_ROOF) &&
+                actor_elevation < BD_ROOF_HEIGHT * view->zoom) {
+                /* A roof also covers actors standing directly beneath its overhang. */
+                if (ground_y + view->half_h >= actor_ground_y) {
+                    float coverage = bd_roof_coverage(edge * view->half_h,
+                                                      relative_y + BD_ROOF_HEIGHT * view->zoom,
+                                                      view->zoom);
+                    visibility = fminf(visibility, 1 - coverage);
+                }
+            }
+            if (ground_y <= actor_ground_y || relative_y > edge * view->half_h) continue;
+            if ((flags & DIV_BD_OCCLUSION_WALL) &&
+                relative_y >= -edge * view->half_h - 22 * view->zoom) return 0;
+            if (flags & DIV_BD_OCCLUSION_DOOR) {
+                bool open = x < DIV_RENDER_MAP_W && y < DIV_RENDER_MAP_H &&
+                    view->renderer->scene.tiles[y * DIV_RENDER_MAP_W + x] == DIV_TILE_DOOR_OPEN;
+                double panel = open ? (side + .93) * 39 : (side + 1) * 12;
+                if (panel >= 2 && panel <= 22 && relative_y >= (1 - edge) * view->half_h - 19 * view->zoom)
+                    return 0;
+            }
+            if ((flags & DIV_BD_OCCLUSION_STAIR) &&
+                relative_y >= -edge * view->half_h - BD_STAIR_HEIGHT * view->zoom) {
+                float covered = (float)((relative_y + edge * view->half_h) / view->zoom);
+                visibility = fminf(visibility, 1 - clamp((covered + BD_STAIR_HEIGHT) / 4, 0, 1));
+            }
+        }
+    }
+    return visibility;
+}
+
+static void bd_contact_shadow(div_framebuffer_t *fb, bd_rect_t clip, const bd_view_t *view,
+                              double foot_x, double foot_y, double ground_y,
+                              float radius, float opacity)
+{
+    if (!isfinite(foot_x) || !isfinite(foot_y) || !isfinite(radius) || radius <= 0 ||
+        !(opacity > 0)) return;
+    double ry = radius * .5;
+    bd_rect_t box = bd_clip_rect(clip, foot_x - radius, foot_y - ry, foot_x + radius, foot_y + ry);
+    opacity = clamp(opacity, 0, 1);
+    for (uint32_t y = box.top; y < box.bottom; ++y) {
+        double dy = (y + .5 - foot_y) / ry;
+        uint8_t *pixel = fb->rgba + (size_t)y * fb->stride_bytes + (size_t)box.left * 4;
+        for (uint32_t x = box.left; x < box.right; ++x, pixel += 4) {
+            double dx = (x + .5 - foot_x) / radius;
+            double r2 = dx * dx + dy * dy;
+            if (r2 >= 1) continue;
+            /* Subtract the cutoff value so the ellipse falls to zero at its edge. */
+            float weight = (expf(-4 * (float)r2) - .01831564f) / .98168436f;
+            float visibility = view ? bd_visibility(view, x + .5, y + .5, ground_y, 0) : 1;
+            float gain = 1 - opacity * weight * visibility;
+            for (unsigned c = 0; c < 3; ++c)
+                pixel[c] = (uint8_t)(pixel[c] * gain + .5f);
+        }
+    }
+}
+
+void div_bd_draw_contact_shadow(div_framebuffer_t *fb, float foot_screen_x,
+                                float foot_screen_y, float radius, float opacity)
+{
+    if (!bd_valid_framebuffer(fb)) return;
+    bd_contact_shadow(fb, (bd_rect_t){0, 0, fb->width, fb->height}, NULL,
+                      foot_screen_x, foot_screen_y, foot_screen_y, radius, opacity);
+}
+
+void div_bd_render_sort_actors_by_foot_y(div_bd_actor_draw_t *actors, uint32_t actor_count)
+{
+    if (!actors) return;
+    for (uint32_t i = 1; i < actor_count; ++i) {
+        div_bd_actor_draw_t actor = actors[i];
+        uint32_t j = i;
+        while (j && actors[j - 1].foot_screen_y > actor.foot_screen_y) {
+            actors[j] = actors[j - 1];
+            --j;
+        }
+        actors[j] = actor;
+    }
+}
+
+static div_status_t bd_actor_pose(const div_bd_mesh_t *mesh, float phase, div_bd_mat4_t *skin)
+{
+    if (!mesh->bones || !mesh->bone_count) return DIV_ERR_INVALID;
+    if (mesh->bone_count > DIV_BD_MAX_BONES_PER_SKELETON) return DIV_ERR_BOUNDS;
+    div_bd_bone_t bones[DIV_BD_MAX_BONES_PER_SKELETON];
+    memcpy(bones, mesh->bones, mesh->bone_count * sizeof *bones);
+
+    if (!isfinite(phase)) phase = 0.0f;
+    phase = (float)fmod((double)phase, 2.0 * 3.14159265358979323846);
+    float wave = sinf(phase), sway = sinf(phase + .8f), step = sinf(phase * 2.0f);
+    const struct { const char *name; vec3 angle; } motion[JOINTS] = {
+        [ROOT] = {"root", {0, .012f * sway, 0}},
+        [PELVIS] = {"pelvis", {0, 0, .012f * step}},
+        [SPINE] = {"spine", {.022f * wave, 0, 0}},
+        [CHEST] = {"chest", {.025f * wave, .015f * sway, 0}},
+        [HEAD] = {"head", {-.03f * wave, .038f * sway, 0}},
+        [LS] = {"l_shoulder", {0, 0, -.024f * wave}},
+        [RS] = {"r_shoulder", {0, 0, .024f * wave}},
+        [LA] = {"l_arm", {.026f * sway, 0, 0}},
+        [RA] = {"r_arm", {.036f * sway, 0, .018f * wave}},
+        [LL] = {"l_leg", {.018f * step, 0, 0}},
+        [RL] = {"r_leg", {-.018f * step, 0, 0}},
+        [WEAPON] = {"weapon", {.035f * wave, 0, .045f * sway}},
+        [GUARD] = {"shield", {0, .03f * sway, 0}},
+        [CLOAK] = {"cape", {.055f * sway, .025f * step, .034f * wave}}
+    };
+    for (uint32_t i = 0; i < mesh->bone_count; ++i) {
+        for (unsigned j = 0; j < JOINTS; ++j) {
+            if (strncmp(bones[i].name, motion[j].name, sizeof bones[i].name) != 0) continue;
+            div_bd_mat4_t rx, ry, rz, rotation;
+            vec3 angle = motion[j].angle;
+            div_bd_mat4_rotate_x(&rx, angle.x);
+            div_bd_mat4_rotate_y(&ry, angle.y);
+            div_bd_mat4_rotate_z(&rz, angle.z);
+            div_bd_mat4_mul(&rotation, &ry, &rx);
+            div_bd_mat4_mul(&rotation, &rz, &rotation);
+            div_bd_mat4_mul(&bones[i].local_pose, &bones[i].local_pose, &rotation);
+            break;
+        }
+    }
+    return div_bd_compute_skin_matrices(bones, mesh->bone_count, skin,
+                                        DIV_BD_MAX_BONES_PER_SKELETON);
+}
+
+typedef struct {
+    double x, y, depth;
+    vec3 normal;
+    uint32_t rgba;
+} bd_raster_vertex_t;
+
+typedef struct {
+    double depth;
+    uint32_t rgba;
+    bool body;
+} bd_fragment_t;
+
+typedef struct {
+    bd_fragment_t fragment;
+    size_t next;
+} bd_translucent_node_t;
+
+typedef struct {
+    bd_fragment_t *fragments;
+    size_t *translucent;
+    bd_translucent_node_t *nodes;
+    size_t node_count, node_capacity;
+    bd_rect_t clip, dirty;
+    size_t width;
+    float ambient[3], light[3], highlight[3];
+} bd_raster_t;
+
+static double bd_edge(bd_raster_vertex_t a, bd_raster_vertex_t b, double x, double y)
+{
+    return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+}
+
+static bool bd_top_left(bd_raster_vertex_t a, bd_raster_vertex_t b)
+{
+    return b.y < a.y || (b.y == a.y && b.x > a.x);
+}
+
+static bd_raster_vertex_t bd_project_vertex(const div_bd_vertex_t *v,
+                                          const div_bd_actor_draw_t *actor,
+                                          float foot_y_min, double scale, float yaw_cos,
+                                          float yaw_sin, bool outline)
+{
+    vec3 p = v->pos, n = v->normal;
+    vec3 normal = {yaw_cos * n.x + yaw_sin * n.z, n.y, yaw_cos * n.z - yaw_sin * n.x};
+    double x = yaw_cos * (double)p.x + yaw_sin * (double)p.z;
+    double y = (double)p.y - foot_y_min;
+    double z = yaw_cos * (double)p.z - yaw_sin * (double)p.x;
+    if (outline) {
+        const double width = .035;
+        x += width * normal.x;
+        y += width * normal.y;
+        z += width * normal.z;
+    }
+    return (bd_raster_vertex_t){
+        actor->foot_screen_x + x * scale,
+        actor->foot_screen_y + (.5 * z - .8660254 * y) * scale,
+        .5 * y + .8660254 * z, normal, v->color_rgba
+    };
+}
+
+static div_status_t bd_raster_triangle(bd_raster_t *raster, const bd_raster_vertex_t v[3],
+                               bool outline, uint32_t outline_rgba, bool translucent)
+{
+    if (outline && ((v[0].rgba & 255) < 255 || (v[1].rgba & 255) < 255 ||
+                    (v[2].rgba & 255) < 255)) return DIV_OK;
+    double area = bd_edge(v[0], v[1], v[2].x, v[2].y);
+    if (!isfinite(area) || (outline ? area <= 0 : area >= 0)) return DIV_OK;
+
+    bd_rect_t box = bd_clip_rect(raster->clip,
+        fmin(v[0].x, fmin(v[1].x, v[2].x)), fmin(v[0].y, fmin(v[1].y, v[2].y)),
+        fmax(v[0].x, fmax(v[1].x, v[2].x)), fmax(v[0].y, fmax(v[1].y, v[2].y)));
+    if (box.left >= box.right || box.top >= box.bottom) return DIV_OK;
+
+    bd_rect_t *dirty = &raster->dirty;
+    if (box.left < dirty->left) dirty->left = box.left;
+    if (box.top < dirty->top) dirty->top = box.top;
+    if (box.right > dirty->right) dirty->right = box.right;
+    if (box.bottom > dirty->bottom) dirty->bottom = box.bottom;
+
+    for (uint32_t y = box.top; y < box.bottom; ++y) {
+        bd_fragment_t *fragment = raster->fragments +
+            (size_t)(y - raster->clip.top) * raster->width + (box.left - raster->clip.left);
+        for (uint32_t x = box.left; x < box.right; ++x, ++fragment) {
+            double edges[3] = {bd_edge(v[1], v[2], x + .5, y + .5),
+                               bd_edge(v[2], v[0], x + .5, y + .5),
+                               bd_edge(v[0], v[1], x + .5, y + .5)};
+            bool inside = true;
+            for (unsigned i = 0; i < 3; ++i) {
+                bd_raster_vertex_t start = v[(i + 1) % 3], end = v[(i + 2) % 3];
+                if (area < 0) {
+                    bd_raster_vertex_t swap = start; start = end; end = swap;
+                }
+                double edge = area < 0 ? -edges[i] : edges[i];
+                if (edge < 0 || (edge == 0 && !bd_top_left(start, end))) {
+                    inside = false;
+                    break;
+                }
+            }
+            if (!inside) continue;
+            double a = edges[0] / area, b = edges[1] / area, c = edges[2] / area;
+            if (outline) {
+                if (!fragment->rgba) fragment->rgba = outline_rgba;
+                continue;
+            }
+
+            double depth = a * v[0].depth + b * v[1].depth + c * v[2].depth;
+            if (fragment->body && depth <= fragment->depth) continue;
+            uint32_t alpha = (uint32_t)clamp((float)(a * (v[0].rgba & 255) +
+                b * (v[1].rgba & 255) + c * (v[2].rgba & 255) + .5), 0, 255);
+            if (!alpha || (alpha < 255) != translucent) continue;
+
+            vec3 normal = unit((vec3){
+                (float)(a * v[0].normal.x + b * v[1].normal.x + c * v[2].normal.x),
+                (float)(a * v[0].normal.y + b * v[1].normal.y + c * v[2].normal.y),
+                (float)(a * v[0].normal.z + b * v[1].normal.z + c * v[2].normal.z)
+            });
+            float diffuse = clamp(-.42f * normal.x + .76f * normal.y + .49f * normal.z, 0, 1);
+            float facing = clamp(.5f * normal.y + .8660254f * normal.z, 0, 1);
+            float rim = (1 - facing) * (1 - facing) * (.5f + .5f * normal.y);
+            uint32_t rgb = 0;
+            for (unsigned channel = 0; channel < 3; ++channel) {
+                unsigned shift = 24 - 8 * channel;
+                float base = (float)(a * ((v[0].rgba >> shift) & 255) +
+                    b * ((v[1].rgba >> shift) & 255) + c * ((v[2].rgba >> shift) & 255)) / 255;
+                float gain = raster->ambient[channel] + .55f * diffuse +
+                             raster->light[channel] * (.35f + .45f * diffuse);
+                float color = base * gain + .16f * rim + raster->highlight[channel];
+                rgb = (rgb << 8) | (uint32_t)(clamp(color, 0, 1) * 255 + .5f);
+            }
+            if (!translucent) {
+                *fragment = (bd_fragment_t){depth, (rgb << 8) | alpha, true};
+            } else {
+                if (!isfinite(depth)) continue;
+                if (raster->node_count == raster->node_capacity) {
+                    size_t limit = SIZE_MAX / sizeof *raster->nodes;
+                    if (raster->node_capacity == limit) return DIV_ERR_BOUNDS;
+                    size_t capacity = raster->node_capacity ? raster->node_capacity : 64;
+                    if (capacity > limit / 2) capacity = limit;
+                    else if (raster->node_capacity) capacity *= 2;
+                    if (capacity > limit) capacity = limit;
+                    bd_translucent_node_t *nodes = realloc(raster->nodes, capacity * sizeof *nodes);
+                    if (!nodes) return DIV_ERR_INTERNAL;
+                    raster->nodes = nodes;
+                    raster->node_capacity = capacity;
+                }
+                size_t *link = raster->translucent + (size_t)(fragment - raster->fragments);
+                while (*link && raster->nodes[*link - 1].fragment.depth < depth)
+                    link = &raster->nodes[*link - 1].next;
+                size_t index = raster->node_count++;
+                raster->nodes[index] = (bd_translucent_node_t){
+                    {depth, (rgb << 8) | alpha, true}, *link
+                };
+                *link = index + 1;
+            }
+        }
+    }
+    return DIV_OK;
+}
+
+static div_status_t bd_raster_actor(bd_raster_t *raster, const div_bd_actor_draw_t *actor,
+                                   const div_bd_mesh_t *mesh, double scale, bool outline,
+                                   bool translucent)
+{
+    if (!mesh->index_count) return DIV_OK;
+    if (!mesh->indices || !mesh->vertices || (mesh->batch_count && !mesh->batches))
+        return DIV_ERR_INVALID;
+
+    div_bd_mat4_t skin[DIV_BD_MAX_BONES_PER_SKELETON];
+    div_status_t status = bd_actor_pose(mesh, actor->anim_phase, skin);
+    if (status != DIV_OK) return status;
+
+    float yaw_cos = cosf(actor->yaw_rad), yaw_sin = sinf(actor->yaw_rad);
+    for (uint32_t batch_index = 0; batch_index < (mesh->batch_count ? mesh->batch_count : 1);
+         ++batch_index) {
+        uint32_t offset = 0, count = mesh->index_count, bone_count = mesh->bone_count;
+        const div_bd_mat4_t *matrices = skin;
+        div_bd_mat4_t u_bones[DIV_BD_MAX_BONES_PER_BATCH];
+        if (mesh->batch_count) {
+            const div_bd_batch_t *batch = &mesh->batches[batch_index];
+            offset = batch->index_offset;
+            count = batch->index_count;
+            bone_count = batch->palette_count;
+            if (bone_count > DIV_BD_MAX_BONES_PER_BATCH) { status = DIV_ERR_BOUNDS; goto done; }
+            for (uint32_t i = 0; i < bone_count; ++i) {
+                if (batch->palette[i] >= mesh->bone_count) { status = DIV_ERR_BOUNDS; goto done; }
+                u_bones[i] = skin[batch->palette[i]];
+            }
+            matrices = u_bones;
+        }
+        if (offset > mesh->index_count || count > mesh->index_count - offset || count % 3)
+            { status = DIV_ERR_BOUNDS; goto done; }
+
+        /* A partition can have an empty palette when every vertex is unweighted. */
+        for (uint32_t i = 0; i < count; i += 3) {
+            div_bd_vertex_t skinned[3];
+            bd_raster_vertex_t vertices[3];
+            for (unsigned j = 0; j < 3; ++j) {
+                uint32_t index = mesh->indices[offset + i + j];
+                if (index >= mesh->vertex_count) { status = DIV_ERR_BOUNDS; goto done; }
+                const div_bd_vertex_t *source = &mesh->vertices[index];
+                if (!bone_count) {
+                    for (unsigned k = 0; k < DIV_BD_MAX_SKIN_WEIGHTS; ++k)
+                        if (source->bone_weights[k] != 0) { status = DIV_ERR_BOUNDS; goto done; }
+                    skinned[j] = *source;
+                } else {
+                    status = div_bd_skin_vertex(source, matrices, bone_count, &skinned[j]);
+                    if (status != DIV_OK) goto done;
+                }
+                vertices[j] = bd_project_vertex(&skinned[j], actor, mesh->foot_y_min, scale,
+                                                yaw_cos, yaw_sin, false);
+            }
+            status = bd_raster_triangle(raster, vertices, false, 0, translucent);
+            if (status != DIV_OK) goto done;
+            if (!translucent && outline && (actor->outline_rgba & 255)) {
+                for (unsigned j = 0; j < 3; ++j)
+                    vertices[j] = bd_project_vertex(&skinned[j], actor, mesh->foot_y_min, scale,
+                                                    yaw_cos, yaw_sin, true);
+                status = bd_raster_triangle(raster, vertices, true, actor->outline_rgba, false);
+                if (status != DIV_OK) goto done;
+            }
+        }
+    }
+done:
+    return status;
+}
+
+static void bd_composite_actor(div_framebuffer_t *fb, bd_raster_t *raster,
+                               const bd_view_t *view, double ground_y, double actor_elevation)
+{
+    bd_rect_t box = raster->dirty;
+    if (box.left >= box.right || box.top >= box.bottom) return;
+    for (uint32_t y = box.top; y < box.bottom; ++y) {
+        bd_fragment_t *fragment = raster->fragments +
+            (size_t)(y - raster->clip.top) * raster->width + (box.left - raster->clip.left);
+        uint8_t *pixel = fb->rgba + (size_t)y * fb->stride_bytes + (size_t)box.left * 4;
+        for (uint32_t x = box.left; x < box.right; ++x, ++fragment, pixel += 4) {
+            size_t *head = raster->translucent + (size_t)(fragment - raster->fragments);
+            while (*head) {
+                bd_translucent_node_t *node = &raster->nodes[*head - 1];
+                uint32_t front = node->fragment.rgba;
+                *head = node->next;
+                uint32_t alpha = front & 255, old_alpha = fragment->rgba & 255;
+                uint32_t total = alpha * 255 + old_alpha * (255 - alpha);
+                uint32_t blended = 0;
+                for (unsigned channel = 0; channel < 3; ++channel) {
+                    unsigned shift = 24 - 8 * channel;
+                    uint32_t foreground = (front >> shift) & 255;
+                    uint32_t background = (fragment->rgba >> shift) & 255;
+                    blended = (blended << 8) |
+                        ((foreground * alpha * 255 + background * old_alpha *
+                          (255 - alpha) + total / 2) / total);
+                }
+                fragment->rgba = (blended << 8) | ((total + 127) / 255);
+            }
+            uint32_t rgba = fragment->rgba;
+            if (!rgba) continue;
+            *fragment = (bd_fragment_t){0};
+            float alpha = (rgba & 255) / 255.0f *
+                          bd_visibility(view, x + .5, y + .5, ground_y, actor_elevation);
+            if (alpha <= 0) continue;
+            float old_alpha = pixel[3] / 255.0f * (1 - alpha);
+            float total = alpha + old_alpha;
+            for (unsigned c = 0; c < 3; ++c) {
+                float value = (rgba >> (24 - 8 * c)) & 255;
+                pixel[c] = (uint8_t)(clamp((alpha * value + old_alpha * pixel[c]) / total,
+                                          0, 255) + .5f);
+            }
+            pixel[3] = (uint8_t)(clamp(total, 0, 1) * 255 + .5f);
+        }
+    }
+    raster->node_count = 0;
+}
+
+div_status_t div_bd_render_hybrid_scene(div_renderer_t *renderer, div_framebuffer_t *fb,
+                                       const div_bd_scene_params_t *params,
+                                       const div_bd_occlusion_mask_t *occlusion)
+{
+    if (!renderer || !bd_valid_framebuffer(fb) || !params) return DIV_ERR_INVALID;
+    if (!params->actor_count) return DIV_OK;
+    if (!params->actors || (params->split_screen && params->viewport_count > 2))
+        return DIV_ERR_INVALID;
+    if (occlusion && occlusion->width &&
+        occlusion->height > SIZE_MAX / occlusion->width) return DIV_ERR_BOUNDS;
+
+    float camera_x, camera_y;
+    div_camera_get_interpolated(&renderer->camera, &camera_x, &camera_y);
+    if (!isfinite(camera_x) || !isfinite(camera_y) ||
+        !isfinite(renderer->camera.zoom) || renderer->camera.zoom <= 0) return DIV_ERR_INVALID;
+
+    div_bd_actor_draw_t *actors;
+    size_t count = params->actor_count;
+    if (count > SIZE_MAX / sizeof *actors) return DIV_ERR_BOUNDS;
+    actors = malloc(count * sizeof *actors);
+    if (!actors) return DIV_ERR_INTERNAL;
+
+    div_status_t status = DIV_OK;
+    uint32_t view_count = params->split_screen ? params->viewport_count : 1;
+    for (uint32_t i = 0; i < view_count && status == DIV_OK; ++i) {
+        div_bd_split_viewport_t viewport = params->split_screen ? params->viewports[i] :
+            (div_bd_split_viewport_t){0, 0, fb->width, fb->height, true};
+        if (!viewport.active) continue;
+        bd_view_t view = bd_make_view(renderer, occlusion, fb, viewport, camera_x, camera_y);
+        bd_rect_t clip = view.clip;
+        if (clip.left >= clip.right || clip.top >= clip.bottom) continue;
+
+        size_t width = clip.right - clip.left, height = clip.bottom - clip.top;
+        if (height > SIZE_MAX / sizeof(bd_fragment_t) / width) {
+            status = DIV_ERR_BOUNDS;
+            break;
+        }
+        bd_raster_t raster = {.clip = clip, .width = width};
+        raster.fragments = calloc(width * height, sizeof *raster.fragments);
+        if (!raster.fragments) {
+            status = DIV_ERR_INTERNAL;
+            break;
+        }
+        if (height > SIZE_MAX / sizeof *raster.translucent / width) {
+            free(raster.fragments);
+            status = DIV_ERR_BOUNDS;
+            break;
+        }
+        raster.translucent = calloc(width * height, sizeof *raster.translucent);
+        if (!raster.translucent) {
+            free(raster.fragments);
+            status = DIV_ERR_INTERNAL;
+            break;
+        }
+        memcpy(raster.ambient, params->ambient_rgb, sizeof raster.ambient);
+
+        const double scale = DIV_RENDER_TILE_W * (double)view.zoom;
+        uint32_t visible_count = 0;
+        for (uint32_t j = 0; j < params->actor_count; ++j) {
+            div_bd_actor_draw_t actor = params->actors[j];
+            double ground_y = view.oy + ((double)actor.world_x + actor.world_y) * view.half_h;
+            double foot_x = view.ox + ((double)actor.world_x - actor.world_y) * view.half_w;
+            if (!isfinite(foot_x) || fabs(foot_x) > FLT_MAX ||
+                !isfinite(ground_y) || fabs(ground_y) > FLT_MAX ||
+                !isfinite(actor.world_z) || !isfinite(actor.yaw_rad) || !isfinite(actor.anim_phase))
+                continue;
+            /* Sort at ground level so an elevated actor keeps its position in tile order. */
+            actor.foot_screen_x = (float)foot_x;
+            actor.foot_screen_y = (float)ground_y;
+            actors[visible_count++] = actor;
+        }
+        div_bd_render_sort_actors_by_foot_y(actors, visible_count);
+
+        if (params->show_contact_shadows) {
+            for (uint32_t j = 0; j < visible_count; ++j) {
+                const div_bd_actor_draw_t *actor = &actors[j];
+                double ground_y = view.oy + ((double)actor->world_x + actor->world_y) * view.half_h;
+                double foot_y = ground_y - (double)actor->world_z * scale;
+                if (!isfinite(foot_y) || fabs(foot_y) > FLT_MAX) continue;
+                float projected_foot_y = (float)foot_y;
+                if (!isfinite(projected_foot_y)) continue;
+                float radius = actor->shadow_radius > 0 ? actor->shadow_radius : 10;
+                bd_contact_shadow(fb, clip, &view, actor->foot_screen_x, ground_y, ground_y,
+                                  radius * view.zoom, .56f);
+            }
+        }
+
+        for (uint32_t j = 0; j < visible_count && status == DIV_OK; ++j) {
+            div_bd_actor_draw_t actor = actors[j];
+            double ground_y = view.oy + ((double)actor.world_x + actor.world_y) * view.half_h;
+            double foot_y = ground_y - (double)actor.world_z * scale;
+            if (!isfinite(foot_y) || fabs(foot_y) > FLT_MAX) continue;
+            actor.foot_screen_y = (float)foot_y;
+
+            div_bd_mesh_t built = {0};
+            const div_bd_mesh_t *mesh = actor.mesh;
+            if (!mesh) {
+                status = div_bd_build_character_mesh(actor.archetype, &built);
+                if (status != DIV_OK) break;
+                mesh = &built;
+            }
+
+            raster.dirty = (bd_rect_t){clip.right, clip.bottom, clip.left, clip.top};
+            div_bd_sample_light_grid(&renderer->light_grid, actor.world_x, actor.world_y, raster.light);
+            memcpy(raster.highlight, actor.highlight_rgb, sizeof raster.highlight);
+            status = bd_raster_actor(&raster, &actor, mesh, scale,
+                                     params->outline_enabled && actor.outline_enabled, false);
+            if (status == DIV_OK)
+                status = bd_raster_actor(&raster, &actor, mesh, scale, false, true);
+            if (status == DIV_OK)
+                bd_composite_actor(fb, &raster, &view, ground_y,
+                                   (double)actor.world_z * scale);
+            if (mesh == &built) div_bd_gr2_free_mesh(&built);
+        }
+        free(raster.nodes);
+        free(raster.translucent);
+        free(raster.fragments);
+    }
+    free(actors);
+    return status;
+}
+
+static void bd_draw_demo_roof(div_framebuffer_t *fb, const bd_view_t *view, uint32_t tx, uint32_t ty)
+{
+    double x = view->ox + ((double)tx - ty) * view->half_w;
+    double y = view->oy + (tx + ty) * view->half_h - BD_ROOF_HEIGHT * view->zoom;
+    double thickness = BD_ROOF_THICKNESS * view->zoom;
+    bd_rect_t box = bd_clip_rect(view->clip, x - view->half_w - .5, y - view->half_h - .5,
+                                x + view->half_w + .5, y + view->half_h + thickness + .5);
+    float light[3];
+    div_bd_sample_light_grid(&view->renderer->light_grid, (float)tx, (float)ty, light);
+    for (uint32_t py = box.top; py < box.bottom; ++py) {
+        uint8_t *pixel = fb->rgba + (size_t)py * fb->stride_bytes + (size_t)box.left * 4;
+        for (uint32_t px = box.left; px < box.right; ++px, pixel += 4) {
+            double u = fabs(px + .5 - x) / view->half_w;
+            if (u > 1) continue;
+            double edge = (1 - u) * view->half_h, raised = py + .5 - y;
+            float coverage = bd_roof_coverage(edge, raised, view->zoom);
+            const float top[] = {104, 96, 110}, lip[] = {58, 52, 65};
+            const float *stone = raised > edge - thickness ? lip : top;
+            for (unsigned c = 0; c < 3; ++c) {
+                float value = clamp(stone[c] * (.82f + .35f * light[c]), 0, 255);
+                pixel[c] = (uint8_t)(pixel[c] + coverage * (value - pixel[c]) + .5f);
+            }
+        }
+    }
+}
+
+div_status_t div_bd_render_demo_citadel_scene(div_framebuffer_t *fb, div_render_mode_t mode,
+                                             bool split_screen)
+{
+    if (!bd_valid_framebuffer(fb) || (split_screen && fb->width > INT32_MAX) ||
+        (mode != DIV_RENDER_MODE_CLASSIC && mode != DIV_RENDER_MODE_HD2D_ULTRA))
+        return DIV_ERR_INVALID;
+
+    div_renderer_t renderer;
+    const div_render_config_t config = {.mode = mode, .bloom_enabled = true, .bloom_intensity = .45f};
+    div_status_t status = div_renderer_init(&renderer, &config);
+    if (status != DIV_OK) return status;
+
+    uint8_t flags[DIV_RENDER_MAP_W * DIV_RENDER_MAP_H] = {0};
+    for (uint32_t y = 0; y < DIV_RENDER_MAP_H; ++y) {
+        for (uint32_t x = 0; x < DIV_RENDER_MAP_W; ++x) {
+            size_t i = y * DIV_RENDER_MAP_W + x;
+            bool wall = (x >= 5 && x <= 16 && (y == 7 || y == 19)) ||
+                        (y >= 7 && y <= 19 && (x == 5 || x == 16)) ||
+                        (x >= 6 && x <= 15 && y == 11);
+            bool arch = y == 11 && x == 11;
+            bool roof = y == 11 && x >= 9 && x <= 13;
+            renderer.scene.tiles[i] = arch ? DIV_TILE_DOOR_OPEN :
+                                      wall ? DIV_TILE_STONE_WALL : DIV_TILE_COBBLESTONE;
+            renderer.scene.roof_mask[i] = renderer.light_grid.roof_mask[i] = roof;
+            renderer.light_grid.occluders[i] = wall && !arch;
+            flags[i] = arch ? DIV_BD_OCCLUSION_DOOR : wall ? DIV_BD_OCCLUSION_WALL : 0;
+            if (roof) flags[i] |= DIV_BD_OCCLUSION_ROOF;
+        }
+    }
+    renderer.scene.door_open_mask = 1;
+    renderer.scene.player_x = renderer.scene.apprentice_x = NAN;
+    renderer.scene.barrel_x = 14; renderer.scene.barrel_y = 9;
+    renderer.scene.pyramid_x = 12.7f; renderer.scene.pyramid_y = 15.1f;
+    renderer.weather.time_of_day = .84f;
+    const div_light_emitter_t lights[] = {
+        {1, DIV_LIGHT_TORCH, 9.2f, 11.8f, 4.0f, 1.5f, 1, .53f, .18f, 0, true, 0},
+        {2, DIV_LIGHT_TORCH, 13.3f, 11.8f, 4.0f, 1.4f, 1, .60f, .22f, 2, true, 0},
+        {3, DIV_LIGHT_CAMPFIRE, 10.1f, 15.9f, 5.2f, 1.8f, 1, .42f, .12f, 1, true, 0},
+        {4, DIV_LIGHT_PYRAMID, 12.7f, 15.1f, 4.2f, 1.2f, .18f, .77f, 1, 0, true, 0},
+        {5, DIV_LIGHT_SPELL, 14.2f, 13.1f, 3.2f, 1.4f, .42f, .52f, 1, 0, true, 0}
+    };
+    memcpy(renderer.scene.emitters, lights, sizeof lights);
+    renderer.scene.emitter_count = sizeof lights / sizeof lights[0];
+    memset(renderer.light_grid.dirty, 1, sizeof renderer.light_grid.dirty);
+
+    const div_bd_actor_draw_t actors[] = {
+        {.archetype = DIV_BD_CHAR_PALADIN, .world_x = 11.2f, .world_y = 15.2f,
+         .yaw_rad = .25f, .anim_phase = .8f, .shadow_radius = 14, .outline_enabled = true,
+         .outline_rgba = 0x171421e8, .hp_ratio = 1, .highlight_rgb = {.05f, .035f, .015f}},
+        {.archetype = DIV_BD_CHAR_DEATH_KNIGHT, .world_x = 12.4f, .world_y = 13.9f,
+         .yaw_rad = -.35f, .anim_phase = 1.7f, .shadow_radius = 15, .outline_enabled = true,
+         .outline_rgba = 0x17111ce8, .hp_ratio = 1, .highlight_rgb = {.055f, .013f, .015f}},
+        {.archetype = DIV_BD_CHAR_IMP_RAIDER, .world_x = 8.5f, .world_y = 13.6f,
+         .yaw_rad = .36f, .anim_phase = 2.4f, .shadow_radius = 10, .outline_enabled = true,
+         .outline_rgba = 0x20161ae8, .hp_ratio = 1},
+        {.archetype = DIV_BD_CHAR_SKELETON_GUARD, .world_x = 10.9f, .world_y = 10.7f,
+         .yaw_rad = -.19f, .anim_phase = 3.4f, .shadow_radius = 12, .outline_enabled = true,
+         .outline_rgba = 0x211c24e8, .hp_ratio = 1},
+        {.archetype = DIV_BD_CHAR_BONE_MAGE, .world_x = 14.8f, .world_y = 12.6f,
+         .yaw_rad = -.28f, .anim_phase = 4.2f, .shadow_radius = 12, .outline_enabled = true,
+         .outline_rgba = 0x181429e8, .hp_ratio = 1, .highlight_rgb = {.015f, .055f, .07f}}
+    };
+    uint32_t seam = fb->width / 2;
+    uint32_t left_width = split_screen && seam ? seam : fb->width;
+    div_bd_scene_params_t params = {
+        .mode = mode, .outline_enabled = true, .show_contact_shadows = true,
+        .split_screen = split_screen, .viewport_count = split_screen && seam ? 2 : 1,
+        .viewports = {{0, 0, left_width, fb->height, true},
+                      {(int32_t)seam, 0, fb->width - seam, fb->height, true}},
+        .actors = actors, .actor_count = sizeof actors / sizeof actors[0],
+        .ambient_rgb = {.58f, .53f, .58f}
+    };
+    const div_bd_occlusion_mask_t mask = {DIV_RENDER_MAP_W, DIV_RENDER_MAP_H, flags};
+    div_camera_set_zoom(&renderer.camera, fminf(left_width / 220.0f, fb->height / 175.0f));
+    float zoom = renderer.camera.zoom;
+    renderer.camera.x = renderer.camera.prev_x = -1.35f * DIV_RENDER_TILE_W * .5f * zoom;
+    renderer.camera.y = renderer.camera.prev_y = 22.8f * DIV_RENDER_TILE_H * .5f * zoom;
+
+    for (uint32_t i = 0; i < params.viewport_count && status == DIV_OK; ++i) {
+        div_bd_split_viewport_t viewport = params.viewports[i];
+        size_t offset = (size_t)viewport.x * 4;
+        div_framebuffer_t pane = {
+            viewport.width, viewport.height, fb->stride_bytes, fb->rgba + offset,
+            fb->capacity_bytes - offset, false
+        };
+        status = div_renderer_render_frame(&renderer, &pane, 1, 2.25f);
+        if (status != DIV_OK) break;
+        bd_view_t view = bd_make_view(&renderer, &mask, fb, viewport,
+                                     renderer.camera.x, renderer.camera.y);
+        for (uint32_t x = 9; x <= 13; ++x) bd_draw_demo_roof(fb, &view, x, 11);
+    }
+    if (status == DIV_OK) status = div_bd_render_hybrid_scene(&renderer, fb, &params, &mask);
+    if (status == DIV_OK && split_screen && seam) {
+        for (uint32_t y = 0; y < fb->height; ++y) {
+            uint8_t *bar = fb->rgba + (size_t)y * fb->stride_bytes + (size_t)(seam - 1) * 4;
+            memcpy(bar, (const uint8_t[]){25, 22, 29, 255, 67, 58, 72, 255}, 8);
+        }
+    }
+    div_renderer_shutdown(&renderer);
+    return status;
+}
