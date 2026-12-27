@@ -162,12 +162,24 @@ static void seed_default_entities(div_world_sim_t *s) {
  }
  /* Act 1 uses Prison unless explicitly initialized joined in Act 1 (Temple start). */
  }else if(s->current_map_or_act<=1u && !s->bd_started_joined){ add_entity(s,DIV_ENT_NPC,"Bound Spirit",172*64+24,585*64+40,0,0,0,0,0,0); s->entities[s->entity_count-1].is_merchant=true; add_entity(s,DIV_ENT_BARREL,"Cell Barrel",168*64+40,586*64+16,0,0,0,0,0,0); add_entity(s,DIV_ENT_CHEST,"Cell Footlocker",173*64+40,588*64+16,0,0,0,0,35,0); s->entities[s->entity_count-1].lock_level=1; add_entity(s,DIV_ENT_ENEMY,"Imp Jailer",175*64+16,586*64+56,0,45,7,95,20,10u); s->entities[s->entity_count-1].ai_role=DIV_AI_CASTER;
- }else{ add_entity(s,DIV_ENT_BARREL,"Temple Barrel",x+64,y+32,0,0,0,0,0,0); add_entity(s,DIV_ENT_NPC,"Temple Watcher",x-96,y+24,0,0,0,0,0,0); s->entities[s->entity_count-1].is_merchant=true; add_entity(s,DIV_ENT_CHEST,"Obelisk Chest",x+128,y+64,0,0,0,0,60,0); s->entities[s->entity_count-1].lock_level=2; add_entity(s,DIV_ENT_ENEMY,"Temple Skeleton",x-128,y+96,0,60,10,130,35,20u); s->entities[s->entity_count-1].ai_role=DIV_AI_RANGED; add_entity(s,DIV_ENT_ENEMY,"Gate Guardian",x+144,y+96,0,75,12,160,45,21u); }if (bd) for (uint32_t i=0; i<s->entity_count; ++i) {
+ }else{
+  uint32_t act = s->current_map_or_act;
+  static const char *const k_boss[6] = { "Gate Guardian", "Gate Guardian", "Gate Guardian", "Academy Lich", "Blighted Warden", "Samuel's Champion" };
+  static const char *const k_guard[6] = { "Temple Skeleton", "Temple Skeleton", "Citadel Skeleton", "Academy Sentinel", "Forest Revenant", "Citadel Knight" };
+  const char *bname = act < 6u ? k_boss[act] : "Gate Guardian";
+  const char *gname = act < 6u ? k_guard[act] : "Temple Skeleton";
+  int sc = act > 2u ? (int)(act - 2u) : 0;
+  add_entity(s,DIV_ENT_BARREL,"Temple Barrel",x+64,y+32,0,0,0,0,0,0);
+  add_entity(s,DIV_ENT_NPC,"Temple Watcher",x-96,y+24,0,0,0,0,0,0); s->entities[s->entity_count-1].is_merchant=true;
+  add_entity(s,DIV_ENT_CHEST,"Obelisk Chest",x+128,y+64,0,0,0,0,60+sc*25,0); s->entities[s->entity_count-1].lock_level=2;
+  add_entity(s,DIV_ENT_ENEMY,gname,x-128,y+96,0,60+sc*20,10+sc*3,130+sc*45,35+sc*15,20u); s->entities[s->entity_count-1].ai_role=DIV_AI_RANGED;
+  add_entity(s,DIV_ENT_ENEMY,bname,x+144,y+96,0,75+sc*30,12+sc*4,160+sc*60,45+sc*20,21u); s->entities[s->entity_count-1].ai_role=DIV_AI_BOSS;
+ }if (bd) for (uint32_t i=0; i<s->entity_count; ++i) {
     div_sim_entity_t *e=&s->entities[i]; const char *dir=NULL;
     if (!strcmp(e->name,"Bound Spirit") || !strcmp(e->name,"Temple Watcher")) dir="Samuel";
     else if (!strcmp(e->name,"Imp Jailer")) dir="Imp";
-    else if (!strcmp(e->name,"Temple Skeleton")) dir="HumanSkeleton";
-    else if (!strcmp(e->name,"Gate Guardian")) { dir="Gargoyle"; e->ai_role=DIV_AI_BOSS; }
+    else if (strstr(e->name,"Skeleton") || strstr(e->name,"Sentinel") || strstr(e->name,"Revenant") || strstr(e->name,"Knight")) dir="HumanSkeleton";
+    else if (e->ai_role==DIV_AI_BOSS) dir="Gargoyle";
     if (dir) snprintf(e->creature_dir,sizeof e->creature_dir,"%s",dir);
 }
 

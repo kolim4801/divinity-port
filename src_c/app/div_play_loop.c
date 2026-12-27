@@ -1779,7 +1779,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             } else if (p.modal==3) {
                 int y=t+38;
 #define CHARACTER_LINE(...) do { snprintf(line,sizeof line,__VA_ARGS__); (void)div_ui_draw_text(&p.game,&ui,l+12,y,line,0xffffffffu,1); y+=20; } while (0)
-                CHARACTER_LINE("Campaign: %s",bd?"Beyond Divinity":"Divine Divinity");
+                CHARACTER_LINE("Campaign: %s (%s %u)",bd?"Beyond Divinity":"Divine Divinity",bd?"Act":"Map",sim.current_map_or_act);
                 CHARACTER_LINE("Level %d  XP %d / %d",sim.hero.level,sim.hero.xp,sim.hero.xp_next);
                 CHARACTER_LINE("HP %d / %d  MP %d / %d",sim.hero.hp,sim.hero.max_hp,sim.hero.mp,sim.hero.max_mp);
                 CHARACTER_LINE("STR %d  AGI %d  INT %d  CON %d",sim.hero.str,sim.hero.agi,sim.hero.intel,sim.hero.con);
