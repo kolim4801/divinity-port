@@ -975,3 +975,128 @@ div_status_t div_mpeg1_video_decode_ps_frame_n(const uint8_t *ps_data, size_t ps
     div_mpeg1_video_decoder_free(&dec);
     return found ? DIV_OK : DIV_ERR_BOUNDS;
 }
+
+div_status_t div_mpeg1_stream_init(div_mpeg1_stream_t *s, const uint8_t *ps_data, size_t ps_size)
+{
+    if (!s || !ps_data || ps_size == 0u) return DIV_ERR_INVALID;
+    memset(s, 0, sizeof *s);
+    div_status_t st = div_mpeg1_init_memory(&s->demux, ps_data, ps_size);
+    if (st != DIV_OK) return st;
+    s->es_cap = 65536u;
+    s->es = malloc(s->es_cap);
+    if (!s->es) return DIV_ERR_INTERNAL;
+    div_mpeg1_video_decoder_init(&s->dec);
+    s->ps_data = ps_data;
+    s->ps_size = ps_size;
+    s->initialized = true;
+    return DIV_OK;
+}
+
+void div_mpeg1_stream_skip(div_mpeg1_stream_t *s)
+{
+    if (!s) return;
+    s->skipped = true;
+    s->finished = true;
+}
+
+void div_mpeg1_stream_free(div_mpeg1_stream_t *s)
+{
+    if (!s) return;
+    free(s->es);
+    div_mpeg1_video_decoder_free(&s->dec);
+    memset(s, 0, sizeof *s);
+}
+
+static void stream_compact_es(div_mpeg1_stream_t *s, size_t pos)
+{
+    if (pos == 0u) return;
+    if (pos >= s->es_len) {
+        s->es_len = 0u;
+    } else {
+        memmove(s->es, s->es + pos, s->es_len - pos);
+        s->es_len -= pos;
+    }
+}
+
+div_status_t div_mpeg1_stream_next_frame(div_mpeg1_stream_t *s, div_mpeg1_video_frame_t *out_frame)
+{
+    if (!s || !out_frame) return DIV_ERR_INVALID;
+    memset(out_frame, 0, sizeof *out_frame);
+    if (!s->initialized || s->skipped || s->finished) return DIV_ERR_BOUNDS;
+
+    for (;;) {
+        size_t pos = 0u;
+        while ((pos = start_code(s->es, s->es_len, pos)) < s->es_len) {
+            uint8_t sc = s->es[pos + 3];
+            if (sc == 0xB3u) {
+                size_t next = start_code(s->es, s->es_len, pos + 4u);
+                if (next >= s->es_len) break;
+                (void)div_mpeg1_video_decode_seq_header(&s->dec, s->es + pos, next - pos);
+                pos = next;
+            } else if (sc == 0x00u && s->dec.initialized) {
+                size_t next = pos + 4u;
+                while ((next = start_code(s->es, s->es_len, next)) < s->es_len) {
+                    uint8_t nsc = s->es[next + 3];
+                    if (nsc == 0x00u || nsc == 0xB3u || nsc == 0xB7u || nsc == 0xB8u) break;
+                    next += 4u;
+                }
+                if (next >= s->es_len && !s->demux.at_end) break;
+                size_t unit_len = (next < s->es_len ? next : s->es_len) - pos;
+                div_mpeg1_video_frame_t tmp = {0};
+                bool has_frame = false;
+                div_status_t dst = div_mpeg1_video_decode_es_picture(&s->dec, s->es + pos, unit_len, &tmp, &has_frame);
+                pos = (next < s->es_len) ? next : s->es_len;
+                stream_compact_es(s, pos);
+                pos = 0u;
+                if (dst == DIV_OK && has_frame) {
+                    *out_frame = tmp;
+                    ++s->frames_emitted;
+                    return DIV_OK;
+                }
+                div_mpeg1_video_frame_free(&tmp);
+            } else if (sc == 0xB7u) {
+                pos += 4u;
+            } else {
+                size_t next = start_code(s->es, s->es_len, pos + 4u);
+                if (next >= s->es_len && !s->demux.at_end) break;
+                pos = (next < s->es_len) ? next : s->es_len;
+            }
+        }
+        stream_compact_es(s, pos);
+
+        if (!s->demux.at_end) {
+            div_status_t st = div_mpeg1_step(&s->demux);
+            if (st != DIV_OK) { s->finished = true; return st; }
+            div_mpeg1_packet_t pkt;
+            while (div_mpeg1_dequeue_audio(&s->demux, &pkt)) {}
+            while (div_mpeg1_dequeue_video(&s->demux, &pkt)) {
+                if (pkt.offset > s->ps_size || pkt.size > s->ps_size - pkt.offset) continue;
+                if (s->es_len + pkt.size > s->es_cap) {
+                    size_t new_cap = s->es_cap;
+                    while (new_cap < s->es_len + pkt.size && new_cap < 8u * 1024u * 1024u) new_cap *= 2u;
+                    if (s->es_len + pkt.size > new_cap) { s->es_len = 0u; continue; }
+                    uint8_t *g = realloc(s->es, new_cap);
+                    if (!g) { s->finished = true; return DIV_ERR_INTERNAL; }
+                    s->es = g; s->es_cap = new_cap;
+                }
+                memcpy(s->es + s->es_len, s->ps_data + pkt.offset, pkt.size);
+                s->es_len += pkt.size;
+            }
+            continue;
+        }
+
+        if (!s->drained && s->dec.initialized) {
+            s->drained = true;
+            div_mpeg1_video_frame_t tmp = {0};
+            bool has_frame = false;
+            if (div_mpeg1_video_decoder_drain(&s->dec, &tmp, &has_frame) == DIV_OK && has_frame) {
+                *out_frame = tmp;
+                ++s->frames_emitted;
+                return DIV_OK;
+            }
+            div_mpeg1_video_frame_free(&tmp);
+        }
+        s->finished = true;
+        return DIV_ERR_BOUNDS;
+    }
+}

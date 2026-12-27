@@ -339,11 +339,65 @@ static void test_bd_track_switch_and_voice_scan(void)
     (void)remove(dir_mus); (void)remove(dir_wav); (void)remove(root);
 }
 
+static void test_mpeg1_stream_cursor_and_skip(void)
+{
+    /* Minimal valid MPEG-1 PS carrying 2 16x16 intra I-frames + sequence end. */
+    static const uint8_t es[] = {
+        /* Sequence header: 16x16, no custom quant */
+        0x00,0x00,0x01,0xB3, 0x01,0x00,0x10,0x13, 0xFF,0xFF,0xE0,0x00,
+        /* Picture 0 (I-frame) + Slice 1 (qs=8, 1 macroblock, 6 DC=0+EOB blocks) */
+        0x00,0x00,0x01,0x00, 0x00,0x08,0xFF,0xF8,
+        0x00,0x00,0x01,0x01, 0x43,0x94,0xA5,0x22,0x20,
+        /* Picture 1 (I-frame) + Slice 1 */
+        0x00,0x00,0x01,0x00, 0x00,0x48,0xFF,0xF8,
+        0x00,0x00,0x01,0x01, 0x43,0x94,0xA5,0x22,0x20,
+        /* Sequence end */
+        0x00,0x00,0x01,0xB7
+    };
+    uint8_t ps[128] = {0};
+    size_t z = 0;
+    /* MPEG-1 Pack header (12 bytes) */
+    ps[z++]=0; ps[z++]=0; ps[z++]=1; ps[z++]=0xBA;
+    ps[z++]=0x21; ps[z++]=0; ps[z++]=1; ps[z++]=0; ps[z++]=1;
+    ps[z++]=0x80; ps[z++]=0; ps[z++]=3;
+    /* Video PES packet (no PTS/DTS, 0x0F stuffing sentinel = 1 byte) */
+    ps[z++]=0; ps[z++]=0; ps[z++]=1; ps[z++]=0xE0;
+    uint16_t pes_len = (uint16_t)(1u + sizeof(es));
+    ps[z++] = (uint8_t)(pes_len >> 8); ps[z++] = (uint8_t)(pes_len & 0xFFu);
+    ps[z++] = 0x0Fu;
+    memcpy(ps + z, es, sizeof(es)); z += sizeof(es);
+    /* Program end */
+    ps[z++]=0; ps[z++]=0; ps[z++]=1; ps[z++]=0xB9;
+
+    div_mpeg1_stream_t s;
+    CHECK(div_mpeg1_stream_init(&s, ps, z) == DIV_OK, "mpeg1 stream init");
+    div_mpeg1_video_frame_t f0 = {0}, f1 = {0}, f2 = {0};
+    CHECK(div_mpeg1_stream_next_frame(&s, &f0) == DIV_OK && f0.width == 16u && f0.height == 16u && f0.rgba != NULL,
+          "mpeg1 stream frame 0");
+    CHECK(div_mpeg1_stream_next_frame(&s, &f1) == DIV_OK && f1.width == 16u && f1.height == 16u && f1.rgba != NULL,
+          "mpeg1 stream frame 1 (drained)");
+    CHECK(s.frames_emitted == 2u, "mpeg1 stream emitted 2 frames");
+    CHECK(div_mpeg1_stream_next_frame(&s, &f2) == DIV_ERR_BOUNDS, "mpeg1 stream EOF");
+    div_mpeg1_video_frame_free(&f0);
+    div_mpeg1_video_frame_free(&f1);
+    div_mpeg1_video_frame_free(&f2);
+    div_mpeg1_stream_free(&s);
+
+    /* Skip aborts stream cleanly with zero leaks. */
+    CHECK(div_mpeg1_stream_init(&s, ps, z) == DIV_OK, "mpeg1 stream re-init for skip");
+    CHECK(div_mpeg1_stream_next_frame(&s, &f0) == DIV_OK, "mpeg1 stream frame before skip");
+    div_mpeg1_video_frame_free(&f0);
+    div_mpeg1_stream_skip(&s);
+    CHECK(div_mpeg1_stream_next_frame(&s, &f1) == DIV_ERR_BOUNDS, "mpeg1 stream skip stops playback");
+    div_mpeg1_stream_free(&s);
+}
+
 int main(void) {
     test_mpeg1_and_mp2();
     test_bink_codec_configs();
     test_spatial_audio_and_voice_cmp();
     test_bd_track_switch_and_voice_scan();
+    test_mpeg1_stream_cursor_and_skip();
     if (g_failures != 0) {
         fprintf(stderr, "test_l3_media_audio: %d failures\n", g_failures);
         return 1;

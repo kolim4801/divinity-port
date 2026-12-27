@@ -206,6 +206,28 @@ div_status_t div_mpeg1_video_decode_ps_frame_n(const uint8_t *ps_data, size_t ps
                                                div_mpeg1_video_frame_t *out_frame);
 
 typedef struct {
+    div_mpeg1_demuxer_t demux;
+    div_mpeg1_video_decoder_t dec;
+    const uint8_t *ps_data;
+    size_t ps_size;
+    uint8_t *es;
+    size_t es_len;
+    size_t es_cap;
+    uint32_t frames_emitted;
+    bool initialized;
+    bool finished;
+    bool skipped;
+    bool drained;
+} div_mpeg1_stream_t;
+
+div_status_t div_mpeg1_stream_init(div_mpeg1_stream_t *stream,
+                                   const uint8_t *ps_data, size_t ps_size);
+div_status_t div_mpeg1_stream_next_frame(div_mpeg1_stream_t *stream,
+                                         div_mpeg1_video_frame_t *out_frame);
+void div_mpeg1_stream_skip(div_mpeg1_stream_t *stream);
+void div_mpeg1_stream_free(div_mpeg1_stream_t *stream);
+
+typedef struct {
     uint32_t sample_rate;
     uint32_t bitrate_kbps;
     uint32_t channels;
