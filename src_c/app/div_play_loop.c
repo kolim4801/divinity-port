@@ -1142,7 +1142,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
 {
     if (!cfg || !cfg->data_dir || !cfg->width || !cfg->height) return 1;
     bool bd=cfg->campaign==DIV_CAMPAIGN_BD, ada=false, story_ready=false, resize_failed=false, present_failed=false;
-    bool keys[DIV_KEY_E+1]={false};
+    bool keys[DIV_KEY_BACKSPACE+1]={false};
     play_t p={0}; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
     uint32_t dialog_npc=0, dialog_stage=0, frame=0, last_voiced_cue=0; div_story_dialog_t active_dlg={0};
     input_script_t script={0}; bool script_active=false;
@@ -1340,7 +1340,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         /* Live Chargen keyboard text entry when Chargen screen is open. */
                         if (p.retail_ui.screen==DIV_UI_SCREEN_CHARGEN) {
                             size_t nlen=strlen(p.retail_ui.char_name);
-                            if (e.key==DIV_KEY_MINUS && nlen>0u) p.retail_ui.char_name[nlen-1u]='\0';
+                            if ((e.key==DIV_KEY_MINUS || e.key==DIV_KEY_BACKSPACE) && nlen>0u) p.retail_ui.char_name[nlen-1u]='\0';
                             else if (nlen+1u<sizeof(p.retail_ui.char_name)) {
                                 char ch=0;
                                 if (e.key==DIV_KEY_W) ch='W'; else if (e.key==DIV_KEY_A) ch='A';

@@ -254,6 +254,7 @@ static div_key_code_t map_key(SDL_Scancode code)
 {
     switch (code) {
     case SDL_SCANCODE_ESCAPE: return DIV_KEY_ESCAPE;
+    case SDL_SCANCODE_BACKSPACE: return DIV_KEY_BACKSPACE;
     case SDL_SCANCODE_RETURN: return DIV_KEY_RETURN;
     case SDL_SCANCODE_SPACE: return DIV_KEY_SPACE;
     case SDL_SCANCODE_W: return DIV_KEY_W;

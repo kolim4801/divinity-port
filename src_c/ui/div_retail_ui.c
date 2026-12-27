@@ -537,8 +537,17 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
     char line[160];
 
     fill_rect(fb, 0, 0, (int32_t)fb->width, (int32_t)fb->height, 0x090705u, 150);
-    draw_box(fb, l, t, w, h, 0x1a140eu, 0xb8924eu, 248);
-    fill_rect(fb, l + 2, t + 2, w - 4, 28, 0x2c2015u, 255);
+    /* Double-beveled bronze/parchment ornamental frame with corner rivets. */
+    draw_box(fb, l - 2, t - 2, w + 4, h + 4, 0x100c08u, 0x5c4220u, 250);
+    draw_box(fb, l, t, w, h, 0x1a140eu, 0xc8a258u, 248);
+    draw_box(fb, l + 3, t + 3, w - 6, h - 6, 0x1c150fu, 0x705428u, 255);
+    fill_rect(fb, l + 4, t + 4, w - 8, 28, 0x332417u, 255);
+    fill_rect(fb, l + 4, t + 31, w - 8, 1, 0xd8b264u, 255);
+    /* Corner brass rivets */
+    fill_rect(fb, l + 5, t + 5, 3, 3, 0xe8c878u, 255);
+    fill_rect(fb, l + w - 8, t + 5, 3, 3, 0xe8c878u, 255);
+    fill_rect(fb, l + 5, t + h - 8, 3, 3, 0xe8c878u, 255);
+    fill_rect(fb, l + w - 8, t + h - 8, 3, 3, 0xe8c878u, 255);
 
     static const char *const k_titles[] = {
         "", "DIVINITY REBORN - MAIN MENU", "CHARACTER CREATION",
