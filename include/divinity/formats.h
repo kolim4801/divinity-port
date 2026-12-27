@@ -636,6 +636,166 @@ div_status_t div_lzb_read_tile(const div_lzi_index_t *index,
                                uint8_t *out_buf, size_t out_cap, size_t *out_size,
                                bool *out_compressed);
 
+/* Clean-room retail data tables (telpstates, quest_log, props, osiobjects, locations, regions, Traps.dat, itemgen, books) */
+
+typedef struct {
+    uint32_t id;
+    uint32_t state;
+} div_telpstate_t;
+
+typedef struct {
+    uint32_t count;
+    div_telpstate_t *entries;
+} div_telpstate_table_t;
+
+typedef struct {
+    uint32_t id;
+    uint32_t state;
+    uint32_t aux0;
+    uint16_t aux1;
+    int32_t parent;
+    int32_t marker;
+} div_quest_log_entry_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t count;
+    div_quest_log_entry_t *entries;
+} div_quest_log_table_t;
+
+#define DIV_PROP_MAX_VALS 16u
+typedef struct {
+    char name[64];
+    uint32_t value_count;
+    int32_t values[DIV_PROP_MAX_VALS];
+} div_skill_prop_entry_t;
+
+typedef struct {
+    uint32_t count;
+    div_skill_prop_entry_t *entries;
+} div_skill_prop_table_t;
+
+typedef struct {
+    uint32_t index;
+    uint32_t object_id;
+} div_osiobject_entry_t;
+
+typedef struct {
+    uint32_t count;
+    div_osiobject_entry_t *entries;
+} div_osiobject_table_t;
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    char name[64];
+} div_location_entry_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t count;
+    div_location_entry_t *entries;
+} div_location_table_t;
+
+typedef struct {
+    char name[64];
+    int32_t min_x, min_y, max_x, max_y;
+    uint32_t vertex_count;
+} div_region_entry_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t count;
+    div_region_entry_t *entries;
+} div_region_table_t;
+
+typedef struct {
+    uint32_t trap_id;
+    char teleport_target[64];
+} div_trap_entry_t;
+
+typedef struct {
+    uint32_t count;
+    div_trap_entry_t *entries;
+} div_trap_table_t;
+
+typedef struct {
+    char stat_name[40];
+    char affix[40];
+    int32_t min_level;
+    int32_t chance;
+    int32_t min_val;
+    int32_t max_val;
+    int32_t charm_id;
+    int32_t gold;
+    uint32_t unique_id;
+    uint8_t slot_mask; /* bit0=weapon bit1=armor bit2=ring bit3=amulet */
+} div_itemgen_entry_t;
+
+typedef struct {
+    uint32_t count;
+    div_itemgen_entry_t *entries;
+} div_itemgen_table_t;
+
+typedef struct {
+    int32_t id;
+    int32_t aux0;
+    int32_t aux1;
+    char title[96];
+    char text[512];
+} div_book_entry_t;
+
+typedef struct {
+    uint32_t count;
+    div_book_entry_t *entries;
+} div_book_table_t;
+
+typedef struct {
+    uint32_t count;
+    uint32_t *dialog_ids;
+} div_dialogs000_table_t;
+
+typedef struct {
+    bool is_bd;
+    div_telpstate_table_t telpstates;
+    div_quest_log_table_t quest_log;
+    div_skill_prop_table_t props;
+    div_osiobject_table_t osiobjects;
+    div_location_table_t locations;
+    div_region_table_t regions;
+    div_trap_table_t traps;
+    div_itemgen_table_t itemgen;
+    div_book_table_t books;
+    div_dialogs000_table_t dialogs000;
+} div_retail_data_t;
+
+div_status_t div_telpstates_parse(const uint8_t *buf, size_t len, div_telpstate_table_t *out);
+void div_telpstates_free(div_telpstate_table_t *t);
+div_status_t div_quest_log_parse_full(const uint8_t *buf, size_t len, div_quest_log_table_t *out);
+void div_quest_log_free(div_quest_log_table_t *t);
+div_status_t div_props_parse(const uint8_t *buf, size_t len, div_skill_prop_table_t *out);
+void div_props_free(div_skill_prop_table_t *t);
+const div_skill_prop_entry_t *div_props_find(const div_skill_prop_table_t *t, const char *name);
+div_status_t div_osiobjects_parse(const uint8_t *buf, size_t len, div_osiobject_table_t *out);
+void div_osiobjects_free(div_osiobject_table_t *t);
+div_status_t div_locations_parse(const uint8_t *buf, size_t len, div_location_table_t *out);
+void div_locations_free(div_location_table_t *t);
+const div_location_entry_t *div_locations_find(const div_location_table_t *t, const char *name);
+div_status_t div_regions_parse(const uint8_t *buf, size_t len, div_region_table_t *out);
+void div_regions_free(div_region_table_t *t);
+const div_region_entry_t *div_regions_find_at(const div_region_table_t *t, int32_t wx, int32_t wy);
+div_status_t div_traps_dat_parse(const char *text, size_t len, div_trap_table_t *out);
+void div_traps_free(div_trap_table_t *t);
+div_status_t div_itemgen_parse(const char *text, size_t len, div_itemgen_table_t *out);
+void div_itemgen_free(div_itemgen_table_t *t);
+div_status_t div_books_parse(const char *text, size_t len, div_book_table_t *out);
+void div_books_free(div_book_table_t *t);
+div_status_t div_dialogs000_parse(const uint8_t *buf, size_t len, div_dialogs000_table_t *out);
+void div_dialogs000_free(div_dialogs000_table_t *t);
+div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, bool is_bd, uint32_t act_or_map);
+void div_retail_data_free(div_retail_data_t *data);
+
 #ifdef __cplusplus
 }
 #endif

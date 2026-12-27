@@ -44,6 +44,7 @@ typedef struct {
     div_side_borders_t sb;
     div_ui_window_stack_t windows;
     div_retail_ui_t retail_ui;
+    div_retail_data_t retail_data;
     div_framebuffer_t full, game;
     div_live_audio_t audio;
     div_platform_t platform;
@@ -1139,6 +1140,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         set_toast(&p,"Imported retail save (world + spawn)");
     }
     if (div_world_scene_open_map(&scene,cfg->data_dir,bd,cfg->start_map_or_act,effective_save_dir)!=DIV_OK) goto done;
+    (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
     if (div_live_audio_init(&p.audio,cfg->data_dir,bd,cfg->headless)!=DIV_OK) goto done;
     divinity_init(); ada=true;
     if (div_ada_init(cfg->campaign,cfg->rules,UINT64_C(0xD171417400000001))!=DIV_OK) goto done;
@@ -1184,6 +1186,46 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
     }
     (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
+    /* Unseal streamed portals and seed merchant affixes from retail data. */
+    if (p.retail_data.locations.count > 0u || p.retail_data.traps.count > 0u) {
+        for (uint32_t i = 0; i < sim.entity_count; ++i) {
+            div_sim_entity_t *e = &sim.entities[i];
+            if (e->kind == DIV_ENT_PORTAL && e->portal_target_map == UINT32_MAX &&
+                p.retail_data.traps.count > 0u) {
+                const div_trap_entry_t *tr = &p.retail_data.traps.entries[i % p.retail_data.traps.count];
+                const div_location_entry_t *loc = div_locations_find(&p.retail_data.locations, tr->teleport_target);
+                if (loc && loc->x > 0 && loc->y > 0) {
+                    e->portal_target_map = sim.current_map_or_act;
+                    e->portal_tx = loc->x / 64;
+                    e->portal_ty = loc->y / 64;
+                }
+            }
+        }
+    }
+    if (p.retail_data.itemgen.count > 0u && sim.merchant_item_count < DIV_SIM_MAX_MERCHANT_ITEMS) {
+        for (uint32_t k = 0; k < p.retail_data.itemgen.count && sim.merchant_item_count < DIV_SIM_MAX_MERCHANT_ITEMS; ++k) {
+            const div_itemgen_entry_t *ig = &p.retail_data.itemgen.entries[k];
+            if (!(ig->slot_mask & 3u) || ig->gold <= 0) continue;
+            div_sim_item_t *mi = &sim.merchant_items[sim.merchant_item_count++];
+            memset(mi, 0, sizeof(*mi));
+            mi->id = 200u + k;
+            mi->kind = (ig->slot_mask & 1u) ? DIV_ITEM_WEAPON : DIV_ITEM_ARMOR;
+            mi->qty = 1;
+            mi->value = ig->gold;
+            mi->slot = (mi->kind == DIV_ITEM_WEAPON) ? 8u : 2u;
+            mi->power = ig->max_val > 0 ? ig->max_val + 4 : 6;
+            mi->durability = mi->max_durability = 60;
+            mi->weight = 6;
+            snprintf(mi->name, sizeof(mi->name), "%.24s %s", ig->affix,
+                     (mi->kind == DIV_ITEM_WEAPON) ? "Blade" : "Mail");
+        }
+    }
+    if (p.retail_data.quest_log.count > 0u) {
+        for (uint32_t i = 0; i < p.retail_data.quest_log.count && i < story.quest_count; ++i) {
+            if (p.retail_data.quest_log.entries[i].state == 2u)
+                story.quests[i].state = DIV_QUEST_COMPLETED;
+        }
+    }
     {
         story_cb_ctx_t sctx = {&p, &sim, &story, 0};
         div_story_callbacks_t cbs = make_story_cbs();
@@ -1597,11 +1639,14 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
     }
     result=(resize_failed || present_failed || coop.diverged)?1:0;
-    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u story_goals=%u story_init_calls=%u story_events=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
-           frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,story.has_story_db?story.story_db.goal_count:0u,story.init_calls_dispatched,story.events_dispatched,p.hd2d?"hd2d":"classic",p.audio.frames_mixed,p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0,p.opened,sim.saves_done,p.border,sim.current_map_or_act,sim.entity_count,
+    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u story_goals=%u story_init_calls=%u story_events=%u retail_props=%u retail_locs=%u retail_regs=%u retail_traps=%u retail_itemgen=%u retail_books=%u retail_telp=%u retail_qlog=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
+           frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,story.has_story_db?story.story_db.goal_count:0u,story.init_calls_dispatched,story.events_dispatched,
+           p.retail_data.props.count,p.retail_data.locations.count,p.retail_data.regions.count,p.retail_data.traps.count,p.retail_data.itemgen.count,p.retail_data.books.count,p.retail_data.telpstates.count,p.retail_data.quest_log.count,
+           p.hd2d?"hd2d":"classic",p.audio.frames_mixed,p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0,p.opened,sim.saves_done,p.border,sim.current_map_or_act,sim.entity_count,
            cfg->coop_host?"host":(cfg->coop_join?"join":"off"),coop.ticks,coop.checkpoints_ok,coop.diverged?1:0,script.executed);
 done:
     coop_stop(&coop);
+    div_retail_data_free(&p.retail_data);
     div_world_sim_free(&sim);
     if (story_ready) div_story_runtime_free(&story);
     div_fb_free(&p.game); div_fb_free(&p.full);
