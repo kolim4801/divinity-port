@@ -451,9 +451,83 @@ static void test_story_runtime_dd1_and_bd_recursive(void)
     for (size_t i = sizeof dirs / sizeof dirs[0]; i > 0; --i) { join(path, sizeof path, root, dirs[i - 1]); remove_dir(path); }
     remove_dir(root);
 }
+static void test_a3_large_bd_and_dd1_npc_binding(void)
+{
+    char root[4096], path[4096];
+#ifdef _WIN32
+    char base[MAX_PATH]; DWORD n = GetTempPathA(MAX_PATH, base); CHECK(n > 0 && n < MAX_PATH);
+    bool made = false;
+    for (unsigned i = 0; i < 1000; ++i) { int k = snprintf(root, sizeof root, "%sdiv-a3-%lu-%u", base, (unsigned long)GetCurrentProcessId(), i); CHECK(k > 0 && (size_t)k < sizeof root); if (CreateDirectoryA(root, NULL)) { made = true; break; } CHECK(GetLastError() == ERROR_ALREADY_EXISTS); }
+    CHECK(made);
+#else
+    const char *base = getenv("TMPDIR"); if (!base || !*base) base = ".";
+    int n = snprintf(root, sizeof root, "%s/div-a3-XXXXXX", base); CHECK(n > 0 && (size_t)n < sizeof root && mkdtemp(root));
+#endif
+    const char *dirs[] = {"Acts", "Acts/Act1", "Acts/Act1/Dialogs", "Acts/Act1/Dialogs/01 Torture Level"};
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; ++i) { join(path, sizeof path, root, dirs[i]); make_dir(path); }
+    /* Write a synthetic BD .dlg/.gsm with 80 nodes (>64), 10 NPC lines (>4), and 6 hero choices (>3). */
+    join(path, sizeof path, root, "Acts/Act1/Dialogs/01 Torture Level/big.dlg");
+    FILE *fd = fopen(path, "wb"); CHECK(fd);
+    fputs("name \"Grand Archivist\"\n", fd);
+    for (int i = 0; i < 10; ++i) fprintf(fd, "node TEXT_NPC %d,0,0,0\ntext %d,0,0,0\n", i + 1, i + 1);
+    for (int i = 0; i < 6; ++i) fprintf(fd, "node TEXT_HERO %d,0,0,0\ntext %d,0,0,0\nconnected to <%d,0,0,0>\n", 100 + i, 100 + i, (i % 10) + 1);
+    for (int i = 0; i < 64; ++i) fprintf(fd, "node BLOCK_NOP %d,0,0,0\n", 200 + i);
+    CHECK(fclose(fd) == 0);
+    join(path, sizeof path, root, "Acts/Act1/Dialogs/01 Torture Level/big.gsm");
+    FILE *fg = fopen(path, "wb"); CHECK(fg);
+    for (int i = 0; i < 10; ++i) fprintf(fg, "0,%d,0,0,0,\"NPC line %d\"\n", i + 1, i);
+    for (int i = 0; i < 6; ++i) fprintf(fg, "0,%d,0,0,0,\"Hero option %d\"\n", 100 + i, i);
+    CHECK(fclose(fg) == 0);
+
+    div_story_runtime_t rt = {0};
+    CHECK(div_story_runtime_init(&rt, root, true) == DIV_OK);
+    CHECK(rt.all_bd_dialog_count == 1);
+    CHECK(rt.all_bd_dialogs[0].npc_line_count == 10);
+    CHECK(rt.all_bd_dialogs[0].hero_choice_count == 6);
+    div_story_dialog_t d = {0};
+    div_story_runtime_build_dialog_for_npc(&rt, true, "Grand Archivist", 0, 0, &d);
+    CHECK(strcmp(d.speaker, "Grand Archivist") == 0);
+    CHECK(strcmp(d.body, "NPC line 0") == 0);
+    CHECK(d.choice_count == 5 && d.choices[2].is_page_turn);
+    char msg[64] = {0};
+    CHECK(div_story_runtime_choose(&rt, &d.choices[2], msg, sizeof msg) == DIV_OK);
+    div_story_runtime_build_dialog_for_npc(&rt, true, "Grand Archivist", 0, 0, &d);
+    CHECK(strcmp(d.choices[0].text, "Hero option 2") == 0);
+    CHECK(div_story_runtime_journal_count(&rt) >= 4u);
+    CHECK(div_story_runtime_journal_get(&rt, 0) != NULL);
+    div_story_runtime_free(&rt);
+
+    /* DD1 DefaultDialog binding via story_db.npc_dialogs + quest_events sync. */
+    div_osiris_npc_dialog_bind_t bind = {.npc_name = "Elder Healer", .dialog_name = "HealerTree"};
+    div_osiris_quest_event_bind_t qe = {.dialog_name = "HealerTree", .quest_name = "Heal Quest", .status = 2};
+    div_dd1_named_id_t dnames[] = {{.id = 10, .name = "OtherTree"}, {.id = 99, .name = "HealerTree"}};
+    div_dd1_dialog_tree_t trees[] = {{.dialog_id = 10, .node_offset = 0, .node_count = 1}, {.dialog_id = 99, .node_offset = 1, .node_count = 1}};
+    div_dd1_dialog_node_t nodes[] = {{.global_index = 0, .is_root = 1}, {.global_index = 1, .is_root = 1}};
+    div_dd1_dialog_txt_entry_t ents[2] = {0}; uint8_t pool[1] = {0};
+    div_story_quest_t q = {.id = 55, .title = "Heal Quest", .state = DIV_QUEST_ACTIVE};
+    memset(&rt, 0, sizeof rt);
+    rt.has_story_db = true;
+    rt.story_db.npc_dialog_count = 1; rt.story_db.npc_dialogs = &bind;
+    rt.story_db.quest_event_count = 1; rt.story_db.quest_events = &qe;
+    rt.has_dd1_dialogs = true;
+    rt.dd1_ids.dialog_count = 2; rt.dd1_ids.dialogs = dnames;
+    rt.dd1_div.dialog_count = 2; rt.dd1_div.dialogs = trees;
+    rt.dd1_div.node_count = 2; rt.dd1_div.nodes = nodes;
+    rt.dd1_txt.count = 2; rt.dd1_txt.entries = ents; rt.dd1_txt.pool = pool; rt.dd1_txt.pool_size = 1;
+    rt.quest_count = 1; rt.quests[0] = q;
+    div_story_runtime_build_dialog_for_npc(&rt, false, "Elder Healer", 0, 0, &d);
+    CHECK(d.dialog_id == 99 && strcmp(d.speaker, "HealerTree") == 0);
+    CHECK(rt.quests[0].state == DIV_QUEST_COMPLETED);
+
+    join(path, sizeof path, root, "Acts/Act1/Dialogs/01 Torture Level/big.dlg"); CHECK(remove(path) == 0);
+    join(path, sizeof path, root, "Acts/Act1/Dialogs/01 Torture Level/big.gsm"); CHECK(remove(path) == 0);
+    for (size_t i = sizeof dirs / sizeof dirs[0]; i > 0; --i) { join(path, sizeof path, root, dirs[i - 1]); remove_dir(path); }
+    remove_dir(root);
+}
+
 int main(void)
 {
     divinity_init(); CHECK(div_ada_init(DIV_CAMPAIGN_DD1, DIV_RULE_CLASSIC, 12345) == DIV_OK);
-    test_story000_compiled(); test_dd1_dialog_ids(); test_dd1_dialog_txt(); test_dd1_dialogs_div(); test_dd1_runtime_gating(); test_dd1_runtime_navigation(); test_dd1_root_refresh_and_invalid_queries(); test_dd1_runtime_flag_transitions(); test_dd1_long_choice(); test_dd1_pagination_and_invalid_choices(); test_story_runtime_dd1_and_bd_recursive();
+    test_story000_compiled(); test_dd1_dialog_ids(); test_dd1_dialog_txt(); test_dd1_dialogs_div(); test_dd1_runtime_gating(); test_dd1_runtime_navigation(); test_dd1_root_refresh_and_invalid_queries(); test_dd1_runtime_flag_transitions(); test_dd1_long_choice(); test_dd1_pagination_and_invalid_choices(); test_story_runtime_dd1_and_bd_recursive(); test_a3_large_bd_and_dd1_npc_binding();
     puts("test_l3_story_dialogs: PASS"); return 0;
 }

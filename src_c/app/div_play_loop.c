@@ -49,6 +49,10 @@ typedef struct {
     div_live_audio_t audio;
     div_platform_t platform;
     uint32_t modal, opened, border, aspect, toast_frames;
+    uint32_t journal_scroll, journal_sel;
+    char active_dialog_npc_name[64];
+    char dlg_history[6][128];
+    uint32_t dlg_history_count;
     bool paused, hd2d, screenshot;
     char toast[96];
     char active_merchant[40];
@@ -819,7 +823,17 @@ static void choose_dialog(play_t *p, div_world_sim_t *sim, div_story_runtime_t *
             div_world_sim_add_popup(sim, sim->x, sim->y - 36, 0xffe060u, "+60 XP");
         }
         break;
-    case DIV_DLG_EFF_NEXT: *stage=ch->next_stage; div_story_runtime_build_dialog(story,bd,npc,*stage,dlg); return;
+    case DIV_DLG_EFF_NEXT:
+        if (!ch->is_page_turn) {
+            if (p->dlg_history_count < 6u) snprintf(p->dlg_history[p->dlg_history_count++], 128, "%.40s: %.80s", dlg->speaker, dlg->body);
+            else {
+                for (uint32_t h = 1; h < 6u; ++h) memcpy(p->dlg_history[h - 1], p->dlg_history[h], 128);
+                snprintf(p->dlg_history[5], 128, "%.40s: %.80s", dlg->speaker, dlg->body);
+            }
+        }
+        *stage=ch->next_stage;
+        div_story_runtime_build_dialog_for_npc(story,bd,p->active_dialog_npc_name,npc,*stage,dlg);
+        return;
     default: break;
     }
     close_modal(p);
@@ -833,7 +847,16 @@ static void interact(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story
         div_live_audio_play_sfx(&p->audio,1,0.4f);
         if (dialog) {
             *stage=0;
-            div_story_runtime_build_dialog(story,bd,*npc,*stage,dlg);
+            story->bd_choice_page=0;
+            p->dlg_history_count=0;
+            p->active_dialog_npc_name[0]='\0';
+            for (uint32_t i=0;i<sim->entity_count;i++) {
+                if (sim->entities[i].id==id) {
+                    snprintf(p->active_dialog_npc_name, sizeof(p->active_dialog_npc_name), "%s", sim->entities[i].name);
+                    break;
+                }
+            }
+            div_story_runtime_build_dialog_for_npc(story,bd,p->active_dialog_npc_name,*npc,*stage,dlg);
             story_cb_ctx_t sctx = {p, sim, story, 0};
             div_story_callbacks_t cbs = make_story_cbs();
             (void)div_story_runtime_fire_event(story, DIV_OSI_EV_DIALOG_STARTED, dlg->speaker, (int32_t)*npc, 0, &cbs, &sctx);
@@ -1221,9 +1244,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
     }
     if (p.retail_data.quest_log.count > 0u) {
-        for (uint32_t i = 0; i < p.retail_data.quest_log.count && i < story.quest_count; ++i) {
-            if (p.retail_data.quest_log.entries[i].state == 2u)
-                story.quests[i].state = DIV_QUEST_COMPLETED;
+        for (uint32_t i = 0; i < p.retail_data.quest_log.count; ++i) {
+            if (p.retail_data.quest_log.entries[i].state == 2u) {
+                if (i < story.quest_count) story.quests[i].state = DIV_QUEST_COMPLETED;
+                if (i < story.all_quest_count) story.all_quests[i].state = DIV_QUEST_COMPLETED;
+            }
         }
     }
     {
@@ -1296,6 +1321,15 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     }
                     else if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
                         /* Retail UI overlay consumes navigation keys while open. */
+                    }
+                    else if (p.modal==2 && (e.key==DIV_KEY_UP || e.key==DIV_KEY_DOWN)) {
+                        uint32_t jcnt=div_story_runtime_journal_count(&story);
+                        if (jcnt>0u) {
+                            if (e.key==DIV_KEY_UP && p.journal_sel>0u) p.journal_sel--;
+                            else if (e.key==DIV_KEY_DOWN && p.journal_sel+1u<jcnt) p.journal_sel++;
+                            if (p.journal_sel<p.journal_scroll) p.journal_scroll=p.journal_sel;
+                            if (p.journal_sel>=p.journal_scroll+8u) p.journal_scroll=p.journal_sel-7u;
+                        }
                     }
                     else if (p.modal==5 && e.key>=DIV_KEY_1 && e.key<=DIV_KEY_5)
                         choose_dialog(&p,&sim,&story,bd,dialog_npc,&dialog_stage,&active_dlg,e.key-DIV_KEY_1);
@@ -1376,6 +1410,12 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     if (p.modal) {
                         if (gx>=left+mw-36 && gx<left+mw && gy>=top && gy<top+32) close_modal(&p);
                         else if (p.modal==1) { int sw=(mw-32)/4,sh=(mh-90)/2; if (sw>0 && sh>0 && gx>=left+16 && gx<left+16+4*sw && gy>=top+40 && gy<top+40+2*sh) { uint32_t idx=(uint32_t)((gy-top-40)/sh*4+(gx-left-16)/sw); char msg[128]={0}; bool ok=false; if (sim.paused) { div_world_sim_queue_cmd(&sim,DIV_CMD_USE_ITEM,idx,0,0); set_toast(&p,"PAUSED - COMMAND QUEUED"); } else ok=div_world_sim_use_item(&sim,idx,msg,sizeof msg); if (msg[0]) set_toast(&p,msg); if (ok) div_live_audio_play_sfx(&p.audio,1,0.4f); } }
+                        else if (p.modal==2) {
+                            uint32_t jcnt=div_story_runtime_journal_count(&story);
+                            if (gx>=left+mw-72 && gx<left+mw-40 && gy>=top+32 && gy<top+56 && p.journal_scroll>0u) { p.journal_scroll=(p.journal_scroll>=4u)?p.journal_scroll-4u:0u; p.journal_sel=p.journal_scroll; }
+                            else if (gx>=left+mw-38 && gx<left+mw-6 && gy>=top+32 && gy<top+56 && p.journal_scroll+8u<jcnt) { p.journal_scroll+=4u; p.journal_sel=p.journal_scroll; }
+                            else if (gy>=top+38 && gy<top+38+8*14) { uint32_t row=(uint32_t)(gy-(top+38))/14u; if (p.journal_scroll+row<jcnt) p.journal_sel=p.journal_scroll+row; }
+                        }
                         else if (p.modal==5 && gx>=left+12 && gx<left+mw-12 && gy>=top+mh-76 && gy<top+mh-6) choose_dialog(&p,&sim,&story,bd,dialog_npc,&dialog_stage,&active_dlg,(uint32_t)(gy-(top+mh-76))/14);
                         continue;
                     }
@@ -1445,7 +1485,15 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
         if (sim.pending_dialog) {
             sim.pending_dialog = false; dialog_npc = sim.pending_dialog_npc; dialog_stage = 0;
-            div_story_runtime_build_dialog(&story, bd, dialog_npc, dialog_stage, &active_dlg);
+            story.bd_choice_page = 0; p.dlg_history_count = 0;
+            p.active_dialog_npc_name[0] = '\0';
+            for (uint32_t i = 0; i < sim.entity_count; ++i) {
+                if (sim.entities[i].kind == DIV_ENT_NPC && sim.entities[i].npc_index == dialog_npc) {
+                    snprintf(p.active_dialog_npc_name, sizeof(p.active_dialog_npc_name), "%s", sim.entities[i].name);
+                    break;
+                }
+            }
+            div_story_runtime_build_dialog_for_npc(&story, bd, p.active_dialog_npc_name, dialog_npc, dialog_stage, &active_dlg);
             open_modal(&p, 5);
         }
         if (p.modal == 5 && active_dlg.voice_cue_id != 0u && active_dlg.voice_cue_id != last_voiced_cue) {
@@ -1557,17 +1605,39 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 }
                 (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-22,"* = EQUIPPED - CLICK ITEM OR ESC",0xffffffffu,1);
             } else if (p.modal==2) {
+                uint32_t jcnt=div_story_runtime_journal_count(&story);
+                if (p.journal_sel>=jcnt && jcnt>0u) p.journal_sel=jcnt-1u;
+                if (p.journal_scroll>=jcnt && jcnt>0u) p.journal_scroll=0u;
                 int y=t+38;
-                for (uint32_t i=0;i<story.quest_count && i<6 && y+14<t+h;i++,y+=14) {
-                    snprintf(line,sizeof line,"%s %s",story.quests[i].state==DIV_QUEST_COMPLETED?"[DONE]":"[ACT]",story.quests[i].title);
-                    (void)div_ui_draw_text(&p.game,&ui,l+12,y,line,0xffffffffu,1);
+                snprintf(line,sizeof line,"Quests %u/%u [UP/DN]",jcnt?p.journal_sel+1u:0u,jcnt);
+                (void)div_ui_draw_text(&p.game,&ui,l+w-200,t+10,line,0xffffd080u,1);
+                draw_box(&p.game,l+w-70,t+32,28,18,0x29241du,0x9c7b42u);
+                (void)div_ui_draw_text(&p.game,&ui,l+w-66,t+36,"UP",0xffffffffu,1);
+                draw_box(&p.game,l+w-38,t+32,28,18,0x29241du,0x9c7b42u);
+                (void)div_ui_draw_text(&p.game,&ui,l+w-34,t+36,"DN",0xffffffffu,1);
+                for (uint32_t i=p.journal_scroll;i<jcnt && i<p.journal_scroll+8u && y+14<t+h-96;i++,y+=14) {
+                    const div_story_quest_t *jq=div_story_runtime_journal_get(&story,i);
+                    if (!jq) continue;
+                    if (i==p.journal_sel) fill(&p.game,l+10,y-1,w-88,13,0x3a2f1eu,220);
+                    snprintf(line,sizeof line,"%s %s",jq->state==DIV_QUEST_COMPLETED?"[DONE]":"[ACT]",jq->title);
+                    (void)div_ui_draw_text(&p.game,&ui,l+12,y,line,i==p.journal_sel?0xffffe080u:0xffffffffu,1);
                 }
-                snprintf(line,sizeof line,"Osiris: %u str %u rules %u goals",story.osiris_string_count,story.osiris_rules_executed,story.osiris_goals_completed);
-                (void)div_ui_draw_text(&p.game,&ui,l+12,y+4,line,0xffffd080u,1); y+=22;
-                const char *lore[32]; size_t n=collect_text_lines(&story.text_table,lore,32); unsigned shown=0;
-                for (size_t i=0;i<n && shown<2 && y+8<t+h-8;i++) if (!strchr(lore[i],'|')) {
-                    y=draw_wrapped_text(&p.game,&ui,l+12,y,w-24,t+h-8,lore[i]); ++shown;
+                const div_story_quest_t *selq=div_story_runtime_journal_get(&story,p.journal_sel);
+                y=t+h-92;
+                if (selq && selq->description[0]) {
+                    y=draw_wrapped_text(&p.game,&ui,l+12,y,w-24,t+h-38,selq->description);
+                } else {
+                    const char *lore[32]; size_t n=collect_text_lines(&story.text_table,lore,32);
+                    for (size_t i=0;i<n;i++) if (!strchr(lore[i],'|')) {
+                        y=draw_wrapped_text(&p.game,&ui,l+12,y,w-24,t+h-38,lore[i]); break;
+                    }
                 }
+                if (selq && selq->reward[0]) {
+                    snprintf(line,sizeof line,"Reward: %s",selq->reward);
+                    (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-36,line,0xff90e090u,1);
+                }
+                snprintf(line,sizeof line,"Osiris: %u str %u rules %u goals | %u dlg",story.osiris_string_count,story.osiris_rules_executed,story.osiris_goals_completed,story.dialog_id_count);
+                (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-20,line,0xffffd080u,1);
             } else if (p.modal==3) {
                 int y=t+38;
 #define CHARACTER_LINE(...) do { snprintf(line,sizeof line,__VA_ARGS__); (void)div_ui_draw_text(&p.game,&ui,l+12,y,line,0xffffffffu,1); y+=20; } while (0)
@@ -1604,7 +1674,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-20,line,0xffffffffu,1);
             } else if (p.modal==5) {
                 (void)div_ui_draw_text(&p.game,&ui,l+12,t+36,active_dlg.speaker,0xffffd080u,1);
-                (void)draw_wrapped_text(&p.game,&ui,l+12,t+54,w-24,t+h-82,active_dlg.body);
+                if (p.dlg_history_count>0u) {
+                    snprintf(line,sizeof line,"Prev: %.60s",p.dlg_history[p.dlg_history_count-1u]);
+                    (void)div_ui_draw_text(&p.game,&ui,l+12,t+50,line,0xffa09888u,1);
+                }
+                (void)draw_wrapped_text(&p.game,&ui,l+12,t+66,w-24,t+h-82,active_dlg.body);
                 for (uint32_t i=0;i<active_dlg.choice_count && i<5;i++) {
                     snprintf(line,sizeof line,"[%u] %s",i+1,active_dlg.choices[i].text);
                     (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-76+(int)i*14,line,0xffffffffu,1);

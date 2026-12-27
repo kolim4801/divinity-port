@@ -18,11 +18,14 @@ typedef struct { char text[128]; uint32_t osiris_fact_id; uint32_t quest_id; uin
 typedef struct { char speaker[64]; char body[320]; div_story_dialog_choice_t choices[5]; uint32_t choice_count; uint32_t voice_cue_id; uint32_t dialog_id; } div_story_dialog_t;
 typedef struct {
     char speaker[64];
-    char npc_lines[4][240];
+    char filename[64];
+    char (*npc_lines)[240];
     uint32_t npc_line_count;
-    char hero_choices[3][128];
-    uint8_t hero_reply_stage[3];
+    uint32_t npc_line_cap;
+    char (*hero_choices)[128];
+    uint8_t *hero_reply_stage;
     uint32_t hero_choice_count;
+    uint32_t hero_choice_cap;
 } div_story_bd_dialog_t;
 typedef struct {
     void (*on_set_hp)(void *user, const char *npc_name, int32_t hp);
@@ -47,6 +50,7 @@ typedef struct {
     bool has_dd1_dialogs;
     bool current_dd1_open;
     uint32_t current_dd1_dialog_id, current_dd1_node_gidx, dd1_choice_page;
+    uint32_t bd_choice_page;
     div_dd1_dialog_ids_t dd1_ids;
     div_dd1_dialog_txt_t dd1_txt;
     div_dd1_dialogs_div_t dd1_div;
@@ -80,6 +84,9 @@ bool div_story_runtime_build_dd1_tree(div_story_runtime_t *rt, uint32_t dialog_i
 void div_story_runtime_set_dd1_flag(div_story_runtime_t *rt, uint32_t flag_id, bool value);
 bool div_story_runtime_get_dd1_flag(const div_story_runtime_t *rt, uint32_t flag_id);
 void div_story_runtime_build_dialog(div_story_runtime_t *rt, bool is_bd, uint32_t npc_index, uint32_t stage, div_story_dialog_t *out_dlg);
+void div_story_runtime_build_dialog_for_npc(div_story_runtime_t *rt, bool is_bd, const char *npc_name, uint32_t npc_index, uint32_t stage, div_story_dialog_t *out_dlg);
+uint32_t div_story_runtime_journal_count(const div_story_runtime_t *rt);
+const div_story_quest_t *div_story_runtime_journal_get(const div_story_runtime_t *rt, uint32_t index);
 div_status_t div_story_runtime_choose(div_story_runtime_t *rt, const div_story_dialog_choice_t *choice, char *out_msg, size_t msg_cap);
 void div_story_runtime_on_enemy_killed(div_story_runtime_t *rt, uint32_t enemy_kind);
 uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div_story_callbacks_t *cbs, void *user);

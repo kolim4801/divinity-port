@@ -164,6 +164,53 @@ static bool grow_bd_dialogs(div_story_runtime_t *rt)
     return true;
 }
 
+static void free_bd_dialog(div_story_bd_dialog_t *d)
+{
+    if (!d) return;
+    free(d->npc_lines);
+    free(d->hero_choices);
+    free(d->hero_reply_stage);
+    d->npc_lines = NULL;
+    d->hero_choices = NULL;
+    d->hero_reply_stage = NULL;
+    d->npc_line_count = d->npc_line_cap = 0;
+    d->hero_choice_count = d->hero_choice_cap = 0;
+}
+
+static bool grow_u32_refs(dialog_ref_t **arr, uint32_t *cap, uint32_t need)
+{
+    if (need <= *cap) return true;
+    uint32_t next = *cap ? *cap * 2u : 16u;
+    while (next < need) {
+        if (next > UINT32_MAX / 2u) return false;
+        next *= 2u;
+    }
+    size_t bytes = 0;
+    if (!size_mul_ok((size_t)next, sizeof **arr, &bytes)) return false;
+    dialog_ref_t *p = realloc(*arr, bytes);
+    if (!p) return false;
+    *arr = p;
+    *cap = next;
+    return true;
+}
+
+static bool grow_nodes(dialog_node_t **arr, uint32_t *cap, uint32_t need)
+{
+    if (need <= *cap) return true;
+    uint32_t next = *cap ? *cap * 2u : 64u;
+    while (next < need) {
+        if (next > UINT32_MAX / 2u) return false;
+        next *= 2u;
+    }
+    size_t bytes = 0;
+    if (!size_mul_ok((size_t)next, sizeof **arr, &bytes)) return false;
+    dialog_node_t *p = realloc(*arr, bytes);
+    if (!p) return false;
+    *arr = p;
+    *cap = next;
+    return true;
+}
+
 static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, const char *name, bool populate_preview)
 {
     char file[PATH_CAP];
@@ -172,16 +219,18 @@ static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, co
     size_t len;
     uint8_t *buf = read_file(file, &len);
     if (!buf) return DIV_OK;
+    div_status_t status = DIV_OK;
     div_story_bd_dialog_t dlg = {0};
-    copy_text(dlg.speaker, sizeof dlg.speaker, name);
-    char *dot = strrchr(dlg.speaker, '.');
-    if (dot) *dot = '\0';
-    dialog_ref_t npc[4], hero[3];
-    uint32_t nc = 0, hc = 0;
-    dialog_node_t nodes[64] = {0};
-    uint32_t node_count = 0;
-    dialog_node_t *current = NULL;
-    uint8_t npc_map[4] = {UINT8_MAX, UINT8_MAX, UINT8_MAX, UINT8_MAX};
+    copy_text(dlg.filename, sizeof dlg.filename, name);
+    char *fdot = strrchr(dlg.filename, '.');
+    if (fdot) *fdot = '\0';
+    copy_text(dlg.speaker, sizeof dlg.speaker, dlg.filename);
+    dialog_ref_t *npc = NULL, *hero = NULL;
+    uint32_t nc = 0, npc_cap = 0, hc = 0, hero_cap = 0;
+    dialog_node_t *nodes = NULL;
+    uint32_t node_count = 0, node_cap = 0;
+    int32_t current_idx = -1;
+    uint8_t *npc_map = NULL;
     int kind = 0;
     for (char *line = strtok((char *)buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
         while (isspace((unsigned char)*line)) ++line;
@@ -189,89 +238,135 @@ static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, co
             char *start = strchr(line, '"');
             if (start) { char *end = strchr(++start, '"'); if (end) { *end = '\0'; copy_text(dlg.speaker, sizeof dlg.speaker, start); } }
         } else if (strncmp(line, "node", 4) == 0 && isspace((unsigned char)line[4])) {
-    char node[32];
-    kind = 0;
-    current = node_count < 64u ? &nodes[node_count++] : NULL;
-    if (sscanf(line, "node %31s", node) == 1) {
-        if (strcmp(node, "TEXT_NPC") == 0) kind = 1;
-        else if (strcmp(node, "TEXT_HERO") == 0) kind = 2;
-        else if (strncmp(node, "BLOCK_", 6) == 0) kind = 3;
-        if (current) {
-            current->kind = kind; current->index = -1;
-            char *id = line + 4;
-            while (isspace((unsigned char)*id)) ++id;
-            while (*id && !isspace((unsigned char)*id)) ++id;
+            char node[32];
+            kind = 0;
+            current_idx = -1;
+            if (!grow_nodes(&nodes, &node_cap, node_count + 1u)) { status = DIV_ERR_INTERNAL; break; }
+            dialog_node_t *cur = &nodes[node_count];
+            memset(cur, 0, sizeof *cur);
+            cur->index = -1;
+            current_idx = (int32_t)node_count++;
+            if (sscanf(line, "node %31s", node) == 1) {
+                if (strcmp(node, "TEXT_NPC") == 0) kind = 1;
+                else if (strcmp(node, "TEXT_HERO") == 0) kind = 2;
+                else if (strncmp(node, "BLOCK_", 6) == 0) kind = 3;
+                cur->kind = kind;
+                char *id = line + 4;
+                while (isspace((unsigned char)*id)) ++id;
+                while (*id && !isspace((unsigned char)*id)) ++id;
+                while (isspace((unsigned char)*id) || *id == '<') ++id;
+                cur->has_id = sscanf(id, "%d ,%d ,%d ,%d", &cur->id.v[0], &cur->id.v[1], &cur->id.v[2], &cur->id.v[3]) == 4;
+            }
+        } else if (current_idx >= 0 && strncmp(line, "connected to", 12) == 0) {
+            dialog_node_t *cur = &nodes[current_idx];
+            char *id = line + 12;
             while (isspace((unsigned char)*id) || *id == '<') ++id;
-            current->has_id = sscanf(id, "%d ,%d ,%d ,%d", &current->id.v[0], &current->id.v[1], &current->id.v[2], &current->id.v[3]) == 4;
-        }
-    }
-} else if (current && strncmp(line, "connected to", 12) == 0) {
-    char *id = line + 12;
-    while (isspace((unsigned char)*id) || *id == '<') ++id;
-    if (!current->has_target) current->has_target = sscanf(id, "%d ,%d ,%d ,%d", &current->target.v[0], &current->target.v[1], &current->target.v[2], &current->target.v[3]) == 4;
-} else if (current && strncmp(line, "id", 2) == 0 && isspace((unsigned char)line[2])) {
-    char *id = line + 2;
-    while (isspace((unsigned char)*id) || *id == '<') ++id;
-    current->has_id = sscanf(id, "%d ,%d ,%d ,%d", &current->id.v[0], &current->id.v[1], &current->id.v[2], &current->id.v[3]) == 4;
-} else if (strncmp(line, "text", 4) == 0 && isspace((unsigned char)line[4])) {
-    dialog_ref_t ref;
-    if (sscanf(line, "text %d ,%d ,%d ,%d", &ref.v[0], &ref.v[1], &ref.v[2], &ref.v[3]) == 4) {
-        if (kind == 1 && nc < 4u) { if (current) current->index = (int)nc; npc[nc++] = ref; }
-        if (kind == 2 && hc < 3u) { if (current) current->index = (int)hc; hero[hc++] = ref; }
-    }
+            if (!cur->has_target) cur->has_target = sscanf(id, "%d ,%d ,%d ,%d", &cur->target.v[0], &cur->target.v[1], &cur->target.v[2], &cur->target.v[3]) == 4;
+        } else if (current_idx >= 0 && strncmp(line, "id", 2) == 0 && isspace((unsigned char)line[2])) {
+            dialog_node_t *cur = &nodes[current_idx];
+            char *id = line + 2;
+            while (isspace((unsigned char)*id) || *id == '<') ++id;
+            cur->has_id = sscanf(id, "%d ,%d ,%d ,%d", &cur->id.v[0], &cur->id.v[1], &cur->id.v[2], &cur->id.v[3]) == 4;
+        } else if (strncmp(line, "text", 4) == 0 && isspace((unsigned char)line[4])) {
+            dialog_ref_t ref;
+            if (sscanf(line, "text %d ,%d ,%d ,%d", &ref.v[0], &ref.v[1], &ref.v[2], &ref.v[3]) == 4) {
+                if (kind == 1) {
+                    if (!grow_u32_refs(&npc, &npc_cap, nc + 1u)) { status = DIV_ERR_INTERNAL; break; }
+                    if (current_idx >= 0) nodes[current_idx].index = (int)nc;
+                    npc[nc++] = ref;
+                } else if (kind == 2) {
+                    if (!grow_u32_refs(&hero, &hero_cap, hc + 1u)) { status = DIV_ERR_INTERNAL; break; }
+                    if (current_idx >= 0) nodes[current_idx].index = (int)hc;
+                    hero[hc++] = ref;
+                }
+            }
         }
     }
     free(buf);
-    if (n < 4) return DIV_OK;
-    memcpy(file + n - 4, ".gsm", 5);
-    buf = read_file(file, &len);
-    if (buf) {
-        for (char *line = strtok((char *)buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
-            int col, a, b, c, d, offset = 0;
-            if (sscanf(line, " %d ,%d ,%d ,%d ,%d , %n", &col, &a, &b, &c, &d, &offset) != 5 || !offset) continue;
-            char *text = line + offset;
-            if (*text++ != '"') continue;
-            char *end = strrchr(text, '"');
-            if (!end || end == text) continue;
-            *end = '\0';
-            for (uint32_t i = 0; i < nc; ++i)
-                if (npc[i].v[0] == a && npc[i].v[1] == b && npc[i].v[2] == c && npc[i].v[3] == d)
-                    copy_text(dlg.npc_lines[i], sizeof dlg.npc_lines[i], text);
-            for (uint32_t i = 0; i < hc; ++i)
-                if (hero[i].v[0] == a && hero[i].v[1] == b && hero[i].v[2] == c && hero[i].v[3] == d)
-                    copy_text(dlg.hero_choices[i], sizeof dlg.hero_choices[i], text);
-        }
-        free(buf);
+    buf = NULL;
+    if (status != DIV_OK) goto cleanup;
+    if (nc > 0u) {
+        dlg.npc_lines = calloc(nc, sizeof(*dlg.npc_lines));
+        npc_map = malloc(nc);
+        if (!dlg.npc_lines || !npc_map) { status = DIV_ERR_INTERNAL; goto cleanup; }
+        dlg.npc_line_cap = nc;
+        memset(npc_map, UINT8_MAX, nc);
     }
-    for (uint32_t i = 0; i < nc; ++i)
-        if (dlg.npc_lines[i][0]) { npc_map[i] = (uint8_t)dlg.npc_line_count; if (i != dlg.npc_line_count) memcpy(dlg.npc_lines[dlg.npc_line_count], dlg.npc_lines[i], sizeof dlg.npc_lines[i]); ++dlg.npc_line_count; }
-    for (uint32_t i = 0; i < hc; ++i)
-if (dlg.hero_choices[i][0]) {
-    uint32_t h = dlg.hero_choice_count;
-    if (i != h) memcpy(dlg.hero_choices[h], dlg.hero_choices[i], sizeof dlg.hero_choices[i]);
-    uint8_t reply = dlg.npc_line_count ? (uint8_t)(h % dlg.npc_line_count) : 0;
-    for (uint32_t j = 0; j < node_count; ++j) if (nodes[j].kind == 2 && nodes[j].index == (int)i) {
-        dialog_node_t *cur = &nodes[j];
-        for (unsigned hop = 0; hop < 5u && cur->has_target; ++hop) {
-            dialog_node_t *next = NULL;
-            for (uint32_t k = 0; k < node_count; ++k)
-                if (nodes[k].has_id && memcmp(nodes[k].id.v, cur->target.v, sizeof cur->target.v) == 0) { next = &nodes[k]; break; }
-            if (!next) break;
-            if (next->kind == 1) { if (next->index >= 0 && npc_map[next->index] != UINT8_MAX) reply = npc_map[next->index]; break; }
-            if (next->kind != 3) break;
-            cur = next;
-        }
-        break;
+    if (hc > 0u) {
+        dlg.hero_choices = calloc(hc, sizeof(*dlg.hero_choices));
+        dlg.hero_reply_stage = calloc(hc, sizeof(*dlg.hero_reply_stage));
+        if (!dlg.hero_choices || !dlg.hero_reply_stage) { status = DIV_ERR_INTERNAL; goto cleanup; }
+        dlg.hero_choice_cap = hc;
     }
-    dlg.hero_reply_stage[h] = reply; ++dlg.hero_choice_count;
-}
-    if (!grow_bd_dialogs(rt)) return DIV_ERR_INTERNAL;
+    if (n >= 4) {
+        memcpy(file + n - 4, ".gsm", 5);
+        buf = read_file(file, &len);
+        if (buf) {
+            for (char *line = strtok((char *)buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+                int col, a, b, c, d, offset = 0;
+                if (sscanf(line, " %d ,%d ,%d ,%d ,%d , %n", &col, &a, &b, &c, &d, &offset) != 5 || !offset) continue;
+                char *text = line + offset;
+                if (*text++ != '"') continue;
+                char *end = strrchr(text, '"');
+                if (!end || end == text) continue;
+                *end = '\0';
+                for (uint32_t i = 0; i < nc; ++i)
+                    if (npc[i].v[0] == a && npc[i].v[1] == b && npc[i].v[2] == c && npc[i].v[3] == d)
+                        copy_text(dlg.npc_lines[i], sizeof dlg.npc_lines[i], text);
+                for (uint32_t i = 0; i < hc; ++i)
+                    if (hero[i].v[0] == a && hero[i].v[1] == b && hero[i].v[2] == c && hero[i].v[3] == d)
+                        copy_text(dlg.hero_choices[i], sizeof dlg.hero_choices[i], text);
+            }
+            free(buf);
+            buf = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < nc; ++i) {
+        if (dlg.npc_lines[i][0]) {
+            npc_map[i] = (uint8_t)(dlg.npc_line_count < 255u ? dlg.npc_line_count : 254u);
+            if (i != dlg.npc_line_count)
+                memcpy(dlg.npc_lines[dlg.npc_line_count], dlg.npc_lines[i], sizeof dlg.npc_lines[i]);
+            ++dlg.npc_line_count;
+        }
+    }
+    for (uint32_t i = 0; i < hc; ++i) {
+        if (dlg.hero_choices[i][0]) {
+            uint32_t h = dlg.hero_choice_count;
+            if (i != h) memcpy(dlg.hero_choices[h], dlg.hero_choices[i], sizeof dlg.hero_choices[i]);
+            uint8_t reply = dlg.npc_line_count ? (uint8_t)(h % dlg.npc_line_count) : 0;
+            for (uint32_t j = 0; j < node_count; ++j) if (nodes[j].kind == 2 && nodes[j].index == (int)i) {
+                dialog_node_t *cur = &nodes[j];
+                for (unsigned hop = 0; hop < 32u && cur->has_target; ++hop) {
+                    dialog_node_t *next = NULL;
+                    for (uint32_t k = 0; k < node_count; ++k)
+                        if (nodes[k].has_id && memcmp(nodes[k].id.v, cur->target.v, sizeof cur->target.v) == 0) { next = &nodes[k]; break; }
+                    if (!next) break;
+                    if (next->kind == 1) { if (next->index >= 0 && (uint32_t)next->index < nc && npc_map[next->index] != UINT8_MAX) reply = npc_map[next->index]; break; }
+                    if (next->kind != 3) break;
+                    cur = next;
+                }
+                break;
+            }
+            dlg.hero_reply_stage[h] = reply;
+            ++dlg.hero_choice_count;
+        }
+    }
+    if (!grow_bd_dialogs(rt)) { status = DIV_ERR_INTERNAL; goto cleanup; }
     rt->all_bd_dialogs[rt->all_bd_dialog_count++] = dlg;
     ++rt->dialog_id_count;
     if (populate_preview && rt->bd_dialog_count < 8u) rt->bd_dialogs[rt->bd_dialog_count++] = dlg;
     else if (populate_preview && dlg.npc_line_count && dlg.hero_choice_count)
         for (uint32_t i = 0; i < 8u; ++i) if (!rt->bd_dialogs[i].hero_choice_count) { rt->bd_dialogs[i] = dlg; break; }
-    return DIV_OK;
+    /* Ownership transferred to rt->all_bd_dialogs; clear local copy to avoid double-free. */
+    memset(&dlg, 0, sizeof dlg);
+cleanup:
+    free(buf);
+    free(npc);
+    free(hero);
+    free(nodes);
+    free(npc_map);
+    free_bd_dialog(&dlg);
+    return status;
 }
 
 static bool quest_id_used(const div_story_runtime_t *rt, uint32_t id)
@@ -437,6 +532,9 @@ done:
     return status;
 }
 
+static bool ci_eq(const char *a, const char *b);
+static void seed_dd1_quests_from_story(div_story_runtime_t *rt);
+
 /* Caller must pass uninitialized/zeroed *rt; call div_story_runtime_free() before reusing. */
 div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_dir, bool is_bd)
 {
@@ -474,6 +572,7 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
                     rt->osiris_string_count = db.info.section_word1;
                     for (uint32_t i = 0; i < db.func_count && i < 256u; ++i)
                         (void)div_ada_osiris_assert_fact(1000u + i, 0u, 0u);
+                    seed_dd1_quests_from_story(rt);
                 } else {
                     div_osiris_compiled_story_t cs = {0};
                     if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
@@ -723,19 +822,76 @@ bool div_story_runtime_build_dd1_tree(div_story_runtime_t *rt, uint32_t dialog_i
     return true;
 }
 
+static bool ci_eq(const char *a, const char *b);
+static void apply_dd1_quest_events(div_story_runtime_t *rt, const char *dialog_name)
+{
+    if (!rt || !rt->has_story_db || !dialog_name || !dialog_name[0]) return;
+    for (uint32_t i = 0; i < rt->story_db.quest_event_count; ++i) {
+        const div_osiris_quest_event_bind_t *qe = &rt->story_db.quest_events[i];
+        if (!ci_eq(qe->dialog_name, dialog_name)) continue;
+        uint8_t st = qe->status >= 2 ? DIV_QUEST_COMPLETED : (qe->status == 1 ? DIV_QUEST_ACTIVE : DIV_QUEST_INACTIVE);
+        for (uint32_t q = 0; q < rt->all_quest_count; ++q) {
+            if (ci_eq(rt->all_quests[q].title, qe->quest_name))
+                rt->all_quests[q].state = st;
+        }
+        for (uint32_t q = 0; q < rt->quest_count; ++q) {
+            if (ci_eq(rt->quests[q].title, qe->quest_name)) {
+                rt->quests[q].state = st;
+                if (st == DIV_QUEST_COMPLETED) (void)div_ada_quest_complete(q + 1u);
+            }
+        }
+    }
+}
+
+static void seed_dd1_quests_from_story(div_story_runtime_t *rt)
+{
+    if (!rt || !rt->has_story_db) return;
+    for (uint32_t i = 0; i < rt->story_db.quest_event_count; ++i) {
+        const char *qname = rt->story_db.quest_events[i].quest_name;
+        if (!qname || !qname[0]) continue;
+        bool exists = false;
+        for (uint32_t j = 0; j < rt->all_quest_count; ++j) {
+            if (ci_eq(rt->all_quests[j].title, qname)) { exists = true; break; }
+        }
+        if (exists) continue;
+        if (!grow_quests(rt)) break;
+        div_story_quest_t q = {0};
+        q.id = unique_quest_id(rt, 0u);
+        copy_text(q.title, sizeof q.title, qname);
+        copy_text(q.description, sizeof q.description, rt->story_db.quest_events[i].dialog_name[0] ? rt->story_db.quest_events[i].dialog_name : "Story objective");
+        copy_text(q.reward, sizeof q.reward, "XP & Reputation");
+        q.state = rt->story_db.quest_events[i].status >= 2 ? DIV_QUEST_COMPLETED : DIV_QUEST_ACTIVE;
+        rt->all_quests[rt->all_quest_count++] = q;
+    }
+}
+
 static void choice(div_story_dialog_t *d, uint32_t i, const char *text, uint32_t fact, uint32_t quest, uint8_t effect)
 {
     copy_text(d->choices[i].text, sizeof(d->choices[i].text), text);
     d->choices[i].osiris_fact_id = fact; d->choices[i].quest_id = quest; d->choices[i].effect = effect;
 }
-void div_story_runtime_build_dialog(div_story_runtime_t *rt, bool is_bd, uint32_t npc_index, uint32_t stage, div_story_dialog_t *d)
+void div_story_runtime_build_dialog_for_npc(div_story_runtime_t *rt, bool is_bd, const char *npc_name, uint32_t npc_index, uint32_t stage, div_story_dialog_t *d)
 {
     if (!d) return;
     memset(d, 0, sizeof(*d)); d->choice_count = 3;
     if (!is_bd && rt && rt->has_dd1_dialogs && rt->dd1_div.dialog_count > 0) {
         uint32_t dialog_id = rt->dd1_div.dialogs[npc_index % rt->dd1_div.dialog_count].dialog_id;
+        if (npc_name && npc_name[0]) {
+            const div_osiris_npc_dialog_bind_t *bind = div_story_runtime_find_npc_dialog(rt, npc_name);
+            if (bind && bind->dialog_name[0]) {
+                for (uint32_t k = 0; k < rt->dd1_ids.dialog_count; ++k) {
+                    if (rt->dd1_ids.dialogs[k].name[0] && ci_eq(rt->dd1_ids.dialogs[k].name, bind->dialog_name)) {
+                        dialog_id = rt->dd1_ids.dialogs[k].id;
+                        break;
+                    }
+                }
+            }
+        }
         uint32_t node_gidx = stage == 0u ? UINT32_MAX : stage - 1u;
-        if (div_story_runtime_build_dd1_tree(rt, dialog_id, node_gidx, d)) return;
+        if (div_story_runtime_build_dd1_tree(rt, dialog_id, node_gidx, d)) {
+            apply_dd1_quest_events(rt, d->speaker);
+            return;
+        }
         rt->current_dd1_open = false; rt->dd1_choice_page = 0u;
         const char *name = div_dd1_dialog_ids_find_dialog(&rt->dd1_ids, dialog_id);
         d->dialog_id = dialog_id;
@@ -753,24 +909,51 @@ void div_story_runtime_build_dialog(div_story_runtime_t *rt, bool is_bd, uint32_
         choice(d, 0, "Help me escape this cell", 14, 1, DIV_DLG_EFF_COMPLETE_QUEST);
         choice(d, 1, "Bind the Death Knight ally", 14, 3, DIV_DLG_EFF_UNLOCK_DK);
         choice(d, 2, "Restore my strength", 10, 0, DIV_DLG_EFF_HEAL);
-        if (rt && rt->bd_dialog_count) {
+        const div_story_bd_dialog_t *dlg = NULL;
+        if (rt && npc_name && npc_name[0] && rt->all_bd_dialog_count > 0u) {
+            const div_osiris_npc_dialog_bind_t *bind = div_story_runtime_find_npc_dialog(rt, npc_name);
+            const char *target = (bind && bind->dialog_name[0]) ? bind->dialog_name : npc_name;
+            for (uint32_t i = 0; i < rt->all_bd_dialog_count; ++i) {
+                if (ci_eq(rt->all_bd_dialogs[i].filename, target) || ci_eq(rt->all_bd_dialogs[i].speaker, target)) {
+                    dlg = &rt->all_bd_dialogs[i];
+                    break;
+                }
+            }
+        }
+        if (!dlg && rt && rt->bd_dialog_count) {
             uint32_t selected = npc_index % rt->bd_dialog_count;
             if (npc_index == 0u)
                 for (uint32_t i = 0; i < rt->bd_dialog_count; ++i)
                     if (rt->bd_dialogs[i].hero_choice_count) { selected = i; break; }
-            const div_story_bd_dialog_t *dlg = &rt->bd_dialogs[selected];
-            if (dlg->npc_line_count || dlg->hero_choice_count) {
-                copy_text(d->speaker, sizeof d->speaker, dlg->speaker);
-                d->choice_count = 0;
-                for (uint32_t i = 0; i < dlg->hero_choice_count && i < 3u; ++i) {
+            dlg = &rt->bd_dialogs[selected];
+        }
+        if (dlg && (dlg->npc_line_count || dlg->hero_choice_count)) {
+            copy_text(d->speaker, sizeof d->speaker, dlg->speaker);
+            d->choice_count = 0;
+            uint32_t total = dlg->hero_choice_count;
+            if (total > 3u) {
+                uint32_t per_page = 2u;
+                uint32_t pages = (total + per_page - 1u) / per_page;
+                uint32_t page = rt->bd_choice_page % pages;
+                uint32_t start = page * per_page;
+                for (uint32_t i = start; i < total && i < start + per_page && d->choice_count < 2u; ++i) {
                     choice(d, d->choice_count, dlg->hero_choices[i], 10, 0, DIV_DLG_EFF_NEXT);
                     d->choices[d->choice_count++].next_stage = dlg->hero_reply_stage[i];
                 }
-                choice(d, d->choice_count++, "Bind the Death Knight ally", 14, 0, DIV_DLG_EFF_UNLOCK_DK);
-                choice(d, d->choice_count++, "Farewell", 0, 0, DIV_DLG_EFF_CLOSE);
-                copy_text(d->body, sizeof d->body, dlg->npc_line_count ? dlg->npc_lines[stage % dlg->npc_line_count] : body);
-                return;
+                choice(d, d->choice_count, page + 1u < pages ? "More options..." : "First options...", 0, 0, DIV_DLG_EFF_NEXT);
+                d->choices[d->choice_count].is_page_turn = true;
+                d->choices[d->choice_count].next_stage = stage;
+                d->choices[d->choice_count++].choice_page = (page + 1u) % pages;
+            } else {
+                for (uint32_t i = 0; i < total && i < 3u; ++i) {
+                    choice(d, d->choice_count, dlg->hero_choices[i], 10, 0, DIV_DLG_EFF_NEXT);
+                    d->choices[d->choice_count++].next_stage = dlg->hero_reply_stage[i];
+                }
             }
+            choice(d, d->choice_count++, "Bind the Death Knight ally", 14, 0, DIV_DLG_EFF_UNLOCK_DK);
+            choice(d, d->choice_count++, "Farewell", 0, 0, DIV_DLG_EFF_CLOSE);
+            copy_text(d->body, sizeof d->body, dlg->npc_line_count ? dlg->npc_lines[stage % dlg->npc_line_count] : body);
+            return;
         }
     } else if (npc_index == 1u) {
         copy_text(d->speaker, sizeof(d->speaker), "Elder Healer");
@@ -814,6 +997,25 @@ void div_story_runtime_build_dialog(div_story_runtime_t *rt, bool is_bd, uint32_
             }
         }
     }
+}
+
+void div_story_runtime_build_dialog(div_story_runtime_t *rt, bool is_bd, uint32_t npc_index, uint32_t stage, div_story_dialog_t *d)
+{
+    div_story_runtime_build_dialog_for_npc(rt, is_bd, NULL, npc_index, stage, d);
+}
+
+uint32_t div_story_runtime_journal_count(const div_story_runtime_t *rt)
+{
+    if (!rt) return 0u;
+    return rt->all_quest_count > 0u ? rt->all_quest_count : rt->quest_count;
+}
+
+const div_story_quest_t *div_story_runtime_journal_get(const div_story_runtime_t *rt, uint32_t index)
+{
+    if (!rt) return NULL;
+    if (rt->all_quest_count > 0u)
+        return index < rt->all_quest_count ? &rt->all_quests[index] : NULL;
+    return index < rt->quest_count ? &rt->quests[index] : NULL;
 }
 static void step(div_story_runtime_t *rt)
 {
@@ -873,9 +1075,15 @@ div_status_t div_story_runtime_choose(div_story_runtime_t *rt, const div_story_d
             if (rt->dd1_div.links[cur->link_offset + k].target_tag == found->tag) { linked = true; break; }
         if (!linked || found->global_index == UINT32_MAX || !dd1_node_allowed(rt, found)) return DIV_ERR_INVALID;
         dd1_node_apply_flags(rt, found);
+        apply_dd1_quest_events(rt, div_dd1_dialog_ids_find_dialog(&rt->dd1_ids, c->dialog_id));
         rt->dd1_choice_page = 0u;
         rt->current_dd1_open = true; rt->current_dd1_dialog_id = c->dialog_id; rt->current_dd1_node_gidx = c->node_gidx;
         if (cap) copy_text(out_msg, cap, "The conversation continues.");
+        return DIV_OK;
+    }
+    if (c->is_page_turn) {
+        rt->bd_choice_page = c->choice_page;
+        if (cap) copy_text(out_msg, cap, "Showing more options.");
         return DIV_OK;
     }
     if (c->osiris_fact_id) { (void)div_ada_osiris_assert_fact(c->osiris_fact_id, c->quest_id, c->effect); step(rt); }
@@ -1023,6 +1231,8 @@ void div_story_runtime_free(div_story_runtime_t *rt)
         if (rt->has_story_db) div_story000_db_free(&rt->story_db);
         div_text_cmp_free(&rt->text_table); div_dd1_dialog_ids_free(&rt->dd1_ids);
         div_dd1_dialog_txt_free(&rt->dd1_txt); div_dd1_dialogs_div_free(&rt->dd1_div);
+        for (uint32_t i = 0; i < rt->all_bd_dialog_count; ++i)
+            free_bd_dialog(&rt->all_bd_dialogs[i]);
         free(rt->all_quests); free(rt->all_bd_dialogs); memset(rt, 0, sizeof(*rt));
     }
 }
