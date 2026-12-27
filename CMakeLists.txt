@@ -94,7 +94,8 @@ add_library(div_audio STATIC
 add_library(div_media STATIC
     src_c/media/div_bink1.c
     src_c/media/div_mpeg1.c
-    src_c/media/div_mpeg1_video.c)
+    src_c/media/div_mpeg1_video.c
+    src_c/media/div_mpeg1_audio.c)
 if(UNIX)
     target_link_libraries(div_media PUBLIC m)
 endif()

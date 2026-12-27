@@ -279,3 +279,699 @@ div_status_t div_bink_probe_summary(const uint8_t *data, size_t data_size,
     *out_keyframes = count;
     return DIV_OK;
 }
+
+/* --- Stateful ISO/IEC 11172-2 MPEG-1 I/P/B Video Decoder --- */
+
+static const uint32_t k_mpeg1_fps_num[16] = {
+    0, 24000, 24, 25, 30000, 30, 50, 60000, 60, 0, 0, 0, 0, 0, 0, 0
+};
+static const uint32_t k_mpeg1_fps_den[16] = {
+    1, 1001, 1, 1, 1001, 1, 1, 1001, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
+void div_mpeg1_video_decoder_init(div_mpeg1_video_decoder_t *dec)
+{
+    if (!dec) return;
+    memset(dec, 0, sizeof *dec);
+    for (unsigned i = 0; i < 64; ++i) {
+        dec->intra_q[i] = q_def[zig[i]];
+        dec->non_intra_q[i] = 16u;
+    }
+    for (int x = 0; x < 8; ++x)
+        for (int u = 0; u < 8; ++u)
+            dec->idct_c[x][u] = cos((2 * x + 1) * u * 3.14159265358979323846 / 16.0) *
+                                (u == 0 ? 0.70710678118654752440 : 1.0) * 0.5;
+    dec->fps_num = 25u;
+    dec->fps_den = 1u;
+}
+
+void div_mpeg1_video_decoder_free(div_mpeg1_video_decoder_t *dec)
+{
+    if (!dec) return;
+    free(dec->ref_fwd_y); free(dec->ref_fwd_cb); free(dec->ref_fwd_cr);
+    free(dec->ref_bwd_y); free(dec->ref_bwd_cb); free(dec->ref_bwd_cr);
+    free(dec->cur_y); free(dec->cur_cb); free(dec->cur_cr);
+    memset(dec, 0, sizeof *dec);
+}
+
+void div_mpeg1_video_decoder_flush_refs(div_mpeg1_video_decoder_t *dec)
+{
+    if (!dec) return;
+    dec->has_fwd = false;
+    dec->has_bwd = false;
+    dec->has_pending_bwd = false;
+    dec->decoded_count = 0u;
+}
+
+static div_status_t alloc_decoder_planes(div_mpeg1_video_decoder_t *dec, uint32_t w, uint32_t h)
+{
+    if (dec->initialized && dec->width == w && dec->height == h) return DIV_OK;
+    free(dec->ref_fwd_y); free(dec->ref_fwd_cb); free(dec->ref_fwd_cr);
+    free(dec->ref_bwd_y); free(dec->ref_bwd_cb); free(dec->ref_bwd_cr);
+    free(dec->cur_y); free(dec->cur_cb); free(dec->cur_cr);
+    dec->ref_fwd_y = dec->ref_fwd_cb = dec->ref_fwd_cr = NULL;
+    dec->ref_bwd_y = dec->ref_bwd_cb = dec->ref_bwd_cr = NULL;
+    dec->cur_y = dec->cur_cb = dec->cur_cr = NULL;
+    dec->width = w; dec->height = h;
+    dec->mw = (w + 15u) / 16u; dec->mh = (h + 15u) / 16u;
+    dec->ys = dec->mw * 16u; dec->cs = dec->mw * 8u;
+    dec->yn = dec->ys * dec->mh * 16u; dec->cn = dec->cs * dec->mh * 8u;
+    dec->ref_fwd_y = calloc(dec->yn, 1); dec->ref_fwd_cb = calloc(dec->cn, 1); dec->ref_fwd_cr = calloc(dec->cn, 1);
+    dec->ref_bwd_y = calloc(dec->yn, 1); dec->ref_bwd_cb = calloc(dec->cn, 1); dec->ref_bwd_cr = calloc(dec->cn, 1);
+    dec->cur_y = calloc(dec->yn, 1); dec->cur_cb = calloc(dec->cn, 1); dec->cur_cr = calloc(dec->cn, 1);
+    if (!dec->ref_fwd_y || !dec->ref_fwd_cb || !dec->ref_fwd_cr ||
+        !dec->ref_bwd_y || !dec->ref_bwd_cb || !dec->ref_bwd_cr ||
+        !dec->cur_y || !dec->cur_cb || !dec->cur_cr) {
+        div_mpeg1_video_decoder_free(dec);
+        return DIV_ERR_INTERNAL;
+    }
+    memset(dec->ref_fwd_y, 16, dec->yn); memset(dec->ref_fwd_cb, 128, dec->cn); memset(dec->ref_fwd_cr, 128, dec->cn);
+    memset(dec->ref_bwd_y, 16, dec->yn); memset(dec->ref_bwd_cb, 128, dec->cn); memset(dec->ref_bwd_cr, 128, dec->cn);
+    dec->initialized = true;
+    dec->has_fwd = dec->has_bwd = dec->has_pending_bwd = false;
+    return DIV_OK;
+}
+
+div_status_t div_mpeg1_video_decode_seq_header(div_mpeg1_video_decoder_t *dec,
+                                               const uint8_t *es_data, size_t es_size)
+{
+    if (!dec || !es_data || es_size < 12u) return DIV_ERR_INVALID;
+    size_t seq = 0u;
+    while ((seq = start_code(es_data, es_size, seq)) < es_size && es_data[seq + 3] != 0xB3u) seq += 4u;
+    if (seq >= es_size || es_size - seq < 12u) return DIV_ERR_INVALID;
+    const uint8_t *p = es_data + seq;
+    uint32_t w = ((uint32_t)p[4] << 4) | (p[5] >> 4);
+    uint32_t h = (((uint32_t)p[5] & 15u) << 8) | p[6];
+    if (w < 16u || h < 16u || w > 1920u || h > 1088u) return DIV_ERR_INVALID;
+    uint32_t pr_code = p[7] & 0x0Fu;
+    if (k_mpeg1_fps_num[pr_code]) {
+        dec->fps_num = k_mpeg1_fps_num[pr_code];
+        dec->fps_den = k_mpeg1_fps_den[pr_code];
+    }
+    for (unsigned i = 0; i < 64; ++i) {
+        dec->intra_q[i] = q_def[zig[i]];
+        dec->non_intra_q[i] = 16u;
+    }
+    br_t br = { es_data, es_size, (seq + 11u) * 8u + 6u };
+    if (bits_left(&br) >= 2u) {
+        unsigned load_intra = get(&br, 1u);
+        if (load_intra) {
+            if (bits_left(&br) < 512u) return DIV_ERR_INVALID;
+            for (unsigned i = 0; i < 64; ++i) {
+                uint8_t v = (uint8_t)get(&br, 8u);
+                dec->intra_q[i] = v ? v : 1u;
+            }
+        }
+        if (bits_left(&br) >= 1u && get(&br, 1u)) {
+            if (bits_left(&br) < 512u) return DIV_ERR_INVALID;
+            for (unsigned i = 0; i < 64; ++i) {
+                uint8_t v = (uint8_t)get(&br, 8u);
+                dec->non_intra_q[i] = v ? v : 1u;
+            }
+        }
+    }
+    return alloc_decoder_planes(dec, w, h);
+}
+
+typedef struct { uint8_t quant, fwd, bwd, pat, intra; } mb_flags_t;
+
+static bool decode_mb_type(br_t *br, uint32_t pic_type, mb_flags_t *out)
+{
+    memset(out, 0, sizeof *out);
+    if (pic_type == 1u) {
+        if (bits_left(br) >= 1u && peek(br, 1u) == 1u) { skip(br, 1u); out->intra = 1u; return true; }
+        if (bits_left(br) >= 2u && peek(br, 2u) == 1u) { skip(br, 2u); out->intra = 1u; out->quant = 1u; return true; }
+        return false;
+    }
+    if (pic_type == 2u) {
+        if (bits_left(br) >= 1u && peek(br, 1u) == 1u) { skip(br, 1u); out->fwd = 1u; out->pat = 1u; return true; }
+        if (bits_left(br) >= 2u && peek(br, 2u) == 1u) { skip(br, 2u); out->pat = 1u; return true; }
+        if (bits_left(br) >= 3u && peek(br, 3u) == 1u) { skip(br, 3u); out->fwd = 1u; return true; }
+        if (bits_left(br) >= 5u) {
+            uint32_t v = peek(br, 5u);
+            if (v == 3u) { skip(br, 5u); out->intra = 1u; return true; }
+            if (v == 2u) { skip(br, 5u); out->quant = 1u; out->fwd = 1u; out->pat = 1u; return true; }
+            if (v == 1u) { skip(br, 5u); out->quant = 1u; out->pat = 1u; return true; }
+        }
+        if (bits_left(br) >= 6u && peek(br, 6u) == 1u) { skip(br, 6u); out->quant = 1u; out->intra = 1u; return true; }
+        return false;
+    }
+    /* B-picture */
+    if (bits_left(br) >= 2u) {
+        uint32_t v = peek(br, 2u);
+        if (v == 2u) { skip(br, 2u); out->fwd = 1u; out->bwd = 1u; return true; }
+        if (v == 3u) { skip(br, 2u); out->fwd = 1u; out->bwd = 1u; out->pat = 1u; return true; }
+    }
+    if (bits_left(br) >= 3u) {
+        uint32_t v = peek(br, 3u);
+        if (v == 2u) { skip(br, 3u); out->bwd = 1u; return true; }
+        if (v == 3u) { skip(br, 3u); out->bwd = 1u; out->pat = 1u; return true; }
+    }
+    if (bits_left(br) >= 4u) {
+        uint32_t v = peek(br, 4u);
+        if (v == 2u) { skip(br, 4u); out->fwd = 1u; return true; }
+        if (v == 3u) { skip(br, 4u); out->fwd = 1u; out->pat = 1u; return true; }
+    }
+    if (bits_left(br) >= 5u) {
+        uint32_t v = peek(br, 5u);
+        if (v == 3u) { skip(br, 5u); out->intra = 1u; return true; }
+        if (v == 2u) { skip(br, 5u); out->quant = 1u; out->fwd = 1u; out->bwd = 1u; out->pat = 1u; return true; }
+    }
+    if (bits_left(br) >= 6u) {
+        uint32_t v = peek(br, 6u);
+        if (v == 3u) { skip(br, 6u); out->quant = 1u; out->fwd = 1u; out->pat = 1u; return true; }
+        if (v == 2u) { skip(br, 6u); out->quant = 1u; out->bwd = 1u; out->pat = 1u; return true; }
+        if (v == 1u) { skip(br, 6u); out->quant = 1u; out->intra = 1u; return true; }
+    }
+    return false;
+}
+
+static bool decode_motion_code(br_t *br, int *out_code)
+{
+    static const struct { uint16_t code; uint8_t bits; int8_t val; } tbl[] = {
+        {1,1,0},{1,2,1},{1,3,2},{1,4,3},{3,6,4},{5,7,5},{4,7,6},{3,7,7},
+        {11,9,8},{10,9,9},{9,9,10},{17,10,11},{16,10,12},{15,10,13},{14,10,14},{13,10,15},{12,10,16}
+    };
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; ++i) {
+        if (bits_left(br) >= tbl[i].bits && peek(br, tbl[i].bits) == tbl[i].code) {
+            skip(br, tbl[i].bits);
+            int val = tbl[i].val;
+            if (val != 0) {
+                if (!bits_left(br)) return false;
+                if (get(br, 1u)) val = -val;
+            }
+            *out_code = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool update_mv(br_t *br, unsigned f_code, bool full_pel, int *pmv, int *out_hp_mv)
+{
+    int code = 0;
+    if (!decode_motion_code(br, &code)) return false;
+    unsigned r_size = f_code > 0u ? (f_code - 1u) : 0u;
+    int f = 1 << r_size;
+    int delta = code;
+    if (f != 1 && code != 0) {
+        if (bits_left(br) < r_size) return false;
+        int resid = (int)get(br, r_size);
+        delta = (abs(code) - 1) * f + resid + 1;
+        if (code < 0) delta = -delta;
+    }
+    int mv = *pmv + delta;
+    int lim = 16 * f;
+    if (mv < -lim) mv += 32 * f;
+    else if (mv >= lim) mv -= 32 * f;
+    *pmv = mv;
+    *out_hp_mv = full_pel ? (mv * 2) : mv;
+    return true;
+}
+
+/* ISO/IEC 11172-2 Table B.5 complete 63-entry coded_block_pattern VLC table (Kraft sum = 1.0). */
+static int decode_cbp(br_t *br)
+{
+    static const struct { uint16_t code; uint8_t bits; uint8_t cbp; } b5[63] = {
+        {7,3,60},{13,4,4},{12,4,8},{11,4,16},{10,4,32},
+        {19,5,12},{18,5,48},{17,5,20},{16,5,40},{15,5,28},{14,5,44},{13,5,52},{12,5,56},
+        {11,5,1},{10,5,61},{9,5,2},{8,5,62},
+        {15,6,24},{14,6,36},{13,6,3},{12,6,63},
+        {23,7,5},{22,7,9},{21,7,17},{20,7,33},{19,7,6},{18,7,10},{17,7,18},{16,7,34},
+        {0x1F,8,7},{0x1E,8,11},{0x1D,8,19},{0x1C,8,35},
+        {0x1B,8,13},{0x1A,8,49},{0x19,8,21},{0x18,8,41},
+        {0x17,8,14},{0x16,8,50},{0x15,8,22},{0x14,8,42},
+        {0x13,8,15},{0x12,8,51},{0x11,8,23},{0x10,8,43},
+        {0x0F,8,25},{0x0E,8,37},{0x0D,8,26},{0x0C,8,38},
+        {0x0B,8,29},{0x0A,8,45},{0x09,8,53},{0x08,8,57},
+        {0x07,8,30},{0x06,8,46},{0x05,8,54},{0x04,8,58},
+        {7,9,31},{6,9,47},{5,9,55},{4,9,59},{3,9,27},{2,9,39}
+    };
+    for (size_t i = 0; i < sizeof b5 / sizeof b5[0]; ++i) {
+        if (bits_left(br) >= b5[i].bits && peek(br, b5[i].bits) == b5[i].code) {
+            skip(br, b5[i].bits);
+            return b5[i].cbp;
+        }
+    }
+    return -1;
+}
+
+static bool block_decode_non_intra(br_t *br, int32_t blk[64], unsigned qs, const uint8_t q[64])
+{
+    memset(blk, 0, 64 * sizeof(int32_t));
+    int idx = -1;
+    bool first = true;
+    for (;;) {
+        unsigned run = 0u;
+        int level = 0;
+        if (!first && bits_left(br) >= 2u && peek(br, 2u) == 2u) { skip(br, 2u); return true; }
+        if (first && bits_left(br) >= 1u && peek(br, 1u) == 1u) {
+            skip(br, 1u);
+            if (!bits_left(br)) return false;
+            level = get(br, 1u) ? -1 : 1;
+            run = 0u;
+        } else if (bits_left(br) >= 6u && peek(br, 6u) == 1u) {
+            skip(br, 6u);
+            if (bits_left(br) < 14u) return false;
+            run = get(br, 6u);
+            unsigned v = get(br, 8u);
+            if (v == 0u || v == 128u) {
+                if (bits_left(br) < 8u) return false;
+                level = (int)get(br, 8u) - (v == 128u ? 256 : 0);
+            } else {
+                level = v >= 128u ? (int)v - 256 : (int)v;
+            }
+        } else {
+            bool found = false;
+            for (size_t i = 0; i < sizeof ac / sizeof ac[0]; ++i) {
+                if (bits_left(br) >= ac[i].bits && peek(br, ac[i].bits) == ac[i].code) {
+                    skip(br, ac[i].bits);
+                    if (!bits_left(br)) return false;
+                    run = ac[i].run;
+                    level = ac[i].level;
+                    if (get(br, 1u)) level = -level;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        first = false;
+        idx += (int)run + 1;
+        if (idx >= 64) return false;
+        int32_t sgn = level > 0 ? 1 : (level < 0 ? -1 : 0);
+        int32_t v = ((2 * level + sgn) * (int32_t)qs * (int32_t)q[idx]) / 16;
+        if (v && (v & 1) == 0) v += v > 0 ? -1 : 1;
+        if (v < -2048) v = -2048;
+        if (v > 2047) v = 2047;
+        blk[zig[idx]] = v;
+    }
+}
+
+static uint8_t sample_hp(const uint8_t *plane, size_t stride, int h, int x_hp, int y_hp)
+{
+    int w = (int)stride;
+    int ix = x_hp >> 1, iy = y_hp >> 1;
+    int fx = x_hp & 1, fy = y_hp & 1;
+    int x0 = ix < 0 ? 0 : (ix >= w ? w - 1 : ix);
+    int y0 = iy < 0 ? 0 : (iy >= h ? h - 1 : iy);
+    if (!fx && !fy) return plane[(size_t)y0 * stride + (size_t)x0];
+    int x1 = ix + fx; x1 = x1 < 0 ? 0 : (x1 >= w ? w - 1 : x1);
+    int y1 = iy + fy; y1 = y1 < 0 ? 0 : (y1 >= h ? h - 1 : y1);
+    int a = plane[(size_t)y0 * stride + (size_t)x0];
+    int b = plane[(size_t)y0 * stride + (size_t)x1];
+    int c = plane[(size_t)y1 * stride + (size_t)x0];
+    int d = plane[(size_t)y1 * stride + (size_t)x1];
+    if (fx && fy) return (uint8_t)((a + b + c + d + 2) >> 2);
+    if (fx) return (uint8_t)((a + b + 1) >> 1);
+    return (uint8_t)((a + c + 1) >> 1);
+}
+
+static void mc_block(uint8_t *dst, size_t stride, int plane_h,
+                     const uint8_t *fwd, const uint8_t *bwd,
+                     int bx, int by, int bw, int bh,
+                     bool use_fwd, int fmx_hp, int fmy_hp,
+                     bool use_bwd, int bmx_hp, int bmy_hp)
+{
+    for (int y = 0; y < bh; ++y) {
+        for (int x = 0; x < bw; ++x) {
+            int val = 128;
+            if (use_fwd && use_bwd && fwd && bwd) {
+                int p0 = sample_hp(fwd, stride, plane_h, (bx + x) * 2 + fmx_hp, (by + y) * 2 + fmy_hp);
+                int p1 = sample_hp(bwd, stride, plane_h, (bx + x) * 2 + bmx_hp, (by + y) * 2 + bmy_hp);
+                val = (p0 + p1 + 1) >> 1;
+            } else if (use_fwd && fwd) {
+                val = sample_hp(fwd, stride, plane_h, (bx + x) * 2 + fmx_hp, (by + y) * 2 + fmy_hp);
+            } else if (use_bwd && bwd) {
+                val = sample_hp(bwd, stride, plane_h, (bx + x) * 2 + bmx_hp, (by + y) * 2 + bmy_hp);
+            }
+            dst[(size_t)(by + y) * stride + (size_t)(bx + x)] = (uint8_t)val;
+        }
+    }
+}
+
+static void idct_add(const int32_t *blk, uint8_t *dst, size_t stride, const double c[8][8])
+{
+    double tmp[8][8];
+    for (int v = 0; v < 8; ++v)
+        for (int x = 0; x < 8; ++x) {
+            double s = 0.0;
+            for (int u = 0; u < 8; ++u) s += c[x][u] * blk[v * 8 + u];
+            tmp[v][x] = s;
+        }
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            double s = 0.0;
+            for (int v = 0; v < 8; ++v) s += c[y][v] * tmp[v][x];
+            dst[(size_t)y * stride + (size_t)x] = clip((int)dst[(size_t)y * stride + (size_t)x] + (int)lround(s));
+        }
+}
+
+static void copy_mb_mc(const div_mpeg1_video_decoder_t *dec, size_t row, size_t col,
+                       bool use_fwd, int fx, int fy, bool use_bwd, int bx, int by)
+{
+    int cfx = fx / 2, cfy = fy / 2, cbx = bx / 2, cby = by / 2;
+    mc_block(dec->cur_y, dec->ys, (int)(dec->mh * 16u), dec->ref_fwd_y, dec->ref_bwd_y,
+             (int)(col * 16u), (int)(row * 16u), 16, 16, use_fwd, fx, fy, use_bwd, bx, by);
+    mc_block(dec->cur_cb, dec->cs, (int)(dec->mh * 8u), dec->ref_fwd_cb, dec->ref_bwd_cb,
+             (int)(col * 8u), (int)(row * 8u), 8, 8, use_fwd, cfx, cfy, use_bwd, cbx, cby);
+    mc_block(dec->cur_cr, dec->cs, (int)(dec->mh * 8u), dec->ref_fwd_cr, dec->ref_bwd_cr,
+             (int)(col * 8u), (int)(row * 8u), 8, 8, use_fwd, cfx, cfy, use_bwd, cbx, cby);
+}
+
+static div_status_t emit_yuv_to_rgba(const div_mpeg1_video_decoder_t *dec,
+                                     const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
+                                     uint32_t pic_type, uint32_t idx,
+                                     div_mpeg1_video_frame_t *out)
+{
+    size_t rgba_size = (size_t)dec->width * dec->height * 4u;
+    uint8_t *rgba = malloc(rgba_size);
+    if (!rgba) return DIV_ERR_INTERNAL;
+    for (size_t j = 0; j < dec->height; ++j) {
+        for (size_t i = 0; i < dec->width; ++i) {
+            int a = (int)y[j * dec->ys + i] - 16;
+            int d = (int)cb[(j >> 1) * dec->cs + (i >> 1)] - 128;
+            int e = (int)cr[(j >> 1) * dec->cs + (i >> 1)] - 128;
+            size_t o = (j * dec->width + i) * 4u;
+            rgba[o]      = clip((298 * a + 409 * e + 128) >> 8);
+            rgba[o + 1u] = clip((298 * a - 100 * d - 208 * e + 128) >> 8);
+            rgba[o + 2u] = clip((298 * a + 516 * d + 128) >> 8);
+            rgba[o + 3u] = 255u;
+        }
+    }
+    out->width = dec->width;
+    out->height = dec->height;
+    out->rgba = rgba;
+    out->rgba_size = rgba_size;
+    out->picture_type = pic_type;
+    out->frame_index = idx;
+    return DIV_OK;
+}
+
+div_status_t div_mpeg1_video_decoder_drain(div_mpeg1_video_decoder_t *dec,
+                                           div_mpeg1_video_frame_t *out_frame,
+                                           bool *out_has_frame)
+{
+    if (out_has_frame) *out_has_frame = false;
+    if (!dec || !out_frame || !dec->initialized) return DIV_ERR_INVALID;
+    memset(out_frame, 0, sizeof *out_frame);
+    if (!dec->has_pending_bwd) return DIV_OK;
+    div_status_t st = emit_yuv_to_rgba(dec, dec->ref_bwd_y, dec->ref_bwd_cb, dec->ref_bwd_cr,
+                                       dec->pending_bwd_type, dec->decoded_count++, out_frame);
+    dec->has_pending_bwd = false;
+    if (st == DIV_OK && out_has_frame) *out_has_frame = true;
+    return st;
+}
+
+div_status_t div_mpeg1_video_decode_es_picture(div_mpeg1_video_decoder_t *dec,
+                                               const uint8_t *pic_es, size_t pic_size,
+                                               div_mpeg1_video_frame_t *out_frame,
+                                               bool *out_has_frame)
+{
+    if (out_has_frame) *out_has_frame = false;
+    if (!dec || !pic_es || !out_frame || pic_size < 8u) return DIV_ERR_INVALID;
+    memset(out_frame, 0, sizeof *out_frame);
+    if (!dec->initialized) return DIV_ERR_INVALID;
+    size_t pic = start_code(pic_es, pic_size, 0u);
+    if (pic >= pic_size || pic_size - pic < 8u || pic_es[pic + 3] != 0x00u) return DIV_ERR_INVALID;
+
+    br_t ph = { pic_es + pic + 4u, pic_size - pic - 4u, 0u };
+    skip(&ph, 10u); /* temporal_reference */
+    uint32_t pic_type = get(&ph, 3u);
+    skip(&ph, 16u); /* vbv_delay */
+    if (pic_type < 1u || pic_type > 3u) return DIV_ERR_UNSUPPORTED;
+    bool full_pel_fwd = false, full_pel_bwd = false;
+    unsigned fwd_f_code = 1u, bwd_f_code = 1u;
+    if (pic_type == 2u || pic_type == 3u) {
+        full_pel_fwd = get(&ph, 1u) != 0u;
+        fwd_f_code = get(&ph, 3u);
+        if (fwd_f_code == 0u) fwd_f_code = 1u;
+    }
+    if (pic_type == 3u) {
+        full_pel_bwd = get(&ph, 1u) != 0u;
+        bwd_f_code = get(&ph, 3u);
+        if (bwd_f_code == 0u) bwd_f_code = 1u;
+    }
+
+    if (pic_type == 1u) {
+        memset(dec->cur_y, 16, dec->yn);
+        memset(dec->cur_cb, 128, dec->cn);
+        memset(dec->cur_cr, 128, dec->cn);
+    } else if (pic_type == 2u && dec->has_pending_bwd) {
+        /* While decoding P, the most recent I/P reference lives in ref_bwd. */
+    }
+    const uint8_t *fwd_y = (pic_type == 2u) ? dec->ref_bwd_y : dec->ref_fwd_y;
+    const uint8_t *fwd_cb = (pic_type == 2u) ? dec->ref_bwd_cb : dec->ref_fwd_cb;
+    const uint8_t *fwd_cr = (pic_type == 2u) ? dec->ref_bwd_cr : dec->ref_fwd_cr;
+
+    size_t pos = pic + 4u;
+    while ((pos = start_code(pic_es, pic_size, pos)) < pic_size) {
+        unsigned sc = pic_es[pos + 3];
+        if (sc == 0x00u || sc == 0xB3u || sc == 0xB7u || sc == 0xB8u) break;
+        if (sc < 1u || sc > 0xAFu) { pos += 4u; continue; }
+        size_t end = start_code(pic_es, pic_size, pos + 4u);
+        br_t br = { pic_es + pos + 4u, end - pos - 4u, 0u };
+        pos = end;
+        if (sc - 1u >= dec->mh || bits_left(&br) < 6u) break;
+        unsigned qs = get(&br, 5u);
+        if (!qs) qs = 1u;
+        while (bits_left(&br) && get(&br, 1u)) {
+            if (bits_left(&br) < 8u) break;
+            skip(&br, 8u);
+        }
+        int pred[3] = { 128, 128, 128 };
+        int pmv_fx = 0, pmv_fy = 0, pmv_bx = 0, pmv_by = 0;
+        int cur_fx = 0, cur_fy = 0, cur_bx = 0, cur_by = 0;
+        bool last_fwd = true, last_bwd = false;
+        bool first_mb = true;
+        int col = -1;
+        size_t row = (size_t)(sc - 1u);
+        while (bits_left(&br)) {
+            size_t rem = bits_left(&br);
+            if (peek(&br, rem < 23u ? (unsigned)rem : 23u) == 0u) break;
+            int inc = address_increment(&br);
+            if (inc < 1) break;
+            /* Handle skipped macroblocks between previous MB and current MB (never before slice's first MB). */
+            if (!first_mb && inc > 1) {
+                pred[0] = pred[1] = pred[2] = 128;
+                if (pic_type == 2u) { pmv_fx = pmv_fy = 0; cur_fx = cur_fy = 0; }
+                for (int s = 1; s < inc; ++s) {
+                    int sc_col = col + s;
+                    size_t s_row = row + (size_t)sc_col / dec->mw;
+                    size_t s_col = (size_t)sc_col % dec->mw;
+                    if (s_row >= dec->mh) break;
+                    if (pic_type == 2u) {
+                        mc_block(dec->cur_y, dec->ys, (int)(dec->mh * 16u), fwd_y, NULL, (int)(s_col * 16u), (int)(s_row * 16u), 16, 16, true, 0, 0, false, 0, 0);
+                        mc_block(dec->cur_cb, dec->cs, (int)(dec->mh * 8u), fwd_cb, NULL, (int)(s_col * 8u), (int)(s_row * 8u), 8, 8, true, 0, 0, false, 0, 0);
+                        mc_block(dec->cur_cr, dec->cs, (int)(dec->mh * 8u), fwd_cr, NULL, (int)(s_col * 8u), (int)(s_row * 8u), 8, 8, true, 0, 0, false, 0, 0);
+                    } else if (pic_type == 3u) {
+                        copy_mb_mc(dec, s_row, s_col, dec->has_fwd && last_fwd, cur_fx, cur_fy, dec->has_bwd && last_bwd, cur_bx, cur_by);
+                    }
+                }
+            }
+            first_mb = false;
+            col += inc;
+            row += (size_t)col / dec->mw;
+            col %= (int)dec->mw;
+            if (row >= dec->mh || !bits_left(&br)) break;
+            mb_flags_t f;
+            if (!decode_mb_type(&br, pic_type, &f)) break;
+            if (f.quant) {
+                if (bits_left(&br) < 5u) break;
+                qs = get(&br, 5u);
+                if (!qs) qs = 1u;
+            }
+            if (f.intra) {
+                pmv_fx = pmv_fy = pmv_bx = pmv_by = 0;
+                cur_fx = cur_fy = cur_bx = cur_by = 0;
+                bool block_err = false;
+                for (int b = 0; b < 6; ++b) {
+                    int comp = b < 4 ? 0 : b - 3;
+                    int32_t blk[64] = {0};
+                    if (!block_decode(&br, blk, &pred[comp], qs, dec->intra_q, comp != 0)) { block_err = true; break; }
+                    uint8_t *plane = comp == 0 ? dec->cur_y : comp == 1 ? dec->cur_cb : dec->cur_cr;
+                    size_t stride = comp == 0 ? dec->ys : dec->cs;
+                    size_t bx = comp == 0 ? (size_t)col * 16u + (size_t)(b & 1) * 8u : (size_t)col * 8u;
+                    size_t by = comp == 0 ? row * 16u + (size_t)(b >> 1) * 8u : row * 8u;
+                    idct_write(blk, plane + by * stride + bx, stride, dec->idct_c);
+                }
+                if (block_err) break;
+            } else {
+                pred[0] = pred[1] = pred[2] = 128;
+                if (pic_type == 2u) {
+                    if (f.fwd) {
+                        if (!update_mv(&br, fwd_f_code, full_pel_fwd, &pmv_fx, &cur_fx) ||
+                            !update_mv(&br, fwd_f_code, full_pel_fwd, &pmv_fy, &cur_fy)) break;
+                    } else {
+                        pmv_fx = pmv_fy = cur_fx = cur_fy = 0;
+                    }
+                    int cfx = cur_fx / 2, cfy = cur_fy / 2;
+                    mc_block(dec->cur_y, dec->ys, (int)(dec->mh * 16u), fwd_y, NULL, (int)((size_t)col * 16u), (int)(row * 16u), 16, 16, true, cur_fx, cur_fy, false, 0, 0);
+                    mc_block(dec->cur_cb, dec->cs, (int)(dec->mh * 8u), fwd_cb, NULL, (int)((size_t)col * 8u), (int)(row * 8u), 8, 8, true, cfx, cfy, false, 0, 0);
+                    mc_block(dec->cur_cr, dec->cs, (int)(dec->mh * 8u), fwd_cr, NULL, (int)((size_t)col * 8u), (int)(row * 8u), 8, 8, true, cfx, cfy, false, 0, 0);
+                } else {
+                    if (f.fwd) {
+                        if (!update_mv(&br, fwd_f_code, full_pel_fwd, &pmv_fx, &cur_fx) ||
+                            !update_mv(&br, fwd_f_code, full_pel_fwd, &pmv_fy, &cur_fy)) break;
+                    }
+                    if (f.bwd) {
+                        if (!update_mv(&br, bwd_f_code, full_pel_bwd, &pmv_bx, &cur_bx) ||
+                            !update_mv(&br, bwd_f_code, full_pel_bwd, &pmv_by, &cur_by)) break;
+                    }
+                    last_fwd = f.fwd != 0u;
+                    last_bwd = f.bwd != 0u;
+                    copy_mb_mc(dec, row, (size_t)col, dec->has_fwd && last_fwd, cur_fx, cur_fy, dec->has_bwd && last_bwd, cur_bx, cur_by);
+                }
+                if (f.pat) {
+                    int cbp = decode_cbp(&br);
+                    if (cbp < 0) break;
+                    bool block_err = false;
+                    for (int b = 0; b < 6; ++b) {
+                        if ((cbp & (1 << (5 - b))) == 0) continue;
+                        int comp = b < 4 ? 0 : b - 3;
+                        int32_t blk[64];
+                        if (!block_decode_non_intra(&br, blk, qs, dec->non_intra_q)) { block_err = true; break; }
+                        uint8_t *plane = comp == 0 ? dec->cur_y : comp == 1 ? dec->cur_cb : dec->cur_cr;
+                        size_t stride = comp == 0 ? dec->ys : dec->cs;
+                        size_t bx = comp == 0 ? (size_t)col * 16u + (size_t)(b & 1) * 8u : (size_t)col * 8u;
+                        size_t by = comp == 0 ? row * 16u + (size_t)(b >> 1) * 8u : row * 8u;
+                        idct_add(blk, plane + by * stride + bx, stride, dec->idct_c);
+                    }
+                    if (block_err) break;
+                }
+            }
+        }
+    }
+
+    if (pic_type == 3u) {
+        div_status_t st = emit_yuv_to_rgba(dec, dec->cur_y, dec->cur_cb, dec->cur_cr,
+                                           pic_type, dec->decoded_count++, out_frame);
+        if (st == DIV_OK && out_has_frame) *out_has_frame = true;
+        return st;
+    }
+
+    /* I or P frame: emit pending ref_bwd (display order reordering), then rotate refs. */
+    div_status_t st = DIV_OK;
+    if (dec->has_pending_bwd) {
+        st = emit_yuv_to_rgba(dec, dec->ref_bwd_y, dec->ref_bwd_cb, dec->ref_bwd_cr,
+                              dec->pending_bwd_type, dec->decoded_count++, out_frame);
+        if (st == DIV_OK && out_has_frame) *out_has_frame = true;
+        uint8_t *ty = dec->ref_fwd_y, *tcb = dec->ref_fwd_cb, *tcr = dec->ref_fwd_cr;
+        dec->ref_fwd_y = dec->ref_bwd_y; dec->ref_fwd_cb = dec->ref_bwd_cb; dec->ref_fwd_cr = dec->ref_bwd_cr;
+        dec->ref_bwd_y = dec->cur_y; dec->ref_bwd_cb = dec->cur_cb; dec->ref_bwd_cr = dec->cur_cr;
+        dec->cur_y = ty; dec->cur_cb = tcb; dec->cur_cr = tcr;
+        dec->has_fwd = true;
+    } else {
+        uint8_t *ty = dec->ref_bwd_y, *tcb = dec->ref_bwd_cb, *tcr = dec->ref_bwd_cr;
+        dec->ref_bwd_y = dec->cur_y; dec->ref_bwd_cb = dec->cur_cb; dec->ref_bwd_cr = dec->cur_cr;
+        dec->cur_y = ty; dec->cur_cb = tcb; dec->cur_cr = tcr;
+        dec->has_pending_bwd = true;
+    }
+    dec->has_bwd = true;
+    dec->pending_bwd_type = pic_type;
+    return st;
+}
+
+div_status_t div_mpeg1_video_decode_ps_frame_n(const uint8_t *ps_data, size_t ps_size,
+                                               uint32_t target_frame,
+                                               div_mpeg1_video_frame_t *out_frame)
+{
+    if (!ps_data || !out_frame) return DIV_ERR_INVALID;
+    memset(out_frame, 0, sizeof *out_frame);
+    div_mpeg1_demuxer_t demux;
+    div_status_t st = div_mpeg1_init_memory(&demux, ps_data, ps_size);
+    if (st != DIV_OK) return st;
+
+    size_t es_cap = 1024u * 1024u, es_len = 0u;
+    uint8_t *es = malloc(es_cap);
+    if (!es) return DIV_ERR_INTERNAL;
+    div_mpeg1_video_decoder_t dec;
+    div_mpeg1_video_decoder_init(&dec);
+    bool found = false;
+    uint32_t cur_idx = 0u;
+
+    while (!demux.at_end && !found) {
+        st = div_mpeg1_step(&demux);
+        if (st != DIV_OK) break;
+        div_mpeg1_packet_t pkt;
+        while (div_mpeg1_dequeue_audio(&demux, &pkt)) {}
+        while (div_mpeg1_dequeue_video(&demux, &pkt)) {
+            if (pkt.offset > ps_size || pkt.size > ps_size - pkt.offset) continue;
+            if (es_len + pkt.size > es_cap) {
+                size_t new_cap = es_cap;
+                while (new_cap < es_len + pkt.size && new_cap < 8u * 1024u * 1024u) new_cap *= 2u;
+                if (es_len + pkt.size > new_cap) { es_len = 0u; }
+                else {
+                    uint8_t *g = realloc(es, new_cap);
+                    if (!g) { st = DIV_ERR_INTERNAL; break; }
+                    es = g; es_cap = new_cap;
+                }
+            }
+            memcpy(es + es_len, ps_data + pkt.offset, pkt.size);
+            es_len += pkt.size;
+
+            size_t pos = 0u;
+            while (!found && (pos = start_code(es, es_len, pos)) < es_len) {
+                uint8_t sc = es[pos + 3];
+                if (sc == 0xB3u) {
+                    size_t next = start_code(es, es_len, pos + 4u);
+                    if (next >= es_len) break;
+                    (void)div_mpeg1_video_decode_seq_header(&dec, es + pos, next - pos);
+                    pos = next;
+                } else if (sc == 0x00u && dec.initialized) {
+                    size_t next = pos + 4u;
+                    while ((next = start_code(es, es_len, next)) < es_len) {
+                        uint8_t nsc = es[next + 3];
+                        if (nsc == 0x00u || nsc == 0xB3u || nsc == 0xB7u || nsc == 0xB8u) break;
+                        next += 4u;
+                    }
+                    if (next >= es_len) break;
+                    div_mpeg1_video_frame_t tmp = {0};
+                    bool has_frame = false;
+                    div_status_t dst = div_mpeg1_video_decode_es_picture(&dec, es + pos, next - pos, &tmp, &has_frame);
+                    if (dst == DIV_OK && has_frame) {
+                        if (cur_idx == target_frame) { *out_frame = tmp; found = true; }
+                        else div_mpeg1_video_frame_free(&tmp);
+                        ++cur_idx;
+                    } else {
+                        div_mpeg1_video_frame_free(&tmp);
+                    }
+                    pos = next;
+                } else {
+                    pos += 4u;
+                }
+            }
+            if (pos > 0u && pos <= es_len) {
+                memmove(es, es + pos, es_len - pos);
+                es_len -= pos;
+            }
+        }
+        if (st != DIV_OK) break;
+    }
+
+    if (!found && dec.initialized) {
+        size_t pos = start_code(es, es_len, 0u);
+        if (pos < es_len && es[pos + 3] == 0x00u) {
+            div_mpeg1_video_frame_t tmp = {0};
+            bool has_frame = false;
+            if (div_mpeg1_video_decode_es_picture(&dec, es + pos, es_len - pos, &tmp, &has_frame) == DIV_OK && has_frame) {
+                if (cur_idx == target_frame) { *out_frame = tmp; found = true; }
+                else div_mpeg1_video_frame_free(&tmp);
+                ++cur_idx;
+            } else {
+                div_mpeg1_video_frame_free(&tmp);
+            }
+        }
+    }
+    if (!found && dec.initialized) {
+        div_mpeg1_video_frame_t tmp = {0};
+        bool has_frame = false;
+        if (div_mpeg1_video_decoder_drain(&dec, &tmp, &has_frame) == DIV_OK && has_frame) {
+            if (cur_idx == target_frame) { *out_frame = tmp; found = true; }
+            else div_mpeg1_video_frame_free(&tmp);
+        }
+    }
+    free(es);
+    div_mpeg1_video_decoder_free(&dec);
+    return found ? DIV_OK : DIV_ERR_BOUNDS;
+}

@@ -168,6 +168,64 @@ div_status_t div_mpeg1_video_decode_first_iframe(const uint8_t *ps_data, size_t 
 div_status_t div_mpeg1_video_decode_preview_iframe(const uint8_t *ps_data, size_t ps_size,
                                                   div_mpeg1_video_frame_t *out_frame);
 void div_mpeg1_video_frame_free(div_mpeg1_video_frame_t *frame);
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    uint8_t intra_q[64];
+    uint8_t non_intra_q[64];
+    uint8_t *ref_fwd_y, *ref_fwd_cb, *ref_fwd_cr;
+    uint8_t *ref_bwd_y, *ref_bwd_cb, *ref_bwd_cr;
+    uint8_t *cur_y, *cur_cb, *cur_cr;
+    size_t mw, mh, ys, cs, yn, cn;
+    bool initialized;
+    bool has_fwd;
+    bool has_bwd;
+    bool has_pending_bwd;
+    uint32_t pending_bwd_type;
+    uint32_t decoded_count;
+    double idct_c[8][8];
+} div_mpeg1_video_decoder_t;
+
+void div_mpeg1_video_decoder_init(div_mpeg1_video_decoder_t *dec);
+void div_mpeg1_video_decoder_free(div_mpeg1_video_decoder_t *dec);
+void div_mpeg1_video_decoder_flush_refs(div_mpeg1_video_decoder_t *dec);
+div_status_t div_mpeg1_video_decode_seq_header(div_mpeg1_video_decoder_t *dec,
+                                               const uint8_t *es_data, size_t es_size);
+div_status_t div_mpeg1_video_decode_es_picture(div_mpeg1_video_decoder_t *dec,
+                                               const uint8_t *pic_es, size_t pic_size,
+                                               div_mpeg1_video_frame_t *out_frame,
+                                               bool *out_has_frame);
+div_status_t div_mpeg1_video_decoder_drain(div_mpeg1_video_decoder_t *dec,
+                                           div_mpeg1_video_frame_t *out_frame,
+                                           bool *out_has_frame);
+div_status_t div_mpeg1_video_decode_ps_frame_n(const uint8_t *ps_data, size_t ps_size,
+                                               uint32_t target_frame,
+                                               div_mpeg1_video_frame_t *out_frame);
+
+typedef struct {
+    uint32_t sample_rate;
+    uint32_t bitrate_kbps;
+    uint32_t channels;
+    double synth_buf[2][1024];
+    double proto_win[512];
+    double synth_cos[32][64];
+    uint32_t synth_pos[2];
+    uint64_t frames_decoded;
+    bool initialized;
+} div_mp2_decoder_t;
+
+void div_mp2_decoder_init(div_mp2_decoder_t *dec);
+div_status_t div_mp2_decode_frame(div_mp2_decoder_t *dec, const uint8_t *data, size_t len,
+                                  size_t *out_consumed, int16_t *out_pcm,
+                                  size_t max_frames, size_t *out_frames);
+div_status_t div_mp2_decode_ps_audio(const uint8_t *ps_data, size_t ps_size,
+                                     size_t max_out_frames,
+                                     int16_t **out_pcm, size_t *out_frames,
+                                     uint32_t *out_sample_rate, uint32_t *out_channels);
+
 div_status_t div_bink_probe_summary(const uint8_t *data, size_t data_size,
                                     div_bink_header_t *out_hdr, uint32_t *out_keyframes);
 
