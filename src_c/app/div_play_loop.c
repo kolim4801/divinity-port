@@ -1617,13 +1617,34 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             if (sim.dk_joined) bd_items[bd_count++]=(bd_draw_item_t){sim.dky,1,0};
         }
         for (uint32_t i=0;i<sim.entity_count;i++) { div_sim_entity_t *v=&sim.entities[i]; double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p.game.width+128 || py< -64 || py>=(double)p.game.height+192) continue; int x=(int)px,y=(int)py;
-            if (v->kind==DIV_ENT_DOOR) { if (!v->open) draw_box(&p.game,x-14,y-4,28,8,0x6b4423u,0xc8a050u); else { fill(&p.game,x-14,y-6,4,12,0xc8a050u,255); fill(&p.game,x+10,y-6,4,12,0xc8a050u,255); } }
-            if (v->kind==DIV_ENT_LEVER) { draw_box(&p.game,x-5,y-3,10,6,0x4a4030u,0xd0a850u); fill(&p.game,x+(v->open?3:-3),y-10,3,10,0xd0b060u,255); }
-            if (v->kind==DIV_ENT_TRAP && v->alive) { fill(&p.game,x-7,y-2,14,4,0x802020u,210); fill(&p.game,x-2,y-7,4,14,0xd04040u,220); }
+            if (v->kind==DIV_ENT_DOOR) {
+                fill(&p.game,x-14,y+3,28,3,0x080604u,90);
+                if (!v->open) draw_box(&p.game,x-14,y-4,28,8,0x6b4423u,0xa88242u);
+                else { fill(&p.game,x-14,y-6,4,12,0xa88242u,255); fill(&p.game,x+10,y-6,4,12,0xa88242u,255); }
+            }
+            if (v->kind==DIV_ENT_LEVER) {
+                fill(&p.game,x-6,y+2,12,3,0x080604u,100);
+                draw_box(&p.game,x-5,y-2,10,5,0x3f3020u,0x907040u);
+                fill(&p.game,x+(v->open?2:-3),y-9,2,8,0xb89650u,255);
+                fill(&p.game,x+(v->open?1:-4),y-10,4,2,0xd8be78u,255);
+            }
+            if (v->kind==DIV_ENT_TRAP && v->alive) {
+                draw_box(&p.game,x-8,y-4,16,8,0x1d1915u,0x4a4238u);
+                fill(&p.game,x-5,y-2,2,2,0xa8a4a0u,190);
+                fill(&p.game,x+3,y-2,2,2,0xa8a4a0u,190);
+                fill(&p.game,x-5,y+1,2,2,0x888480u,180);
+                fill(&p.game,x+3,y+1,2,2,0x888480u,180);
+            }
             if (v->kind==DIV_ENT_PORTAL) {
-                for (int dy=-14;dy<=14;dy++) { int w=14-abs(dy); fill(&p.game,x-w,y+dy,w*2+1,1,0x2878d8u,180); }
-                draw_box(&p.game,x-5,y-5,10,10,0x2050a0u,0x80e8ffu);
-                fill(&p.game,x-2+(int)(sim.anim_time*4.0f)%5,y-9,3,18,0x90eaffu,160);
+                float pulse = 0.85f + 0.15f * sinf(sim.anim_time * 3.5f);
+                for (int ry=-8;ry<=8;ry++) for (int rx=-14;rx<=14;rx++) {
+                    int d = rx*rx*36 + ry*ry*110;
+                    if (d <= 6800 && d >= 4400) fill(&p.game,x+rx,y+ry,1,1,0x4898e8u,(unsigned)(115.0f*pulse));
+                    else if (d < 4400 && d >= 1800) fill(&p.game,x+rx,y+ry,1,1,0x68c0f8u,(unsigned)(75.0f*pulse));
+                    else if (d < 1800) fill(&p.game,x+rx,y+ry,1,1,0xb0ecffu,(unsigned)(95.0f*pulse));
+                }
+                int sx = (int)(cosf(sim.anim_time * 2.8f) * 9.0f), sy = (int)(sinf(sim.anim_time * 2.8f) * 4.0f);
+                fill(&p.game,x+sx-1,y+sy-1,2,2,0xe8f8ffu,210);
             }
             if (bd && (v->kind==DIV_ENT_NPC || (v->kind==DIV_ENT_ENEMY && (v->alive || v->anim_state==DIV_ANIM_DIE)))) {
                 bd_items[bd_count++]=(bd_draw_item_t){v->y,2,i};
