@@ -796,6 +796,78 @@ void div_dialogs000_free(div_dialogs000_table_t *t);
 div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, bool is_bd, uint32_t act_or_map);
 void div_retail_data_free(div_retail_data_t *data);
 
+/* --- Retail GFX: ML_FONT_01, Collide.*, roofs.dat/000, automap_*.lzi/lzb --- */
+
+typedef struct {
+    uint16_t code;
+    uint16_t width;
+    uint16_t height;
+    uint32_t total_bytes;
+    uint32_t px_offset;
+    uint32_t file_offset;
+} div_ml_glyph_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t line_height;
+    uint32_t glyph_count;
+    uint32_t glyph_offsets[256];
+    div_ml_glyph_t glyphs[256];
+    uint8_t *raw;
+    size_t raw_size;
+} div_ml_font_t;
+
+typedef struct {
+    uint16_t min_x, max_x, min_y, max_y, width, height;
+    uint32_t flag;
+} div_collide_entry_t;
+
+typedef struct {
+    uint32_t count;
+    div_collide_entry_t *entries;
+} div_collide_table_t;
+
+typedef struct {
+    uint32_t id, flags, width, height, world_x, world_y;
+} div_roof_entry_t;
+
+typedef struct {
+    uint32_t count;
+    div_roof_entry_t *entries;
+    uint32_t blob_count;
+} div_roof_table_t;
+
+typedef struct {
+    uint32_t width, height, orig_width, orig_height;
+    uint32_t strip_count;
+    uint32_t *strip_offsets;
+} div_automap_index_t;
+
+typedef struct {
+    div_ml_font_t font;
+    div_collide_table_t collide;
+    div_roof_table_t roofs;
+    div_automap_index_t automap;
+    bool has_font, has_collide, has_roofs, has_automap;
+} div_retail_gfx_t;
+
+div_status_t div_ml_font_parse(const uint8_t *buf, size_t len, div_ml_font_t *out);
+void div_ml_font_free(div_ml_font_t *f);
+int32_t div_ml_font_measure(const div_ml_font_t *f, const char *text);
+div_status_t div_ml_font_draw_rgba(const div_ml_font_t *f, uint8_t *rgba, uint32_t fb_w,
+                                   uint32_t fb_h, uint32_t stride, int32_t x, int32_t y,
+                                   const char *text, uint32_t rgb);
+div_status_t div_collide_parse(const uint8_t *buf, size_t len, div_collide_table_t *out);
+void div_collide_free(div_collide_table_t *t);
+div_status_t div_roof_dat_parse(const uint8_t *buf, size_t len, div_roof_table_t *out);
+void div_roof_table_free(div_roof_table_t *t);
+div_status_t div_automap_parse_pair(const uint8_t *lzi_buf, size_t lzi_len,
+                                    const uint8_t *lzb_hdr, size_t lzb_hdr_len,
+                                    div_automap_index_t *out);
+void div_automap_index_free(div_automap_index_t *idx);
+div_status_t div_retail_gfx_load(div_retail_gfx_t *out, const char *data_dir, bool is_bd, uint32_t map_idx);
+void div_retail_gfx_free(div_retail_gfx_t *gfx);
+
 #ifdef __cplusplus
 }
 #endif
