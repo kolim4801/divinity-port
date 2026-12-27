@@ -26,6 +26,23 @@ extern "C" {
 #define DIV_BD_MAX_BONES_PER_SKELETON 96u
 #define DIV_BD_MAX_SKIN_WEIGHTS 4u
 
+#define DIV_BD_MAX_CLASSES 256u
+#define DIV_BD_MAX_CREATURE_CACHE 16u
+
+typedef struct {
+    char class_name[64], creature_dir[48], comp_name[64], tactics[48];
+    uint32_t walk_speed;
+    bool is_hostile;
+} div_bd_class_entry_t;
+typedef struct {
+    div_bd_class_entry_t entries[DIV_BD_MAX_CLASSES];
+    uint32_t count;
+} div_bd_classlist_t;
+
+div_status_t div_bd_classlist_parse(const char *text, size_t len, div_bd_classlist_t *out_list);
+div_status_t div_bd_classlist_load(const char *data_dir, div_bd_classlist_t *out_list);
+const div_bd_class_entry_t *div_bd_classlist_find(const div_bd_classlist_t *list, const char *class_name);
+
 #define DIV_BD_ACT_COUNT 5u
 #define DIV_BD_ACT_SUBDIR_COUNT 8u
 
@@ -279,6 +296,11 @@ div_status_t div_bd_gr2_load_texture_file(const char *path, uint32_t texture_ind
 div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name,
                                        div_bd_mesh_t *out_mesh);
 
+div_status_t div_bd_gr2_load_mesh_index_file(const char *path, uint32_t mesh_index, div_bd_mesh_t *out_mesh);
+
+div_status_t div_bd_gr2_load_mesh_batch_file(const char *path, div_bd_mesh_t *out_meshes,
+    uint32_t *out_ordinals, uint32_t max_meshes, uint32_t *out_count, bool multi_bone_only, bool skip_variants);
+
 div_status_t div_bd_gr2_load_skeleton_file(const char *path, div_bd_gr2_skeleton_t *out_skel);
 void div_bd_gr2_free_skeleton(div_bd_gr2_skeleton_t *skel);
 div_status_t div_bd_gr2_load_anim_file(const char *path, div_bd_gr2_anim_t *out_anim);
@@ -295,6 +317,12 @@ div_status_t div_bd_render_real_actor(const char *data_dir, uint8_t *fb_rgba,
                                       float foot_x, float foot_y, float scale, float yaw_rad,
                                       const char *anim_rel_path, float anim_time,
                                       bool is_dk, uint32_t ring_rgb, bool hd2d);
+
+div_status_t div_bd_render_creature_actor(const char *data_dir, uint8_t *fb_rgba,
+    uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+    float foot_x, float foot_y, float scale, float yaw_rad,
+    const char *creature_dir, uint8_t anim_state, float anim_time,
+    uint32_t ring_rgb, bool hd2d);
 
 /* Partition an unbatched mesh in triangle order and remap vertex bone indices
    to their batch palette. */

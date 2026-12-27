@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "divinity/bd3d.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -228,20 +229,8 @@ div_status_t div_bd_gr2_load_texture_file(const char *path, uint32_t texture_ind
     *out_tex=r->texture; cleanup(r); free(r); return DIV_OK;
 }
 
-div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name, div_bd_mesh_t *out_mesh)
+static void extract_mesh(reader_t *r, object_t mesh, const char *name)
 {
-    if (!path || !out_mesh) return DIV_ERR_INVALID;
-    memset(out_mesh,0,sizeof *out_mesh);
-    reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
-    if (setjmp(r->error)) { div_status_t s=r->status; div_bd_gr2_free_mesh(&r->mesh); cleanup(r); free(r); return s; }
-    object_t root=load(r,path); array_t meshes=array(r,root,"Meshes"); object_t mesh={nil,nil};
-    const char *name=NULL;
-    for (uint32_t i=0;i<meshes.count;i++) {
-        object_t candidate=item(r,meshes,i); field_t nf=field(r,candidate,"Name");
-        const char *n=nf.kind==STRING ? str(r,pointer(r,nf.data)) : NULL;
-        if (!mesh_name || (n && same_name(n,mesh_name))) { mesh=candidate; name=n; break; }
-    }
-    if (!present(mesh.data)) fail(r,DIV_ERR_INVALID);
     if (name) { size_t n=strlen(name); if (n>=sizeof r->mesh.name) n=sizeof r->mesh.name-1; memcpy(r->mesh.name,name,n); }
     array_t bindings=array(r,mesh,"BoneBindings");
     if (bindings.count) {
@@ -305,7 +294,105 @@ div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name, 
             if (len>0) { n->x/=len; n->y/=len; n->z/=len; } else n->z=1;
         }
     }
+}
+
+static div_status_t load_mesh_file(const char *path, const char *mesh_name, uint32_t mesh_index, bool by_index, div_bd_mesh_t *out_mesh)
+{
+    if (!path || !out_mesh) return DIV_ERR_INVALID;
+    memset(out_mesh,0,sizeof *out_mesh);
+    reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
+    if (setjmp(r->error)) { div_status_t s=r->status; div_bd_gr2_free_mesh(&r->mesh); cleanup(r); free(r); return s; }
+    object_t root=load(r,path); array_t meshes=array(r,root,"Meshes"); object_t mesh={nil,nil};
+    const char *name=NULL;
+    if (by_index && mesh_index >= meshes.count) fail(r,DIV_ERR_BOUNDS);
+    for (uint32_t i=0;i<meshes.count;i++) {
+        if (by_index && i != mesh_index) continue;
+        object_t candidate=item(r,meshes,i); field_t nf=field(r,candidate,"Name");
+        const char *n=nf.kind==STRING ? str(r,pointer(r,nf.data)) : NULL;
+        if (by_index || !mesh_name || (n && same_name(n,mesh_name))) { mesh=candidate; name=n; break; }
+    }
+    if (!present(mesh.data)) fail(r,DIV_ERR_INVALID);
+    extract_mesh(r,mesh,name);
     *out_mesh=r->mesh; cleanup(r); free(r); return DIV_OK;
+}
+
+div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name, div_bd_mesh_t *out_mesh)
+{ return load_mesh_file(path, mesh_name, 0, false, out_mesh); }
+
+div_status_t div_bd_gr2_load_mesh_index_file(const char *path, uint32_t mesh_index, div_bd_mesh_t *out_mesh)
+{ return load_mesh_file(path, NULL, mesh_index, true, out_mesh); }
+
+static bool mesh_contains(const char *s, const char *needle)
+{
+    for (; *s; ++s) {
+        const char *a=s, *b=needle;
+        while (*a && *b && tolower((unsigned char)*a)==tolower((unsigned char)*b)) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+static bool try_extract_mesh_isolated(reader_t *r, object_t mesh_obj, const char *name, div_bd_mesh_t *out_mesh)
+{
+    jmp_buf saved; memcpy(&saved, &r->error, sizeof saved);
+    if (setjmp(r->error)) {
+        div_bd_gr2_free_mesh(&r->mesh); memset(&r->mesh, 0, sizeof r->mesh);
+        memcpy(&r->error, &saved, sizeof saved);
+        return false;
+    }
+    extract_mesh(r, mesh_obj, name);
+    memcpy(&r->error, &saved, sizeof saved);
+    *out_mesh = r->mesh; memset(&r->mesh, 0, sizeof r->mesh);
+    return true;
+}
+
+static bool try_batch_mesh(reader_t *r, array_t meshes, uint32_t i, bool multi_bone_only,
+    bool skip_variants, div_bd_mesh_t *out_mesh)
+{
+    jmp_buf saved; memcpy(&saved, &r->error, sizeof saved);
+    if (setjmp(r->error)) { memcpy(&r->error, &saved, sizeof saved); return false; }
+    object_t mesh=item(r,meshes,i); field_t nf=field(r,mesh,"Name");
+    const char *name=nf.kind==STRING ? str(r,pointer(r,nf.data)) : NULL;
+    if (skip_variants && name && (mesh_contains(name,"pad_ medium") || mesh_contains(name,"pad_big") ||
+        (strlen(name)>=5 && (tolower((unsigned char)name[0])=='i') &&
+         (tolower((unsigned char)name[1])=='m') && (tolower((unsigned char)name[2])=='p') &&
+         (tolower((unsigned char)name[3])=='r' || tolower((unsigned char)name[3])=='s') && name[4]=='_'))) {
+        memcpy(&r->error, &saved, sizeof saved); return false;
+    }
+    if (multi_bone_only && array(r,mesh,"BoneBindings").count<=1) {
+        memcpy(&r->error, &saved, sizeof saved); return false;
+    }
+    bool ok=try_extract_mesh_isolated(r,mesh,name,out_mesh);
+    memcpy(&r->error, &saved, sizeof saved);
+    return ok;
+}
+
+div_status_t div_bd_gr2_load_mesh_batch_file(const char *path, div_bd_mesh_t *out_meshes,
+    uint32_t *out_ordinals, uint32_t max_meshes, uint32_t *out_count, bool multi_bone_only, bool skip_variants)
+{
+    if (!out_count) return DIV_ERR_INVALID;
+    *out_count=0;
+    if (!path || (max_meshes && (!out_meshes || !out_ordinals))) return DIV_ERR_INVALID;
+    reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
+    if (setjmp(r->error)) {
+        div_status_t s=r->status;
+        div_bd_gr2_free_mesh(&r->mesh);
+        for (uint32_t i=0;i<*out_count;i++) div_bd_gr2_free_mesh(&out_meshes[i]);
+        *out_count=0; cleanup(r); free(r); return s;
+    }
+    object_t root=load(r,path); array_t meshes=array(r,root,"Meshes");
+    bool any_failed=false; div_status_t first_err=DIV_OK;
+    for (uint32_t i = 0; i < meshes.count && *out_count < max_meshes; ++i) {
+        /* When multi_bone_only is true, prioritize meshes bound to >1 joint; callers pass false to include 0/1-bone rigid attachments. */
+        r->status = DIV_OK;
+        if (!try_batch_mesh(r,meshes,i,multi_bone_only,skip_variants,&out_meshes[*out_count])) {
+            if (!any_failed && r->status != DIV_OK) { any_failed=true; first_err=r->status; }
+            continue;
+        }
+        out_ordinals[*out_count]=i; ++*out_count;
+    }
+    if (*out_count == 0u && any_failed) { cleanup(r); free(r); return first_err; }
+    cleanup(r); free(r); return DIV_OK;
 }
 
 static void copy_name(reader_t *r, object_t o, const char *key, char dst[64])

@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "divinity/bd3d.h"
 
 #include <ctype.h>
 #include <float.h>
 #include <math.h>
+#include <stdio.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifndef _WIN32
 #include <dirent.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <windows.h>
 #endif
 
 typedef div_bd_vec3_t vec3;
@@ -1449,4 +1461,538 @@ div_status_t div_bd_composite_real_characters(const char *data_dir, uint8_t *fb_
             fb_w * .63f, fb_h * .54f, .64f, -.70f, "Artwork/Hero/1HS_fightstillX.gr2",
             0.0f, true, 0xa0a4b0u, hd2d);
     return status;
+}
+
+static bool bd_contains(const char *s, const char *needle)
+{
+    for (; *s; ++s) {
+        size_t i = 0;
+        while (needle[i] && s[i] && tolower((unsigned char)s[i]) ==
+               tolower((unsigned char)needle[i])) ++i;
+        if (!needle[i]) return true;
+    }
+    return !*needle;
+}
+
+static bool bd_has_token(const char *hay, const char *needle)
+{
+    for (const char *p = hay; *p; ++p) {
+        if (p != hay && isalpha((unsigned char)p[-1])) continue;
+        size_t i = 0;
+        while (needle[i] && p[i] && tolower((unsigned char)p[i]) ==
+               tolower((unsigned char)needle[i])) ++i;
+        if (i && !needle[i] && !isalpha((unsigned char)p[i])) return true;
+    }
+    return false;
+}
+
+static bool bd_equal(const char *a, const char *b)
+{
+    while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
+    return !*a && !*b;
+}
+
+static bool bd_quoted(const char *line, const char *prefix, char *out, size_t cap)
+{
+    size_t n = strlen(prefix);
+    if (strncmp(line, prefix, n)) return false;
+    const char *p = line + n;
+    while (isspace((unsigned char)*p)) ++p;
+    if (*p++ != '"') return false;
+    const char *end = strchr(p, '"');
+    if (!end || (size_t)(end - p) >= cap) return false;
+    memcpy(out, p, (size_t)(end - p)); out[end - p] = 0;
+    return true;
+}
+
+static bool bd_directive(const char *line, const char *keyword)
+{
+    size_t n = strlen(keyword);
+    return !strncmp(line, keyword, n) && (!line[n] || isspace((unsigned char)line[n]));
+}
+
+div_status_t div_bd_classlist_parse(const char *text, size_t len, div_bd_classlist_t *out_list)
+{
+    if (!out_list) return DIV_ERR_INVALID;
+    memset(out_list, 0, sizeof *out_list);
+    if (!text) return DIV_ERR_INVALID;
+    div_status_t status = DIV_ERR_INVALID;
+    div_bd_class_entry_t *entry = NULL;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && text[pos] != '\n' && text[pos] != '\r') ++pos;
+        size_t n = pos - start;
+        while (pos < len && (text[pos] == '\n' || text[pos] == '\r')) ++pos;
+        if (n >= 1024 || memchr(text + start, 0, n)) { status = DIV_ERR_BOUNDS; goto fail; }
+        char line[1024]; memcpy(line, text + start, n); line[n] = 0;
+        char *p = line; while (isspace((unsigned char)*p)) ++p;
+        char value[1024];
+        if (bd_directive(p, "new class")) {
+            if (!bd_quoted(p, "new class", value, sizeof value) || !*value) goto fail;
+            if (entry != NULL) goto fail;
+            if (out_list->count == DIV_BD_MAX_CLASSES || strlen(value) >= sizeof out_list->entries[0].class_name)
+                { status = DIV_ERR_BOUNDS; goto fail; }
+            entry = &out_list->entries[out_list->count++];
+            memcpy(entry->class_name, value, strlen(value) + 1);
+        } else if (bd_directive(p, "composition class")) { if (!entry) goto fail;
+            if (!bd_quoted(p, "composition class", value, sizeof value) || !*value) goto fail;
+            if (strlen(value) >= sizeof entry->creature_dir) { status = DIV_ERR_BOUNDS; goto fail; }
+            memcpy(entry->creature_dir, value, strlen(value) + 1);
+        } else if (bd_directive(p, "composition name")) { if (!entry) goto fail;
+            if (!bd_quoted(p, "composition name", value, sizeof value)) goto fail;
+            if (strlen(value) >= sizeof entry->comp_name) { status = DIV_ERR_BOUNDS; goto fail; }
+            memcpy(entry->comp_name, value, strlen(value) + 1);
+        } else if (bd_directive(p, "set tactics")) { if (!entry) goto fail;
+            if (!bd_quoted(p, "set tactics", value, sizeof value)) goto fail;
+            if (strlen(value) >= sizeof entry->tactics) { status = DIV_ERR_BOUNDS; goto fail; }
+            memcpy(entry->tactics, value, strlen(value) + 1);
+        } else if (bd_directive(p, "set alignment")) { if (!entry) goto fail;
+            if (!bd_quoted(p, "set alignment", value, sizeof value)) goto fail;
+            entry->is_hostile = bd_contains(value, "enemy") || bd_contains(value, "monster") ||
+                bd_contains(value, "demon") || bd_contains(value, "undead") || bd_contains(value, "imp");
+        } else if (bd_directive(p, "set walk speed")) { if (!entry) goto fail;
+            char *end; p += 14; while (isspace((unsigned char)*p)) ++p;
+            if (*p == '-' || *p == '+') goto fail;
+            errno = 0; unsigned long long v = strtoull(p, &end, 10);
+            if (end == p || errno == ERANGE || v > UINT32_MAX || end[strspn(end, " \t\v\f\r\n")]) goto fail;
+            entry->walk_speed = (uint32_t)v;
+        } else if (!strncmp(p, "end class", 9) && (!p[9] || isspace((unsigned char)p[9]))) { if (!entry) goto fail; entry = NULL; }
+    }
+    if (entry != NULL) { memset(out_list, 0, sizeof *out_list); return DIV_ERR_INVALID; }
+    return DIV_OK;
+fail:
+    memset(out_list, 0, sizeof *out_list);
+    return status;
+}
+
+const div_bd_class_entry_t *div_bd_classlist_find(const div_bd_classlist_t *list, const char *class_name)
+{
+    if (!list || !class_name) return NULL;
+    for (uint32_t i = 0; i < list->count && i < DIV_BD_MAX_CLASSES; ++i)
+        if (bd_equal(list->entries[i].class_name, class_name)) return &list->entries[i];
+    return NULL;
+}
+
+div_status_t div_bd_classlist_load(const char *data_dir, div_bd_classlist_t *out_list)
+{
+    if (out_list) memset(out_list, 0, sizeof *out_list);
+    if (!data_dir || !out_list) return DIV_ERR_INVALID;
+    static const char *paths[] = {"classlist.txt", "Data/classlist.txt", "Static/classlist.txt", "Common/classlist.txt"};
+    char path[BD_PATH_CAP]; FILE *f = NULL;
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i)
+        if (bd_real_path(path, data_dir, paths[i]) && (f = fopen(path, "rb"))) break;
+    if (!f) return DIV_ERR_INVALID;
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return DIV_ERR_INVALID; }
+    long size = ftell(f);
+    if (size < 0) { fclose(f); return DIV_ERR_INVALID; }
+    if (fseek(f, 0, SEEK_SET) || (uintmax_t)size > SIZE_MAX - 1) { fclose(f); return DIV_ERR_BOUNDS; }
+    char *buf = malloc((size_t)size + 1);
+    if (!buf) { fclose(f); return DIV_ERR_INTERNAL; }
+    size_t got = fread(buf, 1, (size_t)size, f);
+    bool ok = got == (size_t)size && !ferror(f);
+    fclose(f);
+    div_status_t status = ok ? div_bd_classlist_parse(buf, got, out_list) : DIV_ERR_INVALID;
+    free(buf); return status;
+}
+
+typedef struct {
+    bool used;
+    bool is_fallback;
+    time_t fallback_retry_at;
+    char data_dir[BD_PATH_CAP], creature_dir[BD_PATH_CAP];
+    uint64_t age;
+    div_bd_mesh_t meshes[8];
+    div_bd_texture_t textures[8];
+    div_bd_gr2_skeleton_t skel;
+    div_bd_gr2_anim_t anims[4];
+    uint32_t count;
+    float auto_scale;
+} bd_creature_cache_t;
+static bd_creature_cache_t bd_creatures[DIV_BD_MAX_CREATURE_CACHE];
+static uint64_t bd_creature_clock;
+#ifdef _WIN32
+static SRWLOCK bd_creature_mutex = SRWLOCK_INIT;
+static void bd_creature_lock(void) { AcquireSRWLockExclusive(&bd_creature_mutex); }
+static void bd_creature_unlock(void) { ReleaseSRWLockExclusive(&bd_creature_mutex); }
+#else
+static pthread_mutex_t bd_creature_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void bd_creature_lock(void) { (void)pthread_mutex_lock(&bd_creature_mutex); }
+static void bd_creature_unlock(void) { (void)pthread_mutex_unlock(&bd_creature_mutex); }
+#endif
+
+static void bd_creature_clear(bd_creature_cache_t *c)
+{
+    for (size_t i = 0; i < 8; ++i) { div_bd_gr2_free_mesh(&c->meshes[i]); div_bd_texture_free(&c->textures[i]); }
+    for (size_t i = 0; i < 4; ++i) div_bd_gr2_free_anim(&c->anims[i]);
+    div_bd_gr2_free_skeleton(&c->skel); memset(c, 0, sizeof *c);
+}
+static void bd_creature_cleanup(void)
+{
+    bd_creature_lock();
+    for (size_t i = 0; i < DIV_BD_MAX_CREATURE_CACHE; ++i) bd_creature_clear(&bd_creatures[i]);
+    bd_creature_unlock();
+}
+
+/* Deterministic tie-breaking keeps asset selection independent of directory order. */
+typedef struct {
+    char (*meshes)[BD_PATH_CAP], (*tex_paths)[BD_PATH_CAP], (*anim[4])[BD_PATH_CAP];
+    size_t anim_count[4], anim_cap[4];
+    int *mesh_ranks;
+    size_t mesh_count, mesh_cap, tex_count, tex_cap;
+} bd_files_t;
+static bool bd_grow_paths(char (**arr)[BD_PATH_CAP], size_t *cap, size_t count)
+{
+    if (count < *cap) return true;
+    if (*cap > SIZE_MAX / 2 / sizeof **arr) return false;
+    size_t new_cap = *cap ? *cap * 2 : 8;
+    char (*paths)[BD_PATH_CAP] = realloc(*arr, new_cap * sizeof *paths);
+    if (!paths) return false;
+    *arr = paths;
+    *cap = new_cap;
+    return true;
+}
+static void bd_pick(bd_files_t *f, size_t slot, const char *name)
+{
+    size_t pos = 0;
+    while (pos < f->anim_count[slot] && strcmp(f->anim[slot][pos], name) < 0) ++pos;
+    if (bd_grow_paths(&f->anim[slot], &f->anim_cap[slot], f->anim_count[slot])) {
+        size_t end = f->anim_count[slot]++;
+        for (size_t j = end; j > pos; --j) memcpy(f->anim[slot][j], f->anim[slot][j - 1], BD_PATH_CAP);
+        snprintf(f->anim[slot][pos], BD_PATH_CAP, "%s", name);
+    }
+}
+static void bd_consider(bd_files_t *f, const char *name, bool textures, bool woman)
+{
+    size_t n = strlen(name);
+    if (n < 4 || !bd_equal(name + n - 4, ".gr2") || n >= BD_PATH_CAP) return;
+    if (textures || bd_contains(name, "texture")) {
+        size_t pos = 0;
+        while (pos < f->tex_count && strcmp(f->tex_paths[pos], name) < 0) ++pos;
+        if (bd_grow_paths(&f->tex_paths, &f->tex_cap, f->tex_count)) {
+            size_t end = f->tex_count++;
+            for (size_t j = end; j > pos; --j) memcpy(f->tex_paths[j], f->tex_paths[j - 1], BD_PATH_CAP);
+            snprintf(f->tex_paths[pos], BD_PATH_CAP, "%s", name);
+        }
+        return;
+    }
+    if (bd_has_token(name, "ref")) return;
+    if (!woman && bd_contains(name, "woman")) return;
+    bool is_mesh = bd_contains(name, "mesh");
+    bool is_anim = bd_has_token(name, "still") || bd_has_token(name, "walk") || bd_has_token(name, "run") ||
+        bd_has_token(name, "attack") || bd_has_token(name, "fight") || bd_has_token(name, "die") ||
+        bd_has_token(name, "hit") || bd_has_token(name, "block") || bd_has_token(name, "magic") ||
+        bd_has_token(name, "shoot") || bd_has_token(name, "special") || bd_has_token(name, "anim");
+    if (is_mesh || !is_anim) {
+        int base = bd_has_token(name, "armed_mesh") ? 4 : bd_has_token(name, "armed") ? 3 : is_mesh ? 2 : 1;
+        int rank = is_anim ? base : base + 4;
+        {
+            size_t pos = 0;
+            while (pos < f->mesh_count && (f->mesh_ranks[pos] > rank ||
+                   (f->mesh_ranks[pos] == rank && strcmp(f->meshes[pos], name) < 0))) ++pos;
+            if (f->mesh_count == f->mesh_cap) {
+                if (f->mesh_cap > SIZE_MAX / 2 / sizeof *f->meshes) return;
+                size_t cap = f->mesh_cap ? f->mesh_cap * 2 : 8;
+                char (*meshes)[BD_PATH_CAP] = realloc(f->meshes, cap * sizeof *meshes);
+                if (!meshes) return;
+                f->meshes = meshes;
+                int *ranks = realloc(f->mesh_ranks, cap * sizeof *ranks);
+                if (!ranks) return;
+                f->mesh_ranks = ranks;
+                f->mesh_cap = cap;
+            }
+            {
+                size_t end = f->mesh_count++;
+                for (size_t j = end; j > pos; --j) {
+                    memcpy(f->meshes[j], f->meshes[j - 1], BD_PATH_CAP);
+                    f->mesh_ranks[j] = f->mesh_ranks[j - 1];
+                }
+                snprintf(f->meshes[pos], BD_PATH_CAP, "%s", name);
+                f->mesh_ranks[pos] = rank;
+            }
+        }
+    }
+    if (!is_mesh && bd_has_token(name, "still")) bd_pick(f, 0, name);
+    if (!is_mesh && (bd_has_token(name, "walk") || bd_has_token(name, "run"))) bd_pick(f, 1, name);
+    if (!is_mesh && (bd_has_token(name, "attack") || bd_has_token(name, "fight"))) bd_pick(f, 2, name);
+    if (!is_mesh && bd_has_token(name, "die")) bd_pick(f, 3, name);
+}
+static bool bd_join(char out[BD_PATH_CAP], const char *dir, const char *name);
+static void bd_scan(const char *dir, bd_files_t *files, bool textures, bool woman)
+{
+#ifndef _WIN32
+    DIR *d = opendir(dir); if (!d) return;
+    struct dirent *e; while ((e = readdir(d))) {
+        char full[BD_PATH_CAP];
+        struct stat st;
+        if (!bd_join(full, dir, e->d_name) || stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        bd_consider(files, e->d_name, textures, woman);
+    }
+    closedir(d);
+#else
+    char pattern[BD_PATH_CAP];
+    int n = snprintf(pattern, sizeof pattern, "%s/*", dir);
+    if (n < 0 || (size_t)n >= sizeof pattern) return;
+    WIN32_FIND_DATAA data; HANDLE h = FindFirstFileA(pattern, &data);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do { if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) bd_consider(files, data.cFileName, textures, woman); } while (FindNextFileA(h, &data));
+    FindClose(h);
+#endif
+}
+static bool bd_join(char out[BD_PATH_CAP], const char *dir, const char *name)
+{
+    int n = snprintf(out, BD_PATH_CAP, "%s/%s", dir, name);
+    return n >= 0 && n < BD_PATH_CAP;
+}
+static void bd_load_mesh_texture(const bd_files_t *files, const char *mesh_path,
+                                 const char *mesh_name, uint32_t mesh_slot,
+                                 uint32_t idx, div_bd_texture_t *dst)
+{
+    if (mesh_name && *mesh_name) {
+        for (unsigned pass = 0; pass < 2 && !dst->rgba; ++pass) {
+        for (size_t i = 0; i < files->tex_count && !dst->rgba; ++i) {
+            const char *base = files->tex_paths[i];
+            for (const char *p = base; *p; ++p)
+                if (*p == '/' || *p == '\\') base = p + 1;
+            char stem[BD_PATH_CAP];
+            snprintf(stem, sizeof stem, "%s", base);
+            size_t len = strlen(stem);
+            if (len >= 4 && stem[len - 4] == '.' &&
+                tolower((unsigned char)stem[len - 3]) == 'g' &&
+                tolower((unsigned char)stem[len - 2]) == 'r' &&
+                stem[len - 1] == '2') stem[len - 4] = '\0';
+            if (*stem && (pass == 0 ? bd_equal(stem, mesh_name) :
+                (bd_contains(mesh_name, stem) || bd_contains(stem, mesh_name)))) {
+                (void)div_bd_gr2_load_texture_file(files->tex_paths[i], idx, dst);
+                if (!dst->rgba) (void)div_bd_gr2_load_texture_file(files->tex_paths[i], 0, dst);
+            }
+        }
+        }
+    }
+    if (!dst->rgba && mesh_path && *mesh_path)
+        (void)div_bd_gr2_load_texture_file(mesh_path, idx, dst);
+    for (size_t i = 0; i < files->tex_count && !dst->rgba; ++i) {
+        (void)div_bd_gr2_load_texture_file(files->tex_paths[i], idx, dst);
+    }
+    if (!dst->rgba && files->tex_count > 1 && mesh_slot < files->tex_count)
+        (void)div_bd_gr2_load_texture_file(files->tex_paths[mesh_slot], 0, dst);
+    if (!dst->rgba) {
+        for (size_t i = 0; i < files->tex_count && !dst->rgba; ++i)
+            (void)div_bd_gr2_load_texture_file(files->tex_paths[i], 0, dst);
+        if (!dst->rgba && mesh_path && *mesh_path)
+            (void)div_bd_gr2_load_texture_file(mesh_path, 0, dst);
+    }
+}
+static div_status_t bd_creature_load(bd_creature_cache_t *c, const char *data_dir, const char *creature_dir)
+{
+    char rel[BD_PATH_CAP], folder[BD_PATH_CAP], path[BD_PATH_CAP], texdir[BD_PATH_CAP];
+    int n = snprintf(rel, sizeof rel, "Artwork/%s", creature_dir);
+    bd_files_t files = {0}; bool have_folder = n >= 0 && (size_t)n < sizeof rel && bd_real_path(folder, data_dir, rel);
+    if (have_folder) {
+        bd_scan(folder, &files, false, bd_contains(creature_dir, "woman"));
+        bd_files_t textures = {0};
+        n = snprintf(rel, sizeof rel, "Artwork/%s/Textures", creature_dir);
+        if (n >= 0 && (size_t)n < sizeof rel && bd_real_path(texdir, data_dir, rel)) {
+            bd_scan(texdir, &textures, true, false);
+        } else texdir[0] = 0;
+        bd_files_t candidates = {0};
+        for (size_t i = 0; i < textures.tex_count; ++i) {
+            if (!bd_grow_paths(&candidates.tex_paths, &candidates.tex_cap, candidates.tex_count)) break;
+            if (bd_join(candidates.tex_paths[candidates.tex_count], texdir, textures.tex_paths[i])) ++candidates.tex_count;
+        }
+        for (size_t i = 0; i < files.tex_count; ++i) {
+            if (!bd_grow_paths(&candidates.tex_paths, &candidates.tex_cap, candidates.tex_count)) break;
+            if (bd_join(candidates.tex_paths[candidates.tex_count], folder, files.tex_paths[i])) ++candidates.tex_count;
+        }
+        free(textures.tex_paths);
+        for (unsigned pass = 0; pass < 3 && !c->count; ++pass) {
+            for (size_t candidate = 0; candidate < files.mesh_count && !c->count; ++candidate) {
+                if (!bd_join(path, folder, files.meshes[candidate])) continue;
+                uint32_t ordinals[8];
+                (void)div_bd_gr2_load_mesh_batch_file(path, c->meshes, ordinals, 8, &c->count, pass == 0, pass < 2);
+                if (pass == 0 && c->count > 0 && c->count < 8) {
+                    div_bd_mesh_t extra[8] = {0};
+                    uint32_t extra_ords[8], extra_cnt = 0;
+                    (void)div_bd_gr2_load_mesh_batch_file(path, extra, extra_ords, 8, &extra_cnt, false, true);
+                    for (uint32_t k = 0; k < extra_cnt; ++k) {
+                        if (c->count == 8) {
+                            for (; k < extra_cnt; ++k) div_bd_gr2_free_mesh(&extra[k]);
+                            break;
+                        }
+                        bool duplicate = false;
+                        for (uint32_t j = 0; j < c->count; ++j)
+                            if (ordinals[j] == extra_ords[k]) { duplicate = true; break; }
+                        if (duplicate) {
+                            div_bd_gr2_free_mesh(&extra[k]);
+                        } else {
+                            ordinals[c->count] = extra_ords[k];
+                            c->meshes[c->count++] = extra[k];
+                        }
+                    }
+                }
+                for (uint32_t k = 0; k < c->count; ++k)
+                    bd_load_mesh_texture(&candidates, path, c->meshes[k].name, k, ordinals[k], &c->textures[k]);
+                (void)div_bd_gr2_load_skeleton_file(path, &c->skel);
+                if (!c->count) div_bd_gr2_free_skeleton(&c->skel);
+            }
+        }
+        if (c->skel.bone_count) {
+            for (size_t i = 0; i < 4; ++i)
+                for (size_t j = 0; j < files.anim_count[i]; ++j)
+                    if (bd_join(path, folder, files.anim[i][j]) &&
+                        div_bd_gr2_load_anim_file(path, &c->anims[i]) == DIV_OK) break;
+        }
+        free(candidates.tex_paths);
+    }
+    free(files.meshes);
+    free(files.mesh_ranks);
+    free(files.tex_paths);
+    for (size_t i = 0; i < 4; ++i) free(files.anim[i]);
+    if (!c->count) {
+        c->is_fallback = true;
+        div_bd_char_archetype_t type = bd_contains(creature_dir, "imp") ? DIV_BD_CHAR_IMP_RAIDER :
+            bd_contains(creature_dir, "skel") ? DIV_BD_CHAR_SKELETON_GUARD :
+            (bd_contains(creature_dir, "demon") || bd_contains(creature_dir, "gargoyle") || bd_contains(creature_dir, "samuel")) ? DIV_BD_CHAR_BONE_MAGE : DIV_BD_CHAR_PALADIN;
+        div_status_t status = div_bd_build_character_mesh(type, &c->meshes[0]);
+        if (status != DIV_OK) return status;
+        div_bd_mesh_t *mesh = &c->meshes[0];
+        float h = fmaxf(mesh->bounds_max.z - mesh->bounds_min.z,
+                        fmaxf(mesh->bounds_max.y - mesh->bounds_min.y, 0.1f));
+        for (uint32_t i = 0; i < mesh->vertex_count; ++i) {
+            float y = mesh->vertices[i].pos.y;
+            mesh->vertices[i].pos.y = mesh->vertices[i].pos.z;
+            mesh->vertices[i].pos.z = y;
+            y = mesh->vertices[i].normal.y;
+            mesh->vertices[i].normal.y = mesh->vertices[i].normal.z;
+            mesh->vertices[i].normal.z = y;
+        }
+        for (size_t t = 0; t + 2 < mesh->index_count; t += 3) {
+            uint32_t index = mesh->indices[t + 1];
+            mesh->indices[t + 1] = mesh->indices[t + 2];
+            mesh->indices[t + 2] = index;
+        }
+        float y = mesh->bounds_min.y;
+        mesh->bounds_min.y = mesh->bounds_min.z; mesh->bounds_min.z = y;
+        y = mesh->bounds_max.y;
+        mesh->bounds_max.y = mesh->bounds_max.z; mesh->bounds_max.z = y;
+        mesh->foot_y_min = mesh->bounds_min.z;
+        c->count = 1; c->auto_scale = clamp(72.0f / h, 1.0f, 80.0f);
+    } else {
+        float lo = c->meshes[0].bounds_min.z, hi = c->meshes[0].bounds_max.z;
+        for (uint32_t i = 1; i < c->count; ++i) { lo = fminf(lo, c->meshes[i].bounds_min.z); hi = fmaxf(hi, c->meshes[i].bounds_max.z); }
+        c->auto_scale = clamp(150.0f / fmaxf(hi - lo, 1.0f), 0.75f, 1.4f);
+    }
+    return DIV_OK;
+}
+
+static bool bd_canon_dir(const char *data_dir, char out[BD_PATH_CAP])
+{
+#ifdef _WIN32
+    return _fullpath(out, data_dir, BD_PATH_CAP) != NULL;
+#else
+    char *r = realpath(data_dir, NULL);
+    if (r) {
+        size_t n = strlen(r);
+        if (n >= BD_PATH_CAP) { free(r); return false; }
+        memcpy(out, r, n + 1);
+        free(r);
+        return true;
+    }
+    if (data_dir[0] == '/') {
+        size_t n = strlen(data_dir);
+        if (n >= BD_PATH_CAP) return false;
+        memcpy(out, data_dir, n + 1);
+        return true;
+    }
+    char cwd[BD_PATH_CAP];
+    if (!getcwd(cwd, sizeof cwd)) return false;
+    int n = snprintf(out, BD_PATH_CAP, "%s/%s", cwd, data_dir);
+    return n >= 0 && n < BD_PATH_CAP;
+#endif
+}
+
+div_status_t div_bd_render_creature_actor(const char *data_dir, uint8_t *fb_rgba,
+    uint32_t fb_w, uint32_t fb_h, size_t fb_stride, float foot_x, float foot_y, float scale, float yaw_rad,
+    const char *creature_dir, uint8_t anim_state, float anim_time, uint32_t ring_rgb, bool hd2d)
+{
+    if (!data_dir || !*data_dir || !creature_dir || !*creature_dir || strchr(creature_dir, '/') ||
+        strchr(creature_dir, '\\') || strstr(creature_dir, "..") || !fb_rgba || !fb_w || !fb_h ||
+        anim_state > 3 || !isfinite(foot_x) || !isfinite(foot_y) || !isfinite(scale) || !(scale > 0.0f) ||
+        !isfinite(yaw_rad) || !isfinite(anim_time)) return DIV_ERR_INVALID;
+    if (strlen(data_dir) >= BD_PATH_CAP || strlen(creature_dir) >= BD_PATH_CAP ||
+        (uint64_t)fb_w * 4 > SIZE_MAX || fb_stride < (size_t)fb_w * 4 ||
+        (size_t)fb_h > SIZE_MAX / fb_stride || (size_t)fb_h > SIZE_MAX / fb_w ||
+        (size_t)fb_w * fb_h > SIZE_MAX / sizeof(float)) return DIV_ERR_BOUNDS;
+    char cache_dir[BD_PATH_CAP];
+    if (!bd_canon_dir(data_dir, cache_dir)) return DIV_ERR_BOUNDS;
+    static bool registered;
+    bd_creature_lock();
+    if (!registered) { if (atexit(bd_creature_cleanup)) { bd_creature_unlock(); return DIV_ERR_INTERNAL; } registered = true; }
+    bd_creature_cache_t *c = NULL;
+    for (size_t i = 0; i < DIV_BD_MAX_CREATURE_CACHE; ++i) {
+        bd_creature_cache_t *p = &bd_creatures[i];
+        if (p->used && !strcmp(p->data_dir, cache_dir) && !strcmp(p->creature_dir, creature_dir)) {
+            if (!p->is_fallback || time(NULL) < p->fallback_retry_at) c = p;
+            break;
+        }
+    }
+    if (!c) {
+        bd_creature_unlock();
+        bd_creature_cache_t *tmp = calloc(1, sizeof *tmp);
+        if (!tmp) return DIV_ERR_INTERNAL;
+        div_status_t load_status = bd_creature_load(tmp, cache_dir, creature_dir);
+        if (load_status != DIV_OK) { bd_creature_clear(tmp); free(tmp); return load_status; }
+        if (tmp->is_fallback) tmp->fallback_retry_at = time(NULL) + 5;
+        bd_creature_lock();
+        bd_creature_cache_t *oldest = &bd_creatures[0];
+        for (size_t i = 0; i < DIV_BD_MAX_CREATURE_CACHE; ++i) {
+            bd_creature_cache_t *p = &bd_creatures[i];
+            if (p->used && !strcmp(p->data_dir, cache_dir) && !strcmp(p->creature_dir, creature_dir)) {
+                if (p->is_fallback && !tmp->is_fallback) {
+                    bd_creature_clear(p); *p = *tmp;
+                    strcpy(p->data_dir, cache_dir); strcpy(p->creature_dir, creature_dir); p->used = true;
+                    free(tmp); tmp = NULL; c = p;
+                } else if (p->is_fallback && time(NULL) >= p->fallback_retry_at) oldest = p;
+                else c = p;
+                break;
+            }
+            if (!p->used || (oldest->used && p->age < oldest->age)) oldest = p;
+        }
+        if (c && tmp) bd_creature_clear(tmp);
+        else if (!c) {
+            bd_creature_clear(oldest); *oldest = *tmp; c = oldest;
+            strcpy(c->data_dir, cache_dir); strcpy(c->creature_dir, creature_dir); c->used = true;
+        }
+        free(tmp);
+    }
+    if (++bd_creature_clock == 0) { for (size_t i = 0; i < DIV_BD_MAX_CREATURE_CACHE; ++i) bd_creatures[i].age = 0; bd_creature_clock = 1; }
+    c->age = bd_creature_clock;
+    double render_scale = (double)scale * c->auto_scale;
+    if (render_scale > FLT_MAX) { bd_creature_unlock(); return DIV_ERR_BOUNDS; }
+    div_bd_mesh_t skinned[8] = {0};
+    div_bd_gr2_anim_t *anim = &c->anims[anim_state];
+    if (!anim->tracks) anim = &c->anims[0];
+    if (anim->tracks && c->skel.bone_count && (uint64_t)c->skel.bone_count * sizeof(div_bd_mat4_t) <= SIZE_MAX) {
+        size_t bytes = (size_t)c->skel.bone_count * sizeof(div_bd_mat4_t);
+        div_bd_mat4_t *world = malloc(bytes), *skin = malloc(bytes);
+        if (world && skin && div_bd_gr2_eval_anim(&c->skel, anim, anim_time, world, skin) == DIV_OK)
+            for (uint32_t i = 0; i < c->count; ++i) (void)div_bd_gr2_skin_mesh(&c->meshes[i], &c->skel, world, skin, &skinned[i]);
+        free(world); free(skin);
+    }
+    size_t pixels = (size_t)fb_w * fb_h;
+    uint8_t *mask = calloc(pixels, 1); float *depth = malloc(pixels * sizeof *depth);
+    div_status_t status = mask && depth ? DIV_OK : DIV_ERR_INTERNAL;
+    if (status == DIV_OK) {
+        div_bd_mesh_blit_t p = {.foot_screen_x=foot_x, .foot_screen_y=foot_y, .scale=(float)render_scale,
+            .yaw_rad=yaw_rad, .pitch_rad=.65f, .hd2d=hd2d, .tint_rgba=UINT32_MAX};
+        bd_real_ring(fb_rgba, fb_w, fb_h, fb_stride, foot_x, foot_y, ring_rgb);
+        for (uint32_t i = 0; i < c->count; ++i) div_bd_blit_mesh_shadow(fb_rgba, fb_w, fb_h, fb_stride, mask, skinned[i].vertices ? &skinned[i] : &c->meshes[i], &p);
+        for (uint32_t y = 0; y < fb_h; ++y) for (uint32_t x = 0; x < fb_w; ++x) {
+            size_t i = (size_t)y * fb_w + x; depth[i] = -INFINITY;
+            if (mask[i]) { uint8_t *dst = fb_rgba + (size_t)y * fb_stride + (size_t)x * 4; for (unsigned k = 0; k < 3; ++k) dst[k] = (uint8_t)(dst[k] * .38f); }
+        }
+        for (uint32_t i = 0; i < c->count; ++i) div_bd_blit_textured_mesh(fb_rgba, fb_w, fb_h, fb_stride, depth, skinned[i].vertices ? &skinned[i] : &c->meshes[i], c->textures[i].rgba ? &c->textures[i] : (c->textures[0].rgba ? &c->textures[0] : NULL), &p);
+    }
+    for (size_t i = 0; i < 8; ++i) div_bd_gr2_free_mesh(&skinned[i]);
+    free(mask); free(depth); bd_creature_unlock(); return status;
 }
