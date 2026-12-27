@@ -1138,14 +1138,21 @@ static void interact_nearest(play_t *p, div_world_sim_t *sim, div_story_runtime_
                              bool bd, uint32_t *dialog_npc, uint32_t *dialog_stage,
                              div_story_dialog_t *active_dlg)
 {
-    double ax=(sim->dk_joined && sim->party_active)?sim->dkx:sim->x, ay=(sim->dk_joined && sim->party_active)?sim->dky:sim->y, best=110;
-    uint32_t id=0;
+    double ax=(sim->dk_joined && sim->party_active)?sim->dkx:sim->x, ay=(sim->dk_joined && sim->party_active)?sim->dky:sim->y;
+    double best=110.0, best_portal=110.0;
+    uint32_t id=0, portal_id=0;
     for (uint32_t i=0;i<sim->entity_count;i++) {
         div_sim_entity_t *v=&sim->entities[i];
-        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_PORTAL || (v->kind==DIV_ENT_TRAP && v->alive) || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
+        if (v->kind==DIV_ENT_PORTAL) {
+            double d=hypot(v->x-ax,v->y-ay);
+            if (d<best_portal) { best_portal=d; portal_id=v->id; }
+            continue;
+        }
+        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_LEVER || (v->kind==DIV_ENT_TRAP && v->alive) || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
         double d=hypot(v->x-ax,v->y-ay);
         if (d<best) { best=d; id=v->id; }
     }
+    if (!id) id=portal_id;
     if (id) {
         if (sim->paused) { div_world_sim_queue_cmd(sim,DIV_CMD_INTERACT,id,0,0); set_toast(p,"PAUSED - COMMAND QUEUED"); }
         else interact(p,sim,story,bd,id,dialog_npc,dialog_stage,active_dlg);
@@ -1825,15 +1832,57 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 snprintf(line,sizeof line,"(%" PRId64 ", %" PRId64 ") roofs=%u automap=%ux%u",tx,ty,p.retail_gfx.roofs.count,p.retail_gfx.automap.width,p.retail_gfx.automap.height);
                 (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-20,line,0xffffffffu,1);
             } else if (p.modal==5) {
-                (void)div_ui_draw_text(&p.game,&ui,l+12,t+36,active_dlg.speaker,0xffffd080u,1);
-                if (p.dlg_history_count>0u) {
-                    snprintf(line,sizeof line,"Prev: %.60s",p.dlg_history[p.dlg_history_count-1u]);
-                    (void)div_ui_draw_text(&p.game,&ui,l+12,t+50,line,0xffa09888u,1);
+                /* Double-beveled bronze ornamental portrait frame badge. */
+                int px=l+12, py=t+34, pw=48, ph=48;
+                uint32_t shash=0u;
+                for (const char *sc=active_dlg.speaker; *sc; ++sc) shash = shash * 33u + (unsigned char)*sc;
+                uint32_t accent = bd
+                    ? ((shash & 1u) ? 0x5078b0u : 0x705898u)
+                    : ((shash & 1u) ? 0xb87838u : 0x508850u);
+                draw_box(&p.game,px-1,py-1,pw+2,ph+2,0x100c08u,0x5c4220u);
+                draw_box(&p.game,px,py,pw,ph,0x1e160eu,0xc8a258u);
+                fill(&p.game,px+4,py+4,pw-8,ph-8,accent,80);
+                fill(&p.game,px+3,py+3,3,3,0xe8c878u,255);
+                fill(&p.game,px+pw-6,py+3,3,3,0xe8c878u,255);
+                fill(&p.game,px+3,py+ph-6,3,3,0xe8c878u,255);
+                fill(&p.game,px+pw-6,py+ph-6,3,3,0xe8c878u,255);
+                char initials[3] = { '?', '\0', '\0' };
+                if (active_dlg.speaker[0]) {
+                    initials[0] = (char)toupper((unsigned char)active_dlg.speaker[0]);
+                    const char *sp = strchr(active_dlg.speaker, ' ');
+                    if (sp && sp[1]) initials[1] = (char)toupper((unsigned char)sp[1]);
+                    else if (active_dlg.speaker[1]) initials[1] = (char)toupper((unsigned char)active_dlg.speaker[1]);
                 }
-                (void)draw_wrapped_text(&p.game,&ui,l+12,t+66,w-24,t+h-82,active_dlg.body);
+                uint32_t iw = div_ui_measure_text_w(initials, 2);
+                (void)div_ui_draw_text(&p.game,&ui,px+(pw-(int)iw)/2,py+17,initials,0xffffe8b0u,2);
+                /* Speaker header using retail ML_FONT_01 when available. */
+                int sx=l+70, sy=t+36;
+                if (p.retail_gfx.has_font && active_dlg.speaker[0] &&
+                    p.retail_gfx.font.glyphs[(unsigned char)active_dlg.speaker[0]].width > 0u)
+                    (void)div_ml_font_draw_rgba(&p.retail_gfx.font,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,sx,sy,active_dlg.speaker,0xffd888u);
+                else
+                    (void)div_ui_draw_text(&p.game,&ui,sx,sy+2,active_dlg.speaker,0xffffd888u,1);
+                fill(&p.game,sx,t+54,w-82,1,0x9c7b42u,255);
+                if (p.dlg_history_count>0u) {
+                    snprintf(line,sizeof line,"Prev: %.52s",p.dlg_history[p.dlg_history_count-1u]);
+                    (void)div_ui_draw_text(&p.game,&ui,sx,t+60,line,0xffa89a88u,1);
+                } else {
+                    (void)div_ui_draw_text(&p.game,&ui,sx,t+60,bd?"Beyond Divinity Dialogue":"Divine Divinity Dialogue",0xff908070u,1);
+                }
+                fill(&p.game,l+12,t+88,w-24,1,0x6a5028u,255);
+                (void)draw_wrapped_text(&p.game,&ui,l+12,t+94,w-24,t+h-84,active_dlg.body);
                 for (uint32_t i=0;i<active_dlg.choice_count && i<5;i++) {
+                    int cy=t+h-76+(int)i*14;
+                    draw_box(&p.game,l+12,cy,w-24,13,i==0?0x332618u:0x241c13u,i==0?0xd8b264u:0x7c6034u);
                     snprintf(line,sizeof line,"[%u] %s",i+1,active_dlg.choices[i].text);
-                    (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-76+(int)i*14,line,0xffffffffu,1);
+                    size_t ln=strlen(line);
+                    while (ln>6u && div_ui_measure_text_w(line,1)>(uint32_t)(w-36)) {
+                        line[--ln]='\0';
+                    }
+                    if (ln < strlen(active_dlg.choices[i].text) + 4u && ln > 4u) {
+                        line[ln-3]='.'; line[ln-2]='.'; line[ln-1]='.'; line[ln]='\0';
+                    }
+                    (void)div_ui_draw_text(&p.game,&ui,l+16,cy+3,line,i==0?0xffffefc0u:0xffe8dcc4u,1);
                 }
             }
         }
