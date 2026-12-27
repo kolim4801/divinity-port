@@ -869,6 +869,67 @@ void div_automap_index_free(div_automap_index_t *idx);
 div_status_t div_retail_gfx_load(div_retail_gfx_t *out, const char *data_dir, bool is_bd, uint32_t map_idx);
 void div_retail_gfx_free(div_retail_gfx_t *gfx);
 
+/* --- Retail world population (DD1 data.000 V0.935 & BD data.000 V1.0) --- */
+typedef struct {
+    uint32_t kind;
+    uint32_t world_x;
+    uint32_t world_y;
+    uint32_t max_hp;
+    uint32_t level;
+    uint32_t osiris_id;
+    char unique_name[48];
+    char display_name[48];
+    char creature_hint[32];
+    bool is_hero;
+    bool is_dk;
+    bool is_merchant;
+    bool is_hostile;
+} div_retail_agent_t;
+
+typedef struct {
+    uint32_t id;
+    char name[32];
+} div_retail_osiris_name_t;
+
+typedef struct {
+    char name[48];
+    uint32_t kind;
+    int32_t value;
+    int32_t qty;
+} div_retail_item_rec_t;
+
+typedef struct {
+    bool is_bd;
+    uint32_t agent_count;
+    div_retail_agent_t *agents;
+    uint32_t osiris_name_count;
+    div_retail_osiris_name_t *osiris_names;
+    uint32_t osiris_obj_count;
+    div_osiobject_entry_t *osiris_objs;
+    uint32_t item_count;
+    div_retail_item_rec_t *items;
+    bool has_hero;
+    uint32_t hero_x;
+    uint32_t hero_y;
+    uint32_t hero_level;
+    uint32_t hero_hp;
+    uint32_t hero_max_hp;
+    uint32_t hero_mp;
+    uint32_t hero_max_mp;
+    uint32_t hero_gold;
+} div_retail_world_pop_t;
+
+div_status_t div_retail_world_pop_parse_data000(const uint8_t *buf, size_t len,
+                                                bool is_bd, div_retail_world_pop_t *out);
+div_status_t div_retail_world_pop_parse_items000(const uint8_t *buf, size_t len,
+                                                 div_retail_world_pop_t *out);
+div_status_t div_retail_world_pop_load(div_retail_world_pop_t *out, const char *data_dir,
+                                       bool is_bd, uint32_t act_or_map, const char *save_dir);
+const char *div_retail_world_pop_find_osiris_name(const div_retail_world_pop_t *pop, uint32_t obj_id);
+const char *div_bd_creature_dir_for_name(const char *name);
+void div_retail_world_pop_free(div_retail_world_pop_t *pop);
+void div_world_scene_reveal_shroud(div_world_scene_t *scene, int64_t wx, int64_t wy, int32_t radius_tiles);
+
 #ifdef __cplusplus
 }
 #endif

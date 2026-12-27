@@ -46,6 +46,7 @@ typedef struct {
     div_retail_ui_t retail_ui;
     div_retail_data_t retail_data;
     div_retail_gfx_t retail_gfx;
+    div_retail_world_pop_t retail_pop;
     uint8_t shroud[128 * 256];
     float day_phase;
     div_framebuffer_t full, game;
@@ -1245,6 +1246,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     if (div_world_scene_open_map(&scene,cfg->data_dir,bd,cfg->start_map_or_act,effective_save_dir)!=DIV_OK) goto done;
     (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
     (void)div_retail_gfx_load(&p.retail_gfx, cfg->data_dir, bd, div_world_scene_current_map(&scene));
+    (void)div_retail_world_pop_load(&p.retail_pop, cfg->data_dir, bd, div_world_scene_current_map(&scene), effective_save_dir);
     if (div_live_audio_init(&p.audio,cfg->data_dir,bd,cfg->headless)!=DIV_OK) goto done;
     divinity_init(); ada=true;
     if (div_ada_init(cfg->campaign,cfg->rules,UINT64_C(0xD171417400000001))!=DIV_OK) goto done;
@@ -1290,20 +1292,40 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
     }
     (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
-    /* Unseal streamed portals and seed merchant affixes from retail data. */
-    if (p.retail_data.locations.count > 0u || p.retail_data.traps.count > 0u) {
+    (void)div_world_sim_stream_retail_population(&sim,&p.retail_pop,1536.0);
+    /* Resolve streamed portals using real Osiris names & retail locations (no round-robin fallback). */
+    if (p.retail_data.locations.count > 0u) {
         for (uint32_t i = 0; i < sim.entity_count; ++i) {
             div_sim_entity_t *e = &sim.entities[i];
-            if (e->kind == DIV_ENT_PORTAL && e->portal_target_map == UINT32_MAX &&
-                p.retail_data.traps.count > 0u) {
-                const div_trap_entry_t *tr = &p.retail_data.traps.entries[i % p.retail_data.traps.count];
-                const div_location_entry_t *loc = div_locations_find(&p.retail_data.locations, tr->teleport_target);
-                if (loc && loc->x > 0 && loc->y > 0) {
-                    e->portal_target_map = sim.current_map_or_act;
-                    e->portal_tx = loc->x / 64;
-                    e->portal_ty = loc->y / 64;
+            if (e->kind != DIV_ENT_PORTAL || e->portal_target_map != UINT32_MAX) continue;
+            const char *oname = e->world_instance_id
+                ? div_retail_world_pop_find_osiris_name(&p.retail_pop, (uint32_t)(e->world_instance_id & 0xFFFFFFFFu))
+                : NULL;
+            const div_location_entry_t *loc = oname ? div_locations_find(&p.retail_data.locations, oname) : NULL;
+            if (!loc && oname && p.retail_data.traps.count > 0u) {
+                for (uint32_t t = 0; t < p.retail_data.traps.count; ++t) {
+                    const div_trap_entry_t *tr = &p.retail_data.traps.entries[t];
+                    if (tr->teleport_target[0] && strstr(oname, tr->teleport_target) != NULL) {
+                        loc = div_locations_find(&p.retail_data.locations, tr->teleport_target);
+                        break;
+                    }
                 }
             }
+            if (loc && loc->x > 0 && loc->y > 0) {
+                e->portal_target_map = sim.current_map_or_act;
+                e->portal_tx = loc->x / 64;
+                e->portal_ty = loc->y / 64;
+            }
+        }
+    }
+    /* When importing a retail save, also pull named items into free inventory slots. */
+    if (cfg->import_retail_save && cfg->import_retail_save[0] && p.retail_pop.item_count > 0u) {
+        for (uint32_t k = 0; k < p.retail_pop.item_count && sim.item_count < DIV_SIM_MAX_ITEMS; ++k) {
+            const div_retail_item_rec_t *ri = &p.retail_pop.items[k];
+            bool exists = false;
+            for (uint32_t j = 0; j < sim.item_count; ++j)
+                if (strcmp(sim.items[j].name, ri->name) == 0) { exists = true; break; }
+            if (!exists) div_world_sim_add_item(&sim, ri->kind ? ri->kind : DIV_ITEM_MISC, ri->name, ri->qty > 0 ? ri->qty : 1, ri->value);
         }
     }
     if (p.retail_data.itemgen.count > 0u && sim.merchant_item_count < DIV_SIM_MAX_MERCHANT_ITEMS) {
@@ -1326,10 +1348,13 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     }
     if (p.retail_data.quest_log.count > 0u) {
         for (uint32_t i = 0; i < p.retail_data.quest_log.count; ++i) {
-            if (p.retail_data.quest_log.entries[i].state == 2u) {
-                if (i < story.quest_count) story.quests[i].state = DIV_QUEST_COMPLETED;
-                if (i < story.all_quest_count) story.all_quests[i].state = DIV_QUEST_COMPLETED;
-            }
+            uint32_t qid = p.retail_data.quest_log.entries[i].id;
+            uint32_t qst = p.retail_data.quest_log.entries[i].state;
+            if (qst != 2u) continue;
+            for (uint32_t j = 0; j < story.quest_count; ++j)
+                if (story.quests[j].id == qid) story.quests[j].state = DIV_QUEST_COMPLETED;
+            for (uint32_t j = 0; j < story.all_quest_count; ++j)
+                if (story.all_quests[j].id == qid) story.all_quests[j].state = DIV_QUEST_COMPLETED;
         }
     }
     {
@@ -1583,8 +1608,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         sim.pending_target_map,sim.pending_target_tx,sim.pending_target_ty)==DIV_OK) {
                     div_retail_data_free(&p.retail_data);
                     div_retail_gfx_free(&p.retail_gfx);
+                    div_retail_world_pop_free(&p.retail_pop);
                     (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
                     (void)div_retail_gfx_load(&p.retail_gfx, cfg->data_dir, bd, div_world_scene_current_map(&scene));
+                    (void)div_retail_world_pop_load(&p.retail_pop, cfg->data_dir, bd, div_world_scene_current_map(&scene), effective_save_dir);
+                    (void)div_world_sim_stream_retail_population(&sim, &p.retail_pop, 1536.0);
                     memset(p.shroud, 0, sizeof(p.shroud));
                     sim.shroud_explored_count = 0u;
                     stream_x=sim.x; stream_y=sim.y;
@@ -1599,6 +1627,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             ax=sim.party_active?sim.dkx:sim.x; ay=sim.party_active?sim.dky:sim.y;
             if (!sim.paused && hypot(ax-stream_x,ay-stream_y)>320.0) {
                 (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
+                (void)div_world_sim_stream_retail_population(&sim,&p.retail_pop,1536.0);
                 stream_x=ax; stream_y=ay;
             }
             cam_fx+=(ax-p.game.width*0.5-cam_fx)*cam_alpha; cam_fy+=(ay-p.game.height*0.5-cam_fy)*cam_alpha;
@@ -1631,10 +1660,13 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
         if (footstep) div_live_audio_play_sfx(&p.audio,0,sfx_gain(&p,0.25f));
         if (hit_sfx) div_live_audio_play_sfx(&p.audio,1,sfx_gain(&p,0.4f));
-        /* Dynamic fog-of-war shroud unveiling (uniform 4x4 tile cells, circular radius). */
+        /* Dynamic fog-of-war shroud unveiling (in-world shroud.x* + 4x4 automap grid). */
         {
             double uax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x;
             double uay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y;
+            div_world_scene_reveal_shroud(&scene, (int64_t)uax, (int64_t)uay, 6);
+            if (sim.dk_joined)
+                div_world_scene_reveal_shroud(&scene, (int64_t)sim.dkx, (int64_t)sim.dky, 4);
             int sx0=(int)floor(uax/256.0), sy0=(int)floor(uay/256.0);
             for (int dy=-3; dy<=3; ++dy) for (int dx=-3; dx<=3; ++dx) {
                 if (dx*dx + dy*dy > 9) continue;
@@ -1986,14 +2018,16 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
     }
     result=(resize_failed || present_failed || coop.diverged)?1:0;
-    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u story_goals=%u story_init_calls=%u story_events=%u retail_props=%u retail_locs=%u retail_regs=%u retail_traps=%u retail_itemgen=%u retail_books=%u retail_telp=%u retail_qlog=%u retail_font=%u retail_roofs=%u retail_collide=%u retail_automap=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
+    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u story_goals=%u story_init_calls=%u story_events=%u retail_props=%u retail_locs=%u retail_regs=%u retail_traps=%u retail_itemgen=%u retail_books=%u retail_telp=%u retail_qlog=%u retail_agents=%u retail_osiris_names=%u retail_font=%u retail_roofs=%u retail_collide=%u retail_automap=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
            frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,story.has_story_db?story.story_db.goal_count:0u,story.init_calls_dispatched,story.events_dispatched,
            p.retail_data.props.count,p.retail_data.locations.count,p.retail_data.regions.count,p.retail_data.traps.count,p.retail_data.itemgen.count,p.retail_data.books.count,p.retail_data.telpstates.count,p.retail_data.quest_log.count,
+           p.retail_pop.agent_count,p.retail_pop.osiris_name_count,
            p.retail_gfx.has_font?1u:0u,p.retail_gfx.roofs.count,p.retail_gfx.collide.count,p.retail_gfx.has_automap?1u:0u,
            p.hd2d?"hd2d":"classic",p.audio.frames_mixed,p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0,p.opened,sim.saves_done,p.border,sim.current_map_or_act,sim.entity_count,
            cfg->coop_host?"host":(cfg->coop_join?"join":"off"),coop.ticks,coop.checkpoints_ok,coop.diverged?1:0,script.executed);
 done:
     coop_stop(&coop);
+    div_retail_world_pop_free(&p.retail_pop);
     div_retail_gfx_free(&p.retail_gfx);
     div_retail_data_free(&p.retail_data);
     div_world_sim_free(&sim);

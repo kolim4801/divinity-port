@@ -75,6 +75,7 @@ typedef struct {
 } div_world_sim_t;
 uint8_t div_world_sim_dir8_from_vec(double, double);
 size_t div_world_sim_stream_dynamic_entities(div_world_sim_t *, div_world_scene_t *, double);
+size_t div_world_sim_stream_retail_population(div_world_sim_t *, const div_retail_world_pop_t *, double);
 div_status_t div_world_sim_transition_map(div_world_sim_t *, div_world_scene_t *, const char *, const char *, uint32_t, int32_t, int32_t);
 /* Caller must pass uninitialized/zeroed storage; call div_world_sim_free() before re-initializing an active sim. */
 void div_world_sim_init(div_world_sim_t *, bool, bool, double, double);

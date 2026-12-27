@@ -87,7 +87,8 @@ add_library(div_formats STATIC
     src_c/formats/div_tga_lzb.c
     src_c/formats/div_story000.c
     src_c/formats/div_retail_data.c
-    src_c/formats/div_retail_gfx.c)
+    src_c/formats/div_retail_gfx.c
+    src_c/formats/div_save_world_data.c)
 add_library(div_audio STATIC
     src_c/audio/div_live_audio.c
     src_c/audio/div_eax_dsp.c
@@ -234,6 +235,14 @@ if(UNIX)
     target_link_libraries(test_retail_world_data PRIVATE m)
 endif()
 add_test(NAME test_retail_world_data COMMAND test_retail_world_data)
+
+add_executable(test_retail_world_pop tests/test_retail_world_pop.c src_c/app/div_story_runtime.c src_c/app/div_world_sim.c)
+target_include_directories(test_retail_world_pop PRIVATE include src_c/app src_c/setup)
+target_link_libraries(test_retail_world_pop PRIVATE div_formats div_common)
+if(UNIX)
+    target_link_libraries(test_retail_world_pop PRIVATE m)
+endif()
+add_test(NAME test_retail_world_pop COMMAND test_retail_world_pop)
 
 add_executable(test_retail_rpg_systems tests/test_retail_rpg_systems.c src_c/app/div_story_runtime.c src_c/app/div_world_sim.c)
 target_include_directories(test_retail_rpg_systems PRIVATE include src_c/app src_c/setup)

@@ -629,6 +629,39 @@ bool div_world_scene_find_shroud_center(div_world_scene_t *scene, int32_t *out_t
     return shroud_center(scene->state->shroud, out_tx, out_ty);
 }
 
+void div_world_scene_reveal_shroud(div_world_scene_t *scene, int64_t wx, int64_t wy, int32_t radius_tiles)
+{
+    if (!scene || !scene->state || !scene->state->shroud || radius_tiles <= 0) return;
+    if (radius_tiles > 32) radius_tiles = 32;
+    uint8_t *grid = scene->state->shroud + 1u;
+    int64_t cx = wx >= 0 ? wx / 64 : (wx - 63) / 64;
+    int64_t cy = wy >= 0 ? wy / 64 : (wy - 63) / 64;
+    int64_t r2 = (int64_t)radius_tiles * (int64_t)radius_tiles;
+    int64_t inner2 = (int64_t)(radius_tiles > 1 ? radius_tiles - 1 : 0) * (int64_t)(radius_tiles > 1 ? radius_tiles - 1 : 0);
+    for (int32_t dy = -radius_tiles; dy <= radius_tiles; ++dy) {
+        int64_t ty = cy + dy;
+        if (ty < 0 || ty > 1024) continue;
+        for (int32_t dx = -radius_tiles; dx <= radius_tiles; ++dx) {
+            int64_t tx = cx + dx;
+            if (tx < 0 || tx > 512) continue;
+            int64_t d2 = (int64_t)dx * (int64_t)dx + (int64_t)dy * (int64_t)dy;
+            if (d2 > r2) continue;
+            uint8_t target = 0u;
+            if (d2 > inner2) {
+                double dist = sqrt((double)d2);
+                double frac = dist - (double)(radius_tiles > 1 ? radius_tiles - 1 : 0);
+                int t = (int)(frac * 10.0);
+                if (t < 0) t = 0;
+                if (t > 14) t = 14;
+                target = (uint8_t)t;
+            }
+            uint8_t *cell = &grid[(size_t)ty * 513u + (size_t)tx];
+            uint8_t cur = (uint8_t)(*cell & 0x0fu);
+            if (target < cur) *cell = (uint8_t)((*cell & 0xf0u) | target);
+        }
+    }
+}
+
 static bool find_save_layer(const char *save_dir, bool is_bd, uint32_t act_or_map,
                             const char *layer, enum layer_kind kind, char path[PATH_CAP], uint64_t *size,
                             unsigned *match_idx, const unsigned *only_idx)

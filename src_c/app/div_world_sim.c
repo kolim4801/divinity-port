@@ -1967,3 +1967,58 @@ div_status_t div_world_sim_transition_map(div_world_sim_t *s, div_world_scene_t 
     (void)div_world_sim_stream_dynamic_entities(s,scene,2048.0);
     return DIV_OK;
 }
+
+size_t div_world_sim_stream_retail_population(div_world_sim_t *s,
+                                              const div_retail_world_pop_t *pop,
+                                              double radius_px)
+{
+    if (!s || !pop || !pop->agents || pop->agent_count == 0u ||
+        !isfinite(radius_px) || radius_px <= 0.0 || s->entity_count >= DIV_SIM_MAX_ENTITIES)
+        return 0u;
+    party_position_t active = party_position(s, dk_controlled(s));
+    if (!valid_coord(*active.x) || !valid_coord(*active.y)) return 0u;
+    const uint32_t reserve_cap = DIV_SIM_MAX_ENTITIES - 8u;
+    size_t added = 0u;
+    for (uint32_t i = 0u; i < pop->agent_count && s->entity_count < reserve_cap; ++i) {
+        const div_retail_agent_t *ag = &pop->agents[i];
+        if (ag->is_hero || ag->is_dk) continue;
+        const char *name = ag->display_name[0] ? ag->display_name : ag->unique_name;
+        if (!name[0] || strstr(name, "Dummy") != NULL) continue;
+        double dx = (double)ag->world_x - *active.x;
+        double dy = (double)ag->world_y - *active.y;
+        if (fabs(dx) > radius_px || fabs(dy) > radius_px || hypot(dx, dy) > radius_px) continue;
+        uint64_t inst_id = (UINT64_C(0x52455400) << 32) | (uint64_t)i;
+        bool dup = false;
+        for (uint32_t j = 0u; j < s->entity_count; ++j) {
+            if (s->entities[j].world_instance_id == inst_id) { dup = true; break; }
+            if (hypot(s->entities[j].x - (double)ag->world_x,
+                      s->entities[j].y - (double)ag->world_y) < 16.0 &&
+                strcmp(s->entities[j].name, name) == 0) { dup = true; break; }
+        }
+        if (dup) continue;
+        uint32_t cur_map = s->current_map_or_act;
+        bool cleared = false;
+        if (cur_map < 6u) {
+            for (uint32_t j = 0u; j < s->cleared_instance_count[cur_map]; ++j) {
+                if (s->cleared_instances[cur_map][j] == inst_id) { cleared = true; break; }
+            }
+        }
+        if (cleared) continue;
+        uint32_t kind = ag->is_hostile ? DIV_ENT_ENEMY : DIV_ENT_NPC;
+        int32_t hp = (int32_t)(ag->max_hp > 0u && ag->max_hp <= 100000u ? ag->max_hp : 55u);
+        int32_t atk = ag->is_hostile ? (6 + (int32_t)(ag->level < 30u ? ag->level : 30u)) : 0;
+        int32_t xp = ag->is_hostile ? (45 + (int32_t)(ag->level < 30u ? ag->level * 5u : 150u)) : 0;
+        int32_t gold = ag->is_hostile ? (12 + (int32_t)(ag->level < 20u ? ag->level * 3u : 60u)) : 0;
+        uint32_t sprite = s->is_bd ? 0u : (ag->is_hostile ? 4019u : 21500u);
+        add_entity(s, kind, name, (double)ag->world_x, (double)ag->world_y,
+                   sprite, hp, atk, xp, gold, i);
+        div_sim_entity_t *e = &s->entities[s->entity_count - 1u];
+        e->world_instance_id = inst_id;
+        e->is_merchant = ag->is_merchant;
+        if (s->is_bd && ag->creature_hint[0]) {
+            snprintf(e->creature_dir, sizeof e->creature_dir, "%s", ag->creature_hint);
+        }
+        ++added;
+    }
+    return added;
+}
