@@ -129,6 +129,37 @@ typedef struct {
     div_bd_vec3_t bounds_max;
 } div_bd_mesh_t;
 
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint8_t *rgba; /* width * height * 4 bytes, owned. */
+    size_t rgba_size;
+} div_bd_texture_t;
+
+typedef struct {
+    float foot_screen_x, foot_screen_y;
+    float scale;
+    float yaw_rad;
+    float pitch_rad;
+    bool hd2d;
+    bool arm_pose_drop;
+    uint32_t tint_rgba; /* 0xRRGGBBAA; white leaves colors unchanged. */
+} div_bd_mesh_blit_t;
+
+/* Initialize depth_buf (fb_w * fb_h floats) to -INFINITY before the first part.
+   tex may be NULL to use vertex colors. */
+void div_bd_blit_textured_mesh(uint8_t *fb_rgba, uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                               float *depth_buf, const div_bd_mesh_t *mesh,
+                               const div_bd_texture_t *tex, const div_bd_mesh_blit_t *params);
+/* Draw a cast shadow and elliptical selection ring; ring_rgb is 0xRRGGBB. */
+void div_bd_draw_actor_ground_fx(uint8_t *fb_rgba, uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                                 float foot_x, float foot_y, float radius_x, uint32_t ring_rgb);
+
+/* Composite Granny2 characters over a BD world framebuffer. Missing assets are skipped. */
+div_status_t div_bd_composite_real_characters(const char *data_dir, uint8_t *fb_rgba,
+                                              uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                                              int32_t cam_ty, bool hd2d);
+
 typedef uint32_t div_bd_char_archetype_t;
 enum {
     DIV_BD_CHAR_PALADIN = 0,
@@ -226,6 +257,14 @@ div_status_t div_bd_gr2_decode_oodle0_bounded(const div_bd_gr2_section_t *sectio
 div_status_t div_bd_gr2_extract_mesh_deterministic(const div_bd_gr2_file_t *file,
                                                   div_bd_mesh_t *out_mesh);
 void div_bd_gr2_free_mesh(div_bd_mesh_t *mesh);
+void div_bd_texture_free(div_bd_texture_t *tex);
+/* Load and decode one Granny2 v6 texture into owned RGBA8 pixels. */
+div_status_t div_bd_gr2_load_texture_file(const char *path, uint32_t texture_index,
+                                          div_bd_texture_t *out_tex);
+/* Load a named mesh, or the first mesh when mesh_name is NULL, in Z-up coordinates.
+   Release its owned arrays with div_bd_gr2_free_mesh(). */
+div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name,
+                                       div_bd_mesh_t *out_mesh);
 
 /* Partition an unbatched mesh in triangle order and remap vertex bone indices
    to their batch palette. */

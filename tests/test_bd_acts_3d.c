@@ -476,8 +476,34 @@ static void test_live_gr2_scan(void)
 #endif
 }
 
+static void test_textured_mesh_and_ring(void)
+{
+    div_bd_vertex_t vertices[3] = {
+        {.pos = {-1, 0, 0}, .normal = {0, -1, 0}},
+        {.pos = {1, 0, 0}, .normal = {0, -1, 0}},
+        {.pos = {0, 0, 2}, .normal = {0, -1, 0}}
+    };
+    uint32_t indices[] = {0, 1, 2};
+    div_bd_mesh_t mesh = {.vertices = vertices, .vertex_count = 3, .indices = indices, .index_count = 3};
+    uint8_t texels[16] = {255,0,0,255, 255,0,0,255, 255,0,0,255, 255,0,0,255};
+    div_bd_texture_t tex = {.width = 2, .height = 2, .rgba = texels, .rgba_size = sizeof(texels)};
+    div_bd_mesh_blit_t params = {.foot_screen_x = 16, .foot_screen_y = 25, .scale = 10, .tint_rgba = 0xffffffffu};
+    uint8_t fb[32 * 32 * 4] = {0}; float depth[32 * 32];
+    for (size_t i = 0; i < 32 * 32; ++i) depth[i] = -INFINITY;
+    div_bd_blit_textured_mesh(fb, 32, 32, 32 * 4, depth, &mesh, &tex, &params);
+    const uint8_t *center = fb + (16 * 32 + 16) * 4;
+    CHECK(center[0] > 100 && center[1] == 0 && center[2] == 0 && center[3] == 255);
+    CHECK(isfinite(depth[16 * 32 + 16]));
+    memset(fb, 0, sizeof(fb));
+    div_bd_draw_actor_ground_fx(fb, 32, 32, 32 * 4, 16, 16, 9, 0x0000ff);
+    bool blue = false;
+    for (size_t i = 0; i < 32 * 32; ++i) if (fb[i * 4 + 2] > 100 && fb[i * 4] == 0) blue = true;
+    CHECK(blue);
+}
+
 int main(void)
 {
+    test_textured_mesh_and_ring();
     test_gr2();
     test_joint_palette();
     test_act_staging();

@@ -76,11 +76,13 @@ endif()
 
 add_library(div_formats STATIC
     src_c/formats/div_bd_gr2.c
+    src_c/formats/div_bd_gr2_load.c
     src_c/formats/div_cmp_audio.c
     src_c/formats/div_imagelist.c
     src_c/formats/div_lmk_museum.c
     src_c/formats/div_text_dialog.c
     src_c/formats/div_world.c
+    src_c/formats/div_world_scene.c
     src_c/formats/div_tga_lzb.c
     src_c/formats/div_story000.c)
 add_library(div_audio STATIC

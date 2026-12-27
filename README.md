@@ -1,12 +1,22 @@
-# Divinity Port v1.0.0
+# Divinity Port v1.1.0
 
-Divinity Port v1.0.0 is the stable public release of a unified native port for
+Divinity Port v1.1.0 is the stable public release of a unified native port for
 *Divine Divinity* (DD1 v2.0.0.21) and *Beyond Divinity* (BD v1.4.9). It includes
 an isolated Museum Mode for *The Lady, The Mage, and The Knight* (LMK).
 
 [Website](https://goodoldgames.dev/en/page/divinity) ·
 [Public Source Code](https://github.com/kolim4801/divinity-port) ·
 [Releases (v1.0.0)](https://github.com/kolim4801/divinity-port/releases/tag/v1.0.0)
+
+## v1.1.0
+
+Authentic GOG asset rendering supports LZO1X-compressed `CPackedi/b.*c` banks
+0, 2, 3, 8, and 12; 1024×512 row-major `world.x0` with object sprite IDs
+`(w1>>10)&0x3FFF`; and bilinear 513×1025 `shroud.x0`. Authentic Bank 8/3
+HUDs and Granny2 v6 `.GR2` meshes with BGR565 textures use software Z-buffered
+character compositing. Select assets and viewpoint with `--data-dir`,
+`--save-dir`, and `--camera TX,TY`. The project remains 100% clean-room,
+GPL-3.0-or-later, with zero bundled game assets.
 
 ## Features
 

@@ -170,6 +170,88 @@ div_status_t div_cpacked_decode_rgba8(const div_cpacked_record_t *rec,
                                       div_sprite_rgba_t *out_sprite);
 void div_sprite_free(div_sprite_rgba_t *sprite);
 
+/* Decode one complete LZO1X stream into a buffer of up to out_cap bytes.
+ * out_written is zero on failure. Input and output must not overlap. */
+div_status_t div_lzo1x_decompress(const uint8_t *in, size_t in_len,
+                                 uint8_t *out, size_t out_cap, size_t *out_written);
+
+/* The record offset is relative to blob_buf. compressed_len includes the
+ * four-byte decoded-size prefix and the complete LZO1X stream. */
+div_status_t div_cpacked_decode_lzo_rgba8(const div_cpacked_record_t *rec,
+                                          const uint8_t *blob_buf, size_t blob_len,
+                                          size_t compressed_len,
+                                          div_sprite_rgba_t *out_sprite);
+
+typedef struct div_cpacked_bank {
+    struct div_cpacked_bank_state *state;
+} div_cpacked_bank_t;
+
+/* Open initializes bank, including on failure. Close before reopening.
+ * A zero byte limit selects 32 MiB of RGBA data. Up to 512 sprites are cached. */
+div_status_t div_cpacked_bank_open(div_cpacked_bank_t *bank, const char *idx_path,
+                                   const char *blob_path, size_t cache_max_bytes);
+void div_cpacked_bank_close(div_cpacked_bank_t *bank);
+/* Borrowed until eviction or close. Returns NULL for missing, invalid, or
+ * over-budget sprites. Calls on the same bank must be serialized. */
+const div_sprite_rgba_t *div_cpacked_bank_get(div_cpacked_bank_t *bank, uint32_t index);
+
+typedef struct {
+    uint32_t sprite_id;    /* (w1 >> 10) & 0x3FFFu, bank 0 sprite index */
+    uint32_t instance_id;  /* w0 >> 12, objects.x0 28-byte record index */
+    uint32_t w0, w1;
+    int32_t tile_x, tile_y;
+    int32_t z;             /* w1 & 0x3FFu */
+    int16_t local_dx, local_dy;
+    uint16_t flags;        /* w1 >> 24; hidden if w1 & 0x20000000u */
+} div_world_obj_ref_t;
+
+typedef struct {
+    int16_t g0, g1;        /* Bank 2 ground tiles (-1 = empty). */
+    uint16_t flags0;
+    uint8_t obj_count;
+    uint8_t flags1;
+    uint16_t extra[4];
+    div_world_obj_ref_t *objs;
+} div_world_tile_t;
+
+typedef struct {
+    uint32_t sector_x, sector_y; /* 0..31 */
+    div_world_tile_t tiles[512]; /* 16 columns x 32 rows of 64x64 tiles. */
+    div_world_obj_ref_t *obj_pool;
+    uint32_t obj_count;
+    bool loaded;
+} div_world_sector_t;
+
+typedef struct div_world_scene {
+    struct div_world_scene_state *state;
+} div_world_scene_t;
+
+/* Open initializes scene, including on failure. Close before reopening.
+ * save_dir may be NULL. Calls on the same scene must be serialized. */
+div_status_t div_world_scene_open(div_world_scene_t *scene, const char *data_dir,
+                                   bool is_beyond_divinity, const char *save_dir);
+void div_world_scene_close(div_world_scene_t *scene);
+/* Borrowed until eviction from the twelve-sector LRU or scene close. */
+const div_world_sector_t *div_world_scene_get_sector(div_world_scene_t *scene,
+                                                      uint32_t sx, uint32_t sy);
+/* Borrowed until eviction or close. Banks 0, 2, 3, 8, 10 and 12 are supported. */
+const div_sprite_rgba_t *div_world_scene_sprite(div_world_scene_t *scene,
+                                                 uint32_t bank_idx, uint32_t sprite_id);
+bool div_world_scene_find_densest_sector(div_world_scene_t *scene, uint32_t *out_sx,
+                                         uint32_t *out_sy, uint32_t *out_obj_count);
+bool div_world_scene_find_shroud_center(div_world_scene_t *scene, int32_t *out_tx, int32_t *out_ty);
+bool div_world_scene_is_marker_object(div_world_scene_t *scene, uint32_t sprite_id);
+/* Draw the world into an RGBA8 framebuffer centered on the given tile.
+ * HD-2D adds lighting and contrast. The optional HUD shows showcase portraits and bars. */
+div_status_t div_world_scene_render(div_world_scene_t *scene, uint8_t *fb_rgba,
+                                     uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                                     int32_t cam_tx, int32_t cam_ty,
+                                     bool hd2d, bool draw_hud, bool is_bd);
+
+void div_world_scene_render_hud(div_world_scene_t *scene, uint8_t *fb_rgba,
+                                uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                                bool is_bd, int32_t cam_ty);
+
 typedef struct {
     uint32_t offset, size, flags, reserved;
 } div_apacked_record_t;

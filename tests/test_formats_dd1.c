@@ -1,9 +1,21 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
+#define _POSIX_C_SOURCE 200809L
 #include "divinity/formats.h"
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #x); return 1; } } while (0)
 #define OK(x) CHECK((x) == DIV_OK)
@@ -251,9 +263,133 @@ static int test_tga_lzb(void)
     return 0;
 }
 
+static size_t literal_frame(uint8_t *dst, const uint8_t *data, size_t len)
+{
+    size_t p = 4;
+    put_u32_le(dst, (uint32_t)len);
+    if (len <= 238) dst[p++] = (uint8_t)(17 + len);
+    else {
+        size_t n = len - 18;
+        dst[p++] = 0;
+        while (n > 255) { dst[p++] = 0; n -= 255; }
+        dst[p++] = (uint8_t)n;
+    }
+    memcpy(dst + p, data, len); p += len;
+    dst[p++] = 17; dst[p++] = 0; dst[p++] = 0;
+    return p;
+}
+
+static void sprite_data(uint8_t data[34])
+{
+    memset(data, 0, 34);
+    put_u32_le(data, 34); put_u32_le(data + 4, 32);
+    put_u16_le(data + 8, 2); put_u16_le(data + 10, 2);
+    put_u16_le(data + 12, 1); put_u16_le(data + 20, 1);
+    put_u16_le(data + 32, 0xf800);
+}
+
+static int test_lzo_synthetic(void)
+{
+    const uint8_t raw[] = {0, 0xf8, 0xe0, 7, 0x1f, 0, 0xff, 0xff};
+    const uint8_t expected[] = {255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255};
+    const uint8_t sprite_expected[] = {255,0,0,255, 0,0,0,0, 0,0,0,0, 0,0,0,0};
+    uint8_t frame[128], decoded[16], spans[34]; size_t written;
+    size_t len = literal_frame(frame, raw, sizeof(raw));
+    OK(div_lzo1x_decompress(frame + 4, len - 4, decoded, sizeof(decoded), &written));
+    CHECK(written == sizeof(raw) && memcmp(decoded, raw, sizeof(raw)) == 0);
+    div_cpacked_record_t rec = {.width = 2, .height = 2};
+    div_sprite_rgba_t sprite;
+    OK(div_cpacked_decode_lzo_rgba8(&rec, frame, len, len, &sprite));
+    CHECK(sprite.rgba_size == sizeof(expected) && memcmp(sprite.rgba, expected, sizeof(expected)) == 0);
+    div_sprite_free(&sprite);
+    sprite_data(spans); len = literal_frame(frame, spans, sizeof(spans)); rec.flags = 1;
+    OK(div_cpacked_decode_lzo_rgba8(&rec, frame, len, len, &sprite));
+    CHECK(sprite.rgba_size == sizeof(sprite_expected) && memcmp(sprite.rgba, sprite_expected, sizeof(sprite_expected)) == 0);
+    div_sprite_free(&sprite);
+    return 0;
+}
+
+static int write_fixture(const char *path, const uint8_t *data, size_t len)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = fwrite(data, 1, len, f) == len;
+    return fclose(f) == 0 && ok;
+}
+
+static int test_world_scene_synthetic(void)
+{
+    char root[1024], path[1200], dir[1100];
+#ifdef _WIN32
+    const char *tmp = getenv("TEMP") ? getenv("TEMP") : ".";
+    CHECK(snprintf(root, sizeof(root), "%s/div-scene-%d-%d", tmp, _getpid(), rand()) < (int)sizeof(root));
+    CHECK(_mkdir(root) == 0);
+    CHECK(snprintf(dir, sizeof(dir), "%s/static", root) < (int)sizeof(dir)); CHECK(_mkdir(dir) == 0);
+    CHECK(snprintf(dir, sizeof(dir), "%s/static/imagelists", root) < (int)sizeof(dir)); CHECK(_mkdir(dir) == 0);
+#else
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp) tmp = "/tmp";
+    CHECK(snprintf(root, sizeof(root), "%s/div-scene-XXXXXX", tmp) < (int)sizeof(root));
+    CHECK(mkdtemp(root) != NULL);
+    CHECK(snprintf(dir, sizeof(dir), "%s/static", root) < (int)sizeof(dir)); CHECK(mkdir(dir, 0700) == 0);
+    CHECK(snprintf(dir, sizeof(dir), "%s/static/imagelists", root) < (int)sizeof(dir)); CHECK(mkdir(dir, 0700) == 0);
+#endif
+    uint8_t world[4096 + 1024 + 32] = {0};
+    put_u32_le(world, 4096);
+    uint8_t *tile = world + 4096 + 1024;
+    put_u16_le(tile + 2, 0xffff); tile[6] = 2;
+    put_u32_le(tile + 16, 10u | (10u << 6)); put_u32_le(tile + 20, 1u << 10);
+    put_u32_le(tile + 24, 20u | (10u << 6)); put_u32_le(tile + 28, (1u << 10) | 0x20000000u);
+    CHECK(snprintf(path, sizeof(path), "%s/world.x0", root) < (int)sizeof(path)); CHECK(write_fixture(path, world, sizeof(world)));
+    uint8_t *shroud = malloc(525826); CHECK(shroud != NULL);
+    memset(shroud, 0x2f, 525826); shroud[0] = 1;
+    shroud[1] = shroud[2] = shroud[1 + 513] = shroud[2 + 513] = 0x20;
+    CHECK(snprintf(path, sizeof(path), "%s/shroud.x0", root) < (int)sizeof(path)); CHECK(write_fixture(path, shroud, 525826)); free(shroud);
+    static const unsigned banks[] = {0, 2, 3, 8, 12};
+    uint8_t idx[112], frame[8300], data[8192];
+    for (size_t i = 0; i < sizeof(banks) / sizeof(banks[0]); ++i) {
+        size_t ilen = 0, blen = 0; memset(idx, 0, sizeof(idx));
+        if (banks[i] == 0) {
+            put_u32_le(idx, UINT32_MAX); put_u32_le(idx + 56 + 4, 2); put_u32_le(idx + 56 + 8, 2); put_u32_le(idx + 56 + 12, 1);
+            uint8_t spans[34]; sprite_data(spans); blen = literal_frame(frame, spans, sizeof(spans)); ilen = sizeof(idx);
+        } else if (banks[i] == 2) {
+            put_u32_le(idx + 4, 64); put_u32_le(idx + 8, 64); ilen = 56;
+            memset(data, 0, sizeof(data)); blen = literal_frame(frame, data, sizeof(data));
+        }
+        CHECK(snprintf(path, sizeof(path), "%s/CPackedi.%uc", dir, banks[i]) < (int)sizeof(path)); CHECK(write_fixture(path, idx, ilen));
+        CHECK(snprintf(path, sizeof(path), "%s/CPackedb.%uc", dir, banks[i]) < (int)sizeof(path)); CHECK(write_fixture(path, frame, blen));
+    }
+    div_world_scene_t scene = {0}; int32_t x, y;
+    OK(div_world_scene_open(&scene, root, true, root));
+    CHECK(div_world_scene_find_shroud_center(&scene, &x, &y) && x == 0 && y == 0);
+    const div_world_sector_t *sector = div_world_scene_get_sector(&scene, 0, 0);
+    CHECK(sector && sector->tiles[0].obj_count == 2 && sector->tiles[0].objs[0].sprite_id == 1);
+    uint8_t fb[64 * 64 * 4];
+    OK(div_world_scene_render(&scene, fb, 64, 64, 64 * 4, 0, 0, false, false, true));
+    CHECK(fb[(42 * 64 + 42) * 4] > 200 && fb[(42 * 64 + 52) * 4] == 0);
+    div_world_scene_close(&scene);
+    for (size_t i = 0; i < sizeof(banks) / sizeof(banks[0]); ++i) {
+        CHECK(snprintf(path, sizeof(path), "%s/CPackedi.%uc", dir, banks[i]) < (int)sizeof(path)); CHECK(remove(path) == 0);
+        CHECK(snprintf(path, sizeof(path), "%s/CPackedb.%uc", dir, banks[i]) < (int)sizeof(path)); CHECK(remove(path) == 0);
+    }
+#ifdef _WIN32
+    CHECK(_rmdir(dir) == 0); CHECK(snprintf(dir, sizeof(dir), "%s/static", root) < (int)sizeof(dir)); CHECK(_rmdir(dir) == 0);
+#else
+    CHECK(rmdir(dir) == 0); CHECK(snprintf(dir, sizeof(dir), "%s/static", root) < (int)sizeof(dir)); CHECK(rmdir(dir) == 0);
+#endif
+    CHECK(snprintf(path, sizeof(path), "%s/world.x0", root) < (int)sizeof(path)); CHECK(remove(path) == 0);
+    CHECK(snprintf(path, sizeof(path), "%s/shroud.x0", root) < (int)sizeof(path)); CHECK(remove(path) == 0);
+#ifdef _WIN32
+    CHECK(_rmdir(root) == 0);
+#else
+    CHECK(rmdir(root) == 0);
+#endif
+    return 0;
+}
+
 int main(void)
 {
-    if (test_audio() || test_images() || test_text() || test_world() || test_tga_lzb()) return 1;
+    if (test_lzo_synthetic() || test_world_scene_synthetic() || test_audio() || test_images() || test_text() || test_world() || test_tga_lzb()) return 1;
     printf("ALL DD1/BD FORMAT TESTS PASSED\n");
     return 0;
 }

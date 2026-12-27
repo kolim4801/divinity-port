@@ -48,7 +48,10 @@ typedef struct {
     const char *input_script, *screenshot, *join;
     const char *verify_extras, *editor_out;
     const char *replay_file;
+    const char *save_dir;
     const uint8_t *replay_data;
+    int32_t cam_tx, cam_ty;
+    bool has_cam;
     uint32_t width, height, soak_ticks;
     div_aspect_mode_t aspect;
     div_border_mode_t borders;
@@ -69,6 +72,7 @@ static void usage(void)
          "  --editor --editor-out DIR [--data-dir GAME_DIR]\n"
          "  --campaign dd1|bd|lmk|rift  --vanilla-rules | --modern-balance\n"
          "  --randomizer SEED  --data-dir PATH  --headless\n"
+         "  --save-dir DIR  --camera TX,TY\n"
          "  --nightmare  --pan-speed PCT\n"
          "  --widescreen  --aspect widescreen|4:3  --borders touch|controller|art|off\n"
          "  --replay [FILE]  Run DD1 replay (FILE: DIVR1 followed by 1200 records\n"
@@ -681,6 +685,28 @@ static div_status_t start_aleroth(const config_t *cfg, div_renderer_t *renderer,
     return status;
 }
 
+static void screenshot_dd1_hero(div_world_scene_t *scene, div_framebuffer_t *fb)
+{
+    const div_sprite_rgba_t *sp = div_world_scene_sprite(scene, 12, 43);
+    if (!sp || !sp->rgba || !sp->height ||
+        (size_t)sp->width > sp->rgba_size / 4u / sp->height) return;
+    int64_t left = (int64_t)fb->width / 2 - sp->width / 2;
+    int64_t top = (int64_t)fb->height / 2 + 44 - sp->height;
+    div_bd_draw_actor_ground_fx(fb->rgba, fb->width, fb->height, fb->stride_bytes,
+                                (float)(fb->width / 2), (float)(fb->height / 2 + 44),
+                                19.0f, 0x3048e8u);
+    for (uint32_t y = 0; y < sp->height; ++y) for (uint32_t x = 0; x < sp->width; ++x) {
+        int64_t dx = left + x, dy = top + y;
+        if (dx < 0 || dy < 0 || dx >= fb->width || dy >= fb->height) continue;
+        const uint8_t *src = sp->rgba + ((size_t)y * sp->width + x) * 4u;
+        uint8_t *dst = fb->rgba + (size_t)dy * fb->stride_bytes + (size_t)dx * 4u;
+        unsigned a = src[3];
+        for (size_t k = 0; k < 3; ++k)
+            dst[k] = (uint8_t)((src[k] * a + dst[k] * (255u - a) + 127u) / 255u);
+        dst[3] = 255;
+    }
+}
+
 static int screenshot(const config_t *cfg, const div_render_snapshot_t *replay_snapshot)
 {
     if (cfg->campaign != DIV_CAMPAIGN_DD1 && cfg->campaign != DIV_CAMPAIGN_BD) {
@@ -692,9 +718,43 @@ static int screenshot(const config_t *cfg, const div_render_snapshot_t *replay_s
     div_framebuffer_t full_fb = {0};
     div_framebuffer_t *output = &fb;
     div_display_layout_t layout;
+    int32_t cam_tx = 0, cam_ty = 0;
     div_status_t status = div_display_layout_compute(cfg->width, cfg->height,
                                                       cfg->aspect, cfg->borders, &layout);
-    if (status == DIV_OK && cfg->campaign == DIV_CAMPAIGN_BD) {
+    if (status == DIV_OK && cfg->data_dir != NULL) {
+        div_world_scene_t scene = {0};
+        status = div_world_scene_open(&scene, cfg->data_dir,
+                                      cfg->campaign == DIV_CAMPAIGN_BD, cfg->save_dir);
+        if (status == DIV_OK) {
+            if (cfg->has_cam) {
+                cam_tx = cfg->cam_tx;
+                cam_ty = cfg->cam_ty;
+            } else if (!div_world_scene_find_shroud_center(&scene, &cam_tx, &cam_ty)) {
+                uint32_t sx, sy, count;
+                if (div_world_scene_find_densest_sector(&scene, &sx, &sy, &count)) {
+                    cam_tx = (int32_t)sx * 16 + 8;
+                    cam_ty = (int32_t)sy * 32 + 16;
+                } else {
+                    status = DIV_ERR_INVALID;
+                }
+            }
+            if (status == DIV_OK)
+                status = div_fb_init(&fb, (uint32_t)layout.game.w, (uint32_t)layout.game.h);
+            if (status == DIV_OK)
+                status = div_world_scene_render(&scene, fb.rgba, fb.width, fb.height,
+                                                fb.stride_bytes, cam_tx, cam_ty, cfg->hd2d,
+                                                false, cfg->campaign == DIV_CAMPAIGN_BD);
+            if (status == DIV_OK && cfg->campaign == DIV_CAMPAIGN_BD)
+                status = div_bd_composite_real_characters(cfg->data_dir, fb.rgba, fb.width,
+                                                          fb.height, fb.stride_bytes, cam_ty, cfg->hd2d);
+            if (status == DIV_OK && cfg->campaign == DIV_CAMPAIGN_DD1)
+                screenshot_dd1_hero(&scene, &fb);
+            if (status == DIV_OK)
+                div_world_scene_render_hud(&scene, fb.rgba, fb.width, fb.height, fb.stride_bytes,
+                                           cfg->campaign == DIV_CAMPAIGN_BD, cam_ty);
+        }
+        div_world_scene_close(&scene);
+    } else if (status == DIV_OK && cfg->campaign == DIV_CAMPAIGN_BD) {
         status = div_fb_init(&fb, (uint32_t)layout.game.w, (uint32_t)layout.game.h);
         if (status == DIV_OK)
             status = div_bd_render_demo_citadel_scene(&fb, cfg->hd2d ? DIV_RENDER_MODE_HD2D_ULTRA : DIV_RENDER_MODE_CLASSIC, false);
@@ -731,10 +791,13 @@ static int screenshot(const config_t *cfg, const div_render_snapshot_t *replay_s
         status = div_render_write_png_file(output, cfg->screenshot);
     if (status == DIV_OK) {
         printf("screenshot=%s mode=%s %" PRIu32 "x%" PRIu32
-               " fnv1a=%016" PRIx64 " draw_calls=%" PRIu32 "\n",
+               " fnv1a=%016" PRIx64 " draw_calls=%" PRIu32,
                cfg->screenshot, cfg->hd2d ? "hd2d" : "classic", output->width, output->height,
                div_render_hash_fnv1a64(output->rgba, output->stride_bytes * output->height),
                renderer.stats.draw_calls);
+        if (cfg->data_dir != NULL)
+            printf(" cam=(%" PRId32 ",%" PRId32 ")", cam_tx, cam_ty);
+        putchar('\n');
     } else {
         fprintf(stderr, "screenshot failed for %s (status %" PRId32 ")\n",
                 cfg->screenshot, status);
@@ -1124,14 +1187,16 @@ int main(int argc, char **argv)
             !strcmp(arg, "--manifest") || !strcmp(arg, "--verify-manifest") ||
             !strcmp(arg, "--verify-real-data") || !strcmp(arg, "--verify-extras") ||
             !strcmp(arg, "--editor-out") ||
-            !strcmp(arg, "--data-dir") || !strcmp(arg, "--width") ||
+            !strcmp(arg, "--data-dir") || !strcmp(arg, "--save-dir") ||
+            !strcmp(arg, "--camera") || !strcmp(arg, "--width") ||
             !strcmp(arg, "--height") || !strcmp(arg, "--soak-ticks") ||
             !strcmp(arg, "--input-script") || !strcmp(arg, "--screenshot-internal") ||
             !strcmp(arg, "--join") || !strcmp(arg, "--aspect") ||
             !strcmp(arg, "--borders") || !strcmp(arg, "--pan-speed")) {
             if (i + 1 >= argc || (argv[i + 1][0] == '-' &&
                 strcmp(arg, "--width") && strcmp(arg, "--height") &&
-                strcmp(arg, "--soak-ticks") && strcmp(arg, "--pan-speed"))) {
+                strcmp(arg, "--soak-ticks") && strcmp(arg, "--pan-speed") &&
+                strcmp(arg, "--camera"))) {
                 fprintf(stderr, "missing value for %s\n", arg);
                 return 1;
             }
@@ -1247,6 +1312,30 @@ int main(int argc, char **argv)
         else if (!strcmp(arg, "--verify-extras")) cfg.verify_extras = value;
         else if (!strcmp(arg, "--editor-out")) cfg.editor_out = value;
         else if (!strcmp(arg, "--data-dir")) cfg.data_dir = value;
+        else if (!strcmp(arg, "--save-dir")) cfg.save_dir = value;
+        else if (!strcmp(arg, "--camera")) {
+            const char *digits = (*value == '-' || *value == '+') ? value + 1 : value;
+            char *end;
+            errno = 0;
+            intmax_t x = strtoimax(value, &end, 10);
+            if (*digits < '0' || *digits > '9' || errno == ERANGE ||
+                x < INT32_MIN || x > INT32_MAX || *end != ',') {
+                fprintf(stderr, "invalid value for %s: %s\n", arg, value);
+                return 1;
+            }
+            const char *y_text = end + 1;
+            digits = (*y_text == '-' || *y_text == '+') ? y_text + 1 : y_text;
+            errno = 0;
+            intmax_t y = strtoimax(y_text, &end, 10);
+            if (*digits < '0' || *digits > '9' || errno == ERANGE ||
+                y < INT32_MIN || y > INT32_MAX || *end != '\0') {
+                fprintf(stderr, "invalid value for %s: %s\n", arg, value);
+                return 1;
+            }
+            cfg.cam_tx = (int32_t)x;
+            cfg.cam_ty = (int32_t)y;
+            cfg.has_cam = true;
+        }
         else if (!strcmp(arg, "--replay")) {
             cfg.replay = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
