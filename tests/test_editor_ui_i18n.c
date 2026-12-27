@@ -42,6 +42,41 @@ static bool changed(const uint8_t *p, size_t n)
     return false;
 }
 
+static size_t make_valid_pdf(char *pdf, size_t cap)
+{
+    size_t offsets[5] = {0};
+    size_t used = 0;
+    int n = snprintf(pdf, cap, "%%PDF-1.7\n");
+    if (n < 0 || (size_t)n >= cap) return 0;
+    used = (size_t)n;
+    const char *objects[] = {
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        "2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] /Resources << >> >> endobj\n",
+        "3 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "4 0 obj << /Type /Page /Parent 2 0 R >> endobj\n"
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        offsets[i + 1] = used;
+        n = snprintf(pdf + used, cap - used, "%s", objects[i]);
+        if (n < 0 || (size_t)n >= cap - used) return 0;
+        used += (size_t)n;
+    }
+    size_t xref_offset = used;
+    n = snprintf(pdf + used, cap - used, "xref\n0 5\n0000000000 65535 f \n");
+    if (n < 0 || (size_t)n >= cap - used) return 0;
+    used += (size_t)n;
+    for (size_t i = 1; i <= 4; ++i) {
+        n = snprintf(pdf + used, cap - used, "%010zu 00000 n \n", offsets[i]);
+        if (n != 20 || (size_t)n >= cap - used) return 0;
+        used += (size_t)n;
+    }
+    n = snprintf(pdf + used, cap - used,
+                 "trailer << /Root 1 0 R /Size 5 >>\nstartxref\n%zu\n%%%%EOF\n", xref_offset);
+    if (n < 0 || (size_t)n >= cap - used) return 0;
+    used += (size_t)n;
+    return used;
+}
+
 static void test_ui(void)
 {
     static uint8_t pixels[320u * 240u * 4u];
@@ -65,13 +100,17 @@ static void test_ui(void)
     CHECK(div_radial_add_sector(&wheel, 2, "B", 0, 0x00ff00ffu, true) == DIV_OK);
     CHECK(div_radial_add_sector(&wheel, 3, "C", 0, 0x0000ffffu, false) == DIV_OK);
     CHECK(div_radial_add_sector(&wheel, 4, "D", 0, 0xffffffffu, true) == DIV_OK);
+    wheel.visible = true;
     CHECK(div_radial_hit_test(&wheel, 115, 85) == 0);
     CHECK(div_radial_hit_test(&wheel, 115, 115) == 1);
     CHECK(div_radial_hit_test(&wheel, 85, 115) == -1);
     CHECK(div_radial_hit_test(&wheel, 85, 85) == 3);
     CHECK(div_radial_hit_test(&wheel, 100, 100) == -1);
     CHECK(div_radial_hit_test(&wheel, 160, 100) == -1);
-    memset(pixels, 0, sizeof pixels); wheel.visible = true;
+    wheel.visible = false;
+    CHECK(div_radial_hit_test(&wheel, 115, 85) == -1);
+    memset(pixels, 0, sizeof pixels);
+    wheel.visible = true;
     CHECK(div_radial_draw(&wheel, &layout, &fb) == DIV_OK);
     CHECK(changed(pixels, sizeof pixels));
 
@@ -150,9 +189,11 @@ static void test_jukebox(void)
 
 static void test_lore(void)
 {
-    const uint8_t pdf[] = "%PDF-1.7\n/Type /Page\n/Type /Pages\n/Type /Page\n";
+    char pdf[512];
+    size_t pdf_len = make_valid_pdf(pdf, sizeof pdf);
+    CHECK(pdf_len > 0);
     bool valid = false; char version[16]; uint32_t pages = 0;
-    CHECK(div_lore_validate_pdf_bytes(pdf, sizeof pdf - 1, &valid, version, &pages) == DIV_OK);
+    CHECK(div_lore_validate_pdf_bytes((const uint8_t *)pdf, pdf_len, &valid, version, &pages) == DIV_OK);
     CHECK(valid && strcmp(version, "1.7") == 0 && pages == 2);
     CHECK(div_lore_validate_pdf_bytes((const uint8_t *)"bad", 3, &valid, version, &pages) == DIV_OK && !valid);
 }
@@ -244,8 +285,10 @@ static void test_files(void)
         CHECK(div_jukebox_next(&jb) == DIV_OK && jb.current_index == 0);
         CHECK(div_jukebox_prev(&jb) == DIV_OK && jb.current_index == 2);
     }
-    const char pdf[] = "%PDF-1.7\n/Type /Page\n/Type /Pages\n/Type /Page\n";
-    make_file(base, "sample.pdf", pdf, sizeof pdf - 1);
+    char pdf[512];
+    size_t pdf_len = make_valid_pdf(pdf, sizeof pdf);
+    CHECK(pdf_len > 0);
+    make_file(base, "sample.pdf", pdf, pdf_len);
     if (!path_join(path, sizeof path, base, "sample.pdf")) goto cleanup_root;
     div_lore_doc_t doc;
     CHECK(div_lore_probe_pdf_file(path, "Sample", true, &doc) == DIV_OK);
