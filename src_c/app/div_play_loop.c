@@ -922,7 +922,11 @@ static void refresh_save_slots(play_t *p, const char *save_path)
     if (f) {
         fclose(f);
         p->retail_ui.save_slot_count = 1u;
-        snprintf(p->retail_ui.save_slots[0], sizeof p->retail_ui.save_slots[0], "Slot 1: %s", save_path);
+        const char *slash = strrchr(save_path, '/');
+        const char *bslash = strrchr(save_path, '\\');
+        const char *base = slash ? slash + 1 : save_path;
+        if (bslash && bslash + 1 > base) base = bslash + 1;
+        snprintf(p->retail_ui.save_slots[0], sizeof p->retail_ui.save_slots[0], "Slot 1: %.55s", base);
     }
 }
 static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *scene,
@@ -1203,7 +1207,21 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     }
     div_world_retail_save_info_t save_info={0};
     const char *effective_save_dir=cfg->save_dir;
-    const char *save_path=(cfg->save_file && cfg->save_file[0])?cfg->save_file:(bd?"divinity_bd_quicksave.divs1":"divinity_dd1_quicksave.divs1");
+    char default_save_path[1024];
+    const char *save_name = bd ? "divinity_bd_quicksave.divs1" : "divinity_dd1_quicksave.divs1";
+    const char *save_path = NULL;
+    if (cfg->save_file && cfg->save_file[0]) {
+        save_path = cfg->save_file;
+    } else if (cfg->save_dir && cfg->save_dir[0]) {
+        size_t sdl = strlen(cfg->save_dir);
+        int sn = snprintf(default_save_path, sizeof(default_save_path),
+                          (sdl && (cfg->save_dir[sdl - 1u] == '/' || cfg->save_dir[sdl - 1u] == '\\'))
+                              ? "%.960s%s" : "%.960s/%s",
+                          cfg->save_dir, save_name);
+        save_path = (sn > 0 && (size_t)sn < sizeof(default_save_path)) ? default_save_path : save_name;
+    } else {
+        save_path = save_name;
+    }
     p.border=cfg->borders; p.aspect=cfg->aspect; p.hd2d=cfg->hd2d;
     div_side_borders_init(&p.sb); div_ui_window_init(&p.windows);
     div_retail_ui_init(&p.retail_ui, bd);
