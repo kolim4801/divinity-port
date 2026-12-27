@@ -1673,7 +1673,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         for (uint32_t i=0;i<sim.entity_count;i++) { div_sim_entity_t *v=&sim.entities[i]; double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p.game.width+128 || py< -64 || py>=(double)p.game.height+192) continue; int x=(int)px,y=(int)py;
             if (bd && ((v->kind==DIV_ENT_NPC && v->alive) || (v->kind==DIV_ENT_ENEMY && v->alive) || v->kind==DIV_ENT_CHEST || (v->kind==DIV_ENT_BARREL && v->alive) || (v->kind==DIV_ENT_LOOT && !v->looted)) && ui_ok && (hypot(ax-v->x,ay-v->y)<=96.0 || sim.target_entity_id==v->id))
                 (void)div_ui_draw_text(&p.game,&ui,x-16,y-24,v->name,0xffffffffu,1);
-            if (v->kind==DIV_ENT_ENEMY && v->alive && v->max_hp>0 && (bd || v->hp<v->max_hp)) { fill(&p.game,x-16,y-34,32,4,0xa02020u,255); fill(&p.game,x-16,y-34,(int)(32.0*fmax(0,fmin(1,(double)v->hp/v->max_hp))),4,0x30d040u,255); }
+            if (v->kind==DIV_ENT_ENEMY && v->alive && v->max_hp>0 && (v->hp<v->max_hp || sim.target_entity_id==v->id)) { fill(&p.game,x-16,y-34,32,4,0xa02020u,255); fill(&p.game,x-16,y-34,(int)(32.0*fmax(0,fmin(1,(double)v->hp/v->max_hp))),4,0x30d040u,255); }
         }
         if (sim.is_bd && sim.doll_active && sim.doll_hp>0) {
             int dxp=(int)(sim.doll_x-camx), dyp=(int)(sim.doll_y-camy);
