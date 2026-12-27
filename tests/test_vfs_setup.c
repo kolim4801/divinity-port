@@ -21,7 +21,7 @@
 #define MKDIR(p) mkdir(p, 0700)
 #define RMDIR(p) rmdir(p)
 #define PID getpid()
-#define DEFAULT_TMP "/srv/storage/tmp"
+#define DEFAULT_TMP "/tmp"
 #endif
 
 #define EMPTY_SHA "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

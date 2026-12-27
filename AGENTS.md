@@ -7,7 +7,7 @@
 - Respect task ownership. Edit only assigned paths and coordinate ABI changes
   across the C, Ada, and test owners. Follow `CLEAN_ROOM.md` and `LEGAL.md`.
 - Use no Python, C++, Free Pascal, or FFmpeg. Use C23 for tools and build C with
-  `-std=c23 -Wall -Wextra -Werror`. Put temporary files in `/srv/storage/tmp`.
+  `-std=c23 -Wall -Wextra -Werror`. Put temporary files in `$TMPDIR`.
 - Apply `gnat.adc` to Ada builds. It forbids heap allocation, the secondary
   stack, and tasking. Keep assertions and overflow checks enabled. Catch
   unexpected exceptions at the Ada FFI boundary.

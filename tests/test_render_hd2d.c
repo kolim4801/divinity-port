@@ -149,7 +149,7 @@ static void test_render(void)
 #ifdef _WIN32
         tmpdir=".";
 #else
-        tmpdir="/srv/storage/tmp";
+        tmpdir = "/tmp";
         if (access(tmpdir, F_OK) != 0) tmpdir=".";
 #endif
     }

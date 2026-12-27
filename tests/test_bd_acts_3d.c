@@ -342,7 +342,7 @@ static void test_render_and_png(void)
     if (!tmp || !*tmp) tmp = ".";
 #else
     bool use_default_tmp = !tmp || !*tmp;
-    if (use_default_tmp) tmp = "/srv/storage/tmp";
+    if (use_default_tmp) tmp = "/tmp";
 #endif
 #ifdef _WIN32
     size_t path_size = strlen(tmp) + MAX_PATH + 1;
@@ -457,7 +457,11 @@ static void test_live_gr2_scan(void)
     puts("[LIVE GR2] skipped (win32)");
     return;
 #else
-    const char *root = "/srv/storage/games/divinity-port/bd";
+    const char *root = getenv("DIV_TEST_BD_DIR");
+    if (!root || !*root) {
+        puts("[LIVE GR2] skipped (DIV_TEST_BD_DIR unset)");
+        return;
+    }
     struct stat st;
     if (stat(root, &st) != 0 && errno == ENOENT) {
         puts("[LIVE GR2] skipped (missing)");

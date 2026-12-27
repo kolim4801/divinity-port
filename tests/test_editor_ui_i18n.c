@@ -26,13 +26,12 @@ static const char *temp_root(void)
     const char *names[] = {"TMPDIR", "TEMP", "TMP"};
     for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
         const char *value = getenv(names[i]);
-        if (value != NULL && value[0] != '\0' &&
-            strcmp(value, "/tmp") != 0 && strncmp(value, "/tmp/", 5) != 0) return value;
+        if (value != NULL && value[0] != '\0') return value;
     }
 #ifdef _WIN32
     return ".";
 #else
-    return access("/srv/storage/tmp", F_OK) == 0 ? "/srv/storage/tmp" : ".";
+    return "/tmp";
 #endif
 }
 
@@ -219,20 +218,20 @@ static void remove_file(const char *dir, const char *name)
 }
 static void live_probes(void)
 {
-    const char *root = "/srv/storage/games/divinity-port/lmk-app/app";
-    const char *extras = "/srv/storage/games/divinity-port/extras";
+    const char *root = getenv("DIV_TEST_LMK_DIR");
+    const char *extras = getenv("DIV_TEST_EXTRAS_DIR");
     struct stat st;
     static div_lmk_museum_report_t report;
     static div_jukebox_t jb;
     div_lore_index_t index;
-    if (stat(root, &st) == 0 && S_ISDIR(st.st_mode)) {
+    if (root && *root && stat(root, &st) == 0 && S_ISDIR(st.st_mode)) {
         CHECK(div_lmk_museum_probe(root, &report) == DIV_OK);
         printf("%s\napackedb=%u apackedi=%u tga=%u wav=%u data000=%u dia=%u fnt=%u other=%u dirs=%u files=%u\n",
                report.summary, report.apackedb.count, report.apackedi.count, report.tga.count,
                report.wav.count, report.data000.count, report.dia.count, report.fnt.count,
                report.other.count, report.dirs_scanned, report.files_scanned);
     }
-    if (stat(extras, &st) == 0 && S_ISDIR(st.st_mode)) {
+    if (extras && *extras && stat(extras, &st) == 0 && S_ISDIR(st.st_mode)) {
         CHECK(div_lore_scan_extras(extras, false, &index) == DIV_OK);
         printf("extras docs=%u\n", index.count);
         const char *dirs[] = {"dd1_ost", "bd_ost"};

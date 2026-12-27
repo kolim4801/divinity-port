@@ -19,7 +19,7 @@ ZIPs have identical SHA-256: `7c89c222c8767fe3337b192ba1d43c4e19b5e1bdb00d472c83
 ## D-003 — Platform and media dependencies
 
 Use SDL2 by default on Linux `x86_64` and `aarch64`. VIM1S has SDL2 and lacks
-SDL3. Use SDL3 on Win64 from `/srv/storage/tools/mingw64-deps/SDL3-3.4.22`.
+SDL3. Use SDL3 3.4.22 on Win64 from `$DIV_WIN64_SDL3_ROOT`.
 Bink1 and EAX use pure C. Zero FFmpeg linkage, Python, C++, or Free Pascal.
 
 ## D-004 — Hardware targets and budgets
