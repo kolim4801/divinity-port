@@ -98,6 +98,22 @@ typedef struct {
 } div_osiris_story_info_t;
 
 typedef struct {
+    uint32_t id;
+    uint32_t arity;
+    uint32_t tail_count;
+    char name[DIV_OSIRIS_MAX_STRING_LEN];
+} div_osiris_compiled_func_t;
+
+typedef struct {
+    div_osiris_story_info_t info;
+    uint32_t func_count;
+    uint32_t rete_node_count;
+    uint32_t stored_func_count;
+    div_osiris_compiled_func_t *funcs;
+    size_t funcs_end_offset;
+} div_osiris_compiled_story_t;
+
+typedef struct {
     div_osiris_ir_header_t header;
     div_osiris_story_info_t story_info;
     div_osiris_fact_t facts[DIV_OSIRIS_MAX_FACTS];
@@ -116,6 +132,18 @@ static_assert(sizeof(div_osiris_story_info_t) == 160, "osiris story info size");
 static_assert(sizeof(div_osiris_ir_t) == 158912, "osiris IR size");
 
 void div_osiris_ir_init(div_osiris_ir_t *ir);
+/* Strictly parses story.000 header, all section_word1 identifiers, and the exact func_count
+ * structured function/database records (matching DD1 1175/1175 and BD1-5 612-767/100%).
+ * Zeroes *out_story on every error. Does NOT fabricate executable rules or goals. */
+/* Caller must pass uninitialized/zeroed *out_story; call div_story000_compiled_free() before reusing a populated struct. */
+div_status_t div_story000_parse_compiled(const uint8_t *buf, size_t len,
+                                         div_osiris_compiled_story_t *out_story);
+void div_story000_compiled_free(div_osiris_compiled_story_t *story);
+/* Resets the Ada Osiris VM and loads up to DIV_OSIRIS_MAX_FACTS descriptors as metadata facts.
+ * Sets *out_facts_loaded when non-NULL; returns DIV_ERR_BOUNDS if
+ * story->stored_func_count > DIV_OSIRIS_MAX_FACTS without modifying the VM. Zero fabricated rules/goals. */
+div_status_t div_story000_load_into_ada(const div_osiris_compiled_story_t *story,
+                                        uint32_t *out_facts_loaded);
 div_status_t div_story000_parse(const uint8_t *buf, size_t len,
                                 div_osiris_story_info_t *out_info,
                                 div_osiris_string_t *out_strings,

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "divinity/osiris.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static uint32_t read_le32(const uint8_t *bytes)
@@ -36,7 +37,7 @@ static div_status_t read_ascii_string(const uint8_t *buf, size_t end,
 
 static div_status_t scan_identifiers(const uint8_t *buf, size_t len, size_t offset,
                                      uint32_t count, div_osiris_string_t *strings,
-                                     uint32_t capacity)
+                                     uint32_t capacity, size_t *out_post_offset)
 {
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *start = buf + offset;
@@ -61,6 +62,9 @@ static div_status_t scan_identifiers(const uint8_t *buf, size_t len, size_t offs
         }
         offset += 17u;
     }
+    if (out_post_offset != NULL) {
+        *out_post_offset = offset;
+    }
     return DIV_OK;
 }
 
@@ -73,10 +77,10 @@ void div_osiris_ir_init(div_osiris_ir_t *ir)
     }
 }
 
-div_status_t div_story000_parse(const uint8_t *buf, size_t len,
+static div_status_t story000_parse_header_and_idents(const uint8_t *buf, size_t len,
                                 div_osiris_story_info_t *out_info,
                                 div_osiris_string_t *out_strings,
-                                uint32_t max_strings)
+                                uint32_t max_strings, size_t *post_offset)
 {
     const size_t section = DIV_OSIRIS_STORY_HEADER_END;
     if (buf == NULL || out_info == NULL ||
@@ -135,12 +139,143 @@ div_status_t div_story000_parse(const uint8_t *buf, size_t len,
     memcpy(out_info->banner, buf + 1u, banner_len);
     memcpy(out_info->runtime, buf + runtime_start, runtime_len);
     status = scan_identifiers(buf, len, section + 8u, out_info->section_word1,
-                              out_strings, max_strings);
+                              out_strings, max_strings, post_offset);
     if (status == DIV_OK) {
         out_info->string_count = out_info->section_word1 < max_strings
                                      ? out_info->section_word1 : max_strings;
     }
     return status;
+}
+
+div_status_t div_story000_parse(const uint8_t *buf, size_t len,
+                                div_osiris_story_info_t *out_info,
+                                div_osiris_string_t *out_strings,
+                                uint32_t max_strings)
+{
+    return story000_parse_header_and_idents(buf, len, out_info, out_strings,
+                                           max_strings, NULL);
+}
+
+void div_story000_compiled_free(div_osiris_compiled_story_t *story)
+{
+    if (story != NULL) {
+        free(story->funcs);
+        memset(story, 0, sizeof(*story));
+    }
+}
+
+/* Caller must pass uninitialized/zeroed *out_story; call div_story000_compiled_free() before reusing a populated struct. */
+div_status_t div_story000_parse_compiled(const uint8_t *buf, size_t len,
+                                         div_osiris_compiled_story_t *out_story)
+{
+    if (out_story == NULL) return DIV_ERR_INVALID;
+    memset(out_story, 0, sizeof(*out_story));
+    size_t p;
+    div_status_t status = story000_parse_header_and_idents(buf, len, &out_story->info,
+                                                           NULL, 0u, &p);
+    if (status != DIV_OK) goto error;
+    if (len - p < 8u) {
+        status = DIV_ERR_BOUNDS;
+        goto error;
+    }
+    const uint32_t func_count = read_le32(buf + p);
+    const uint32_t rete_node_count = read_le32(buf + p + 4u);
+    p += 8u;
+    if (func_count > (len - p) / 34u) {
+        status = DIV_ERR_BOUNDS;
+        goto error;
+    }
+    out_story->funcs = func_count ? calloc(func_count, sizeof(*out_story->funcs)) : NULL;
+    if (func_count != 0u && out_story->funcs == NULL) {
+        status = DIV_ERR_INTERNAL;
+        goto error;
+    }
+    for (uint32_t i = 0; i < func_count; ++i) {
+        uint32_t arity;
+        size_t ns;
+        if (i == 0u) {
+            if (len - p <= 29u) {
+                status = DIV_ERR_BOUNDS;
+                goto error;
+            }
+            arity = read_le32(buf + p);
+            ns = p + 29u;
+        } else {
+            if (len - p < 34u) {
+                status = DIV_ERR_BOUNDS;
+                goto error;
+            }
+            const uint8_t n1 = buf[p];
+            if (n1 > 16u || (size_t)n1 * 4u + 34u > len - p) {
+                status = DIV_ERR_BOUNDS;
+                goto error;
+            }
+            arity = n1;
+            ns = p + 1u + (size_t)n1 * 4u + 33u;
+        }
+        const uint8_t *end = memchr(buf + ns, DIV_OSIRIS_XOR_KEY, len - ns);
+        if (end == NULL) {
+            status = DIV_ERR_BOUNDS;
+            goto error;
+        }
+        const size_t name_len = (size_t)(end - (buf + ns));
+        if (name_len == 0u || name_len >= DIV_OSIRIS_MAX_STRING_LEN) {
+            status = DIV_ERR_INVALID;
+            goto error;
+        }
+        div_osiris_compiled_func_t *f = &out_story->funcs[i];
+        for (size_t k = 0; k < name_len; ++k) {
+            const uint8_t c = buf[ns + k] ^ DIV_OSIRIS_XOR_KEY;
+            if (c < 0x20u || c > 0x7eu) {
+                status = DIV_ERR_INVALID;
+                goto error;
+            }
+            f->name[k] = (char)c;
+        }
+        const size_t end_offset = (size_t)(end - buf);
+        if (len - end_offset - 1u < 4u) {
+            status = DIV_ERR_BOUNDS;
+            goto error;
+        }
+        const uint32_t tc = read_le32(end + 1u);
+        if (tc > len - (end_offset + 5u)) {
+            status = DIV_ERR_BOUNDS;
+            goto error;
+        }
+        f->id = i + 1u;
+        f->arity = arity;
+        f->tail_count = tc;
+        p = end_offset + 5u + tc;
+    }
+    out_story->func_count = func_count;
+    out_story->rete_node_count = rete_node_count;
+    out_story->stored_func_count = func_count;
+    out_story->funcs_end_offset = p;
+    return DIV_OK;
+
+error:
+    div_story000_compiled_free(out_story);
+    return status;
+}
+
+/* Resets the Ada Osiris VM and loads up to DIV_OSIRIS_MAX_FACTS descriptors as metadata facts.
+ * Sets *out_facts_loaded when non-NULL; returns DIV_ERR_BOUNDS if
+ * story->stored_func_count > DIV_OSIRIS_MAX_FACTS without modifying the VM. Zero fabricated rules/goals. */
+div_status_t div_story000_load_into_ada(const div_osiris_compiled_story_t *story,
+                                        uint32_t *out_facts_loaded)
+{
+    if (out_facts_loaded != NULL) *out_facts_loaded = 0u;
+    if (story == NULL || (story->stored_func_count != 0u && story->funcs == NULL))
+        return DIV_ERR_INVALID;
+    if (story->stored_func_count > DIV_OSIRIS_MAX_FACTS) return DIV_ERR_BOUNDS;
+    div_ada_osiris_reset();
+    for (uint32_t i = 0; i < story->stored_func_count && i < DIV_OSIRIS_MAX_FACTS; ++i) {
+        const div_osiris_compiled_func_t *f = &story->funcs[i];
+        const div_status_t status = div_ada_osiris_assert_fact(f->id, f->arity, f->tail_count);
+        if (status != DIV_OK) return status;
+        if (out_facts_loaded != NULL) ++*out_facts_loaded;
+    }
+    return story->stored_func_count > DIV_OSIRIS_MAX_FACTS ? DIV_ERR_BOUNDS : DIV_OK;
 }
 
 static div_status_t osinames000_parse_impl(const uint8_t *buf, size_t len,
