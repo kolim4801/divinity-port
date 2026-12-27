@@ -507,6 +507,8 @@ static void fill_ui_view(const div_world_sim_t *sim, const char *hero_name,
     out->doll_active = sim->doll_active;
     out->doll_class = sim->doll_class;
     out->doll_hp = sim->doll_hp; out->doll_max_hp = sim->doll_max_hp;
+    out->in_battlefield = sim->in_battlefield;
+    out->bf_floor = sim->bf_floor;
     out->active_book_id = sim->active_book_idx;
     uint32_t ic = sim->item_count <= DIV_RETAIL_MAX_ITEMS ? sim->item_count : DIV_RETAIL_MAX_ITEMS;
     out->item_count = ic;
@@ -1115,6 +1117,11 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
     case DIV_UI_ACT_SKILL_SUMMON_DOLL:
         sfx = div_world_sim_toggle_doll(sim, msg, sizeof msg);
         break;
+    case DIV_UI_ACT_BATTLEFIELD_TOGGLE:
+        sfx = (idx == 1) ? div_world_sim_exit_battlefield(sim, msg, sizeof msg)
+                         : div_world_sim_enter_battlefield(sim, msg, sizeof msg);
+        if (sfx) div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+        break;
     case DIV_UI_ACT_TRADE_BUY:
         if (idx >= 0) sfx = div_world_sim_buy_item(sim, (uint32_t)idx, msg, sizeof msg);
         break;
@@ -1135,7 +1142,7 @@ static void interact_nearest(play_t *p, div_world_sim_t *sim, div_story_runtime_
     uint32_t id=0;
     for (uint32_t i=0;i<sim->entity_count;i++) {
         div_sim_entity_t *v=&sim->entities[i];
-        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_LEVER || (v->kind==DIV_ENT_TRAP && v->alive) || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
+        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_PORTAL || (v->kind==DIV_ENT_TRAP && v->alive) || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
         double d=hypot(v->x-ax,v->y-ay);
         if (d<best) { best=d; id=v->id; }
     }

@@ -265,7 +265,8 @@ typedef enum {
     DIV_UI_ACT_TRADE_REPAIR = 29,
     DIV_UI_ACT_ALCHEMY = 30,
     DIV_UI_ACT_ENCHANT = 31,
-    DIV_UI_ACT_SKILL_USE = 32
+    DIV_UI_ACT_SKILL_USE = 32,
+    DIV_UI_ACT_BATTLEFIELD_TOGGLE = 33
 } div_retail_ui_action_t;
 
 typedef struct {
@@ -324,6 +325,8 @@ typedef struct {
     bool doll_active;
     uint8_t doll_class;
     int32_t doll_hp, doll_max_hp;
+    bool in_battlefield;
+    uint32_t bf_floor;
     uint32_t book_count, active_book_id;
     char equip_names[DIV_RETAIL_EQUIP_SLOTS][32];
     int32_t equip_dur[DIV_RETAIL_EQUIP_SLOTS];

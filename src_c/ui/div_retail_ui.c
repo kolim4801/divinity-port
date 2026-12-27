@@ -691,6 +691,17 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
                 (void)div_ui_draw_text(fb, layout, l + 34, t + 120, line, 0xf2e2c2ffu, 1);
             }
             draw_btn(fb, layout, l + 34, t + 160, 180, 32, view && view->doll_active ? "DISMISS DOLL" : "SUMMON DOLL", true);
+            draw_box(fb, l + 20, t + 240, w - 40, 128, 0x241a10u, 0xc8a056u, 245);
+            (void)div_ui_draw_text(fb, layout, l + 34, t + 256, "BATTLEFIELDS (ENDLESS RIFT FLOORS)", 0xffd888ffu, 1);
+            if (view && view->in_battlefield) {
+                snprintf(line, sizeof line, "STATUS: IN BATTLEFIELD - FLOOR %u", (unsigned)view->bf_floor);
+                (void)div_ui_draw_text(fb, layout, l + 34, t + 282, line, 0x90f0a0ffu, 1);
+                draw_btn(fb, layout, l + 34, t + 314, 180, 32, "NEXT FLOOR", true);
+                draw_btn(fb, layout, l + 230, t + 314, 180, 32, "EXIT BATTLEFIELD", true);
+            } else {
+                (void)div_ui_draw_text(fb, layout, l + 34, t + 282, "STATUS: READY TO ENTER RIFT", 0xf2e2c2ffu, 1);
+                draw_btn(fb, layout, l + 34, t + 314, 180, 32, "ENTER BATTLEFIELD", true);
+            }
         } else {
             uint32_t shown = 0;
             for (uint32_t i = 0; i < ui->skills.count && shown < 10u; ++i) {
@@ -838,6 +849,14 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
         }
         if (ui->is_bd && ui->skill_category == 3) {
             if (hit(px, py, l + 34, t + 160, 180, 32)) return DIV_UI_ACT_SKILL_SUMMON_DOLL;
+            if (hit(px, py, l + 34, t + 314, 180, 32)) {
+                if (out_index) *out_index = 0;
+                return DIV_UI_ACT_BATTLEFIELD_TOGGLE;
+            }
+            if (view && view->in_battlefield && hit(px, py, l + 230, t + 314, 180, 32)) {
+                if (out_index) *out_index = 1;
+                return DIV_UI_ACT_BATTLEFIELD_TOGGLE;
+            }
         } else {
             uint32_t shown = 0;
             for (uint32_t i = 0; i < ui->skills.count && shown < 10u; ++i) {

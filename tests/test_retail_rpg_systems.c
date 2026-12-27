@@ -75,9 +75,28 @@ static void test_bd_doll_battlefield_soulforge(void)
     CHECK(div_world_sim_toggle_doll(&sim, msg, sizeof msg) && sim.doll_active);
     CHECK(div_world_sim_enter_battlefield(&sim, msg, sizeof msg));
     CHECK(sim.in_battlefield && sim.bf_floor == 1u);
-    CHECK(div_world_sim_enter_battlefield(&sim, msg, sizeof msg));
-    CHECK(sim.bf_floor == 2u);
-    CHECK(div_world_sim_exit_battlefield(&sim, msg, sizeof msg));
+    /* Clear all enemies on Floor 1 -> Next Floor Rift auto-spawns. */
+    uint32_t snap = sim.entity_count;
+    for (uint32_t i = 0; i < snap; ++i) {
+        if (sim.entities[i].kind == DIV_ENT_ENEMY && sim.entities[i].alive)
+            div_world_sim_apply_enemy_damage(&sim, NULL, &sim.entities[i], 999);
+    }
+    uint32_t next_rift = 0, exit_rift = 0;
+    for (uint32_t i = 0; i < sim.entity_count; ++i) {
+        if (sim.entities[i].kind == DIV_ENT_PORTAL && strcmp(sim.entities[i].name, "Next Floor Rift") == 0)
+            next_rift = sim.entities[i].id;
+        if (sim.entities[i].kind == DIV_ENT_PORTAL && strcmp(sim.entities[i].name, "BF Exit Rift") == 0)
+            exit_rift = sim.entities[i].id;
+    }
+    CHECK(next_rift != 0 && exit_rift != 0);
+    CHECK(div_world_sim_interact_entity(&sim, NULL, next_rift, NULL, NULL, msg, sizeof msg));
+    CHECK(sim.in_battlefield && sim.bf_floor == 2u);
+    exit_rift = 0;
+    for (uint32_t i = 0; i < sim.entity_count; ++i)
+        if (sim.entities[i].kind == DIV_ENT_PORTAL && strcmp(sim.entities[i].name, "BF Exit Rift") == 0)
+            exit_rift = sim.entities[i].id;
+    CHECK(exit_rift != 0);
+    CHECK(div_world_sim_interact_entity(&sim, NULL, exit_rift, NULL, NULL, msg, sizeof msg));
     CHECK(!sim.in_battlefield && sim.bf_floor == 0u);
 
     /* Soul-Forge shared death -> game_over -> respawn */
