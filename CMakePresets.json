@@ -1,0 +1,156 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "linux-x86_64-verify",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/x86_64-verify",
+      "cacheVariables": {
+        "DIV_ARCH": "x86_64",
+        "DIV_BUILD_MODE": "Verification",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "DIV_SANITIZERS": "OFF",
+        "DIV_SDL_MAJOR": "2",
+        "DIV_HEADLESS_ONLY": "OFF"
+      }
+    },
+    {
+      "name": "linux-x86_64-san",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/x86_64-san",
+      "cacheVariables": {
+        "DIV_ARCH": "x86_64",
+        "DIV_BUILD_MODE": "Verification",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "DIV_SANITIZERS": "ON",
+        "DIV_SDL_MAJOR": "2",
+        "DIV_HEADLESS_ONLY": "OFF"
+      }
+    },
+    {
+      "name": "linux-x86_64-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/x86_64-release",
+      "cacheVariables": {
+        "DIV_ARCH": "x86_64",
+        "DIV_BUILD_MODE": "Release",
+        "CMAKE_BUILD_TYPE": "Release",
+        "DIV_SANITIZERS": "OFF",
+        "DIV_SDL_MAJOR": "2",
+        "DIV_HEADLESS_ONLY": "OFF"
+      }
+    },
+    {
+      "name": "linux-aarch64-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/aarch64-release",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/toolchain-aarch64.cmake",
+      "cacheVariables": {
+        "DIV_ARCH": "aarch64",
+        "DIV_BUILD_MODE": "Release",
+        "CMAKE_BUILD_TYPE": "Release",
+        "DIV_SANITIZERS": "OFF",
+        "DIV_SDL_MAJOR": "2",
+        "DIV_HEADLESS_ONLY": "OFF"
+      }
+    },
+    {
+      "name": "win64-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win64-release",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/toolchain-win64.cmake",
+      "cacheVariables": {
+        "DIV_ARCH": "win64",
+        "DIV_BUILD_MODE": "Release",
+        "CMAKE_BUILD_TYPE": "Release",
+        "DIV_SANITIZERS": "OFF",
+        "DIV_SDL_MAJOR": "3",
+        "DIV_HEADLESS_ONLY": "OFF"
+      }
+    },
+    {
+      "name": "macos-arm64-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/macos-arm64-release",
+      "cacheVariables": {
+        "DIV_ARCH": "macos_arm64",
+        "DIV_BUILD_MODE": "Release",
+        "CMAKE_BUILD_TYPE": "Release",
+        "DIV_SANITIZERS": "OFF",
+        "DIV_SDL_MAJOR": "2",
+        "DIV_HEADLESS_ONLY": "OFF",
+        "CMAKE_OSX_ARCHITECTURES": "arm64"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "linux-x86_64-verify",
+      "configurePreset": "linux-x86_64-verify"
+    },
+    {
+      "name": "linux-x86_64-san",
+      "configurePreset": "linux-x86_64-san"
+    },
+    {
+      "name": "linux-x86_64-release",
+      "configurePreset": "linux-x86_64-release"
+    },
+    {
+      "name": "linux-aarch64-release",
+      "configurePreset": "linux-aarch64-release"
+    },
+    {
+      "name": "win64-release",
+      "configurePreset": "win64-release"
+    },
+    {
+      "name": "macos-arm64-release",
+      "configurePreset": "macos-arm64-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "linux-x86_64-verify",
+      "configurePreset": "linux-x86_64-verify",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x86_64-san",
+      "configurePreset": "linux-x86_64-san",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x86_64-release",
+      "configurePreset": "linux-x86_64-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-aarch64-release",
+      "configurePreset": "linux-aarch64-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "win64-release",
+      "configurePreset": "win64-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-arm64-release",
+      "configurePreset": "macos-arm64-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
