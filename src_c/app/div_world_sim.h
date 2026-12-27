@@ -98,6 +98,7 @@ bool div_world_sim_set_doll_class(div_world_sim_t *, uint8_t doll_class, char *,
 bool div_world_sim_enter_battlefield(div_world_sim_t *, char *, size_t);
 bool div_world_sim_exit_battlefield(div_world_sim_t *, char *, size_t);
 void div_world_sim_respawn(div_world_sim_t *);
+void div_world_sim_apply_xp_table(div_world_sim_t *, const uint32_t *xp_table, uint32_t count);
 bool div_world_sim_lockpick(div_world_sim_t *, uint32_t entity_id, char *, size_t);
 bool div_world_sim_pickpocket(div_world_sim_t *, uint32_t entity_id, char *, size_t);
 int32_t div_world_sim_barter_buy_pct(const div_world_sim_t *);

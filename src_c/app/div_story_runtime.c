@@ -1134,6 +1134,21 @@ const div_osiris_npc_dialog_bind_t *div_story_runtime_find_npc_dialog(const div_
         if (ci_eq(rt->story_db.npc_dialogs[i].npc_name, npc_name))
             return &rt->story_db.npc_dialogs[i];
     }
+    /* Aleroth opening NPC alias fallback for retail story.000 actor identifiers. */
+    static const char *const k_alias[][2] = {
+        { "Elora the Barmaid", "Elora" },
+        { "Elder Healer", "Mardaneus" },
+        { "Elder Healer", "Lanilor" },
+        { "Aleroth Watchman", "Guard" }
+    };
+    for (size_t a = 0; a < sizeof(k_alias) / sizeof(k_alias[0]); ++a) {
+        if (!ci_eq(npc_name, k_alias[a][0])) continue;
+        for (uint32_t i = 0; i < rt->story_db.npc_dialog_count; ++i) {
+            if (rt->story_db.npc_dialogs[i].npc_name[0] &&
+                strstr(rt->story_db.npc_dialogs[i].npc_name, k_alias[a][1]) != NULL)
+                return &rt->story_db.npc_dialogs[i];
+        }
+    }
     return NULL;
 }
 

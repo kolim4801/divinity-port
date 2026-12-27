@@ -1279,6 +1279,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         story_cb_ctx_t sctx = {&p, &sim, &story, 0};
         div_story_callbacks_t cbs = make_story_cbs();
         (void)div_story_runtime_execute_init_goals(&story, &cbs, &sctx);
+        if (story.has_story_db && story.story_db.xp_table_count > 0u)
+            div_world_sim_apply_xp_table(&sim, story.story_db.xp_table, story.story_db.xp_table_count);
     }
     double stream_x=sim.x, stream_y=sim.y;
     const div_platform_config_t pc={.width=cfg->width,.height=cfg->height,.title=bd?"Beyond Divinity - Clean-Room Port":"Divine Divinity - Clean-Room Port",.gl_profile=DIV_GL_NONE,.headless=cfg->headless};

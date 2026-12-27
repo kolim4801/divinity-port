@@ -206,6 +206,16 @@ int main(void)
     CHECK(log.quest_calls == 1 && log.last_qstat == 1);
     CHECK(div_story_runtime_find_npc_dialog(&rt, "npc_syn_guide") != NULL);
     CHECK(div_story_runtime_find_trader(&rt, "NPC_SYN_GUIDE") != NULL);
+    /* Verify Aleroth alias fallback cleanly matches retail npc_name substrings */
+    {
+        div_osiris_npc_dialog_bind_t alias_bind = {.npc_name = "ALE_Mardaneus_01", .dialog_name = "DLG_Mard"};
+        div_story_runtime_t art = {0};
+        art.has_story_db = true;
+        art.story_db.npc_dialog_count = 1;
+        art.story_db.npc_dialogs = &alias_bind;
+        const div_osiris_npc_dialog_bind_t *hit = div_story_runtime_find_npc_dialog(&art, "Elder Healer");
+        CHECK(hit != NULL && strcmp(hit->dialog_name, "DLG_Mard") == 0);
+    }
 
     /* Fire dialog event -> quest update callback */
     uint32_t evf = div_story_runtime_fire_event(&rt, DIV_OSI_EV_DIALOG_ENDED, "DLG_Syn_Guide", 0, 0, &cbs, &log);

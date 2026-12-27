@@ -522,6 +522,13 @@ void div_world_sim_respawn(div_world_sim_t *s){
  s->dkx=s->spawn_x-32; s->dky=s->spawn_y;
  s->path_len=s->path_idx=0;
 }
+void div_world_sim_apply_xp_table(div_world_sim_t *s, const uint32_t *xp_table, uint32_t count){
+ if(!s || !xp_table || count==0u || s->hero.level<1) return;
+ uint32_t idx = (uint32_t)s->hero.level < count ? (uint32_t)s->hero.level : count - 1u;
+ if(idx + 1u < count && xp_table[idx + 1u] > 0u) idx = idx + 1u;
+ uint32_t req = xp_table[idx];
+ if(req > 0u && req <= 100000000u) s->hero.xp_next = (int32_t)req;
+}
 bool div_world_sim_enchant(div_world_sim_t *s,char *out,size_t cap){
  if(!s) return false;
  int32_t widx=-1, cidx=-1;
