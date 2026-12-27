@@ -56,6 +56,11 @@ static void test_collide_roofs_automap(void)
     div_collide_table_t ct = {0};
     CHECK(div_collide_parse(col, sizeof col, &ct) == DIV_OK && ct.count == 2);
     CHECK(ct.entries[0].max_x == 179 && ct.entries[0].flag == 2);
+    CHECK(div_collide_hits_box(&ct, 0u, 100, 100));
+    CHECK(div_collide_hits_box(&ct, 0u, 0, 229));
+    CHECK(!div_collide_hits_box(&ct, 0u, 180, 100));
+    CHECK(!div_collide_hits_box(&ct, 2u, 10, 10));
+    CHECK(!div_collide_hits_box(NULL, 0u, 10, 10));
     div_collide_free(&ct);
     CHECK(div_collide_parse(col, 15, &ct) == DIV_ERR_BOUNDS);
 

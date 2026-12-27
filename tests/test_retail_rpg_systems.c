@@ -140,16 +140,28 @@ static void test_traps_levers_and_v4_save(void)
     div_world_sim_t sim, loaded = {0};
     div_world_sim_init(&sim, false, false, 120 * 64.0, 304 * 64.0);
     char msg[96] = {0};
-    uint32_t lever_id = 0, trap_id = 0;
+    uint32_t lever_id = 0, trap_id = 0, switch_id = 0;
     for (uint32_t i = 0; i < sim.entity_count; ++i) {
         if (sim.entities[i].kind == DIV_ENT_LEVER) lever_id = sim.entities[i].id;
         if (sim.entities[i].kind == DIV_ENT_TRAP) trap_id = sim.entities[i].id;
+        if (sim.entities[i].kind == DIV_ENT_SWITCH) switch_id = sim.entities[i].id;
     }
-    CHECK(lever_id != 0 && trap_id != 0);
+    CHECK(lever_id != 0 && trap_id != 0 && switch_id != 0);
     CHECK(div_world_sim_interact_entity(&sim, NULL, lever_id, NULL, NULL, msg, sizeof msg));
     for (uint32_t i = 0; i < sim.entity_count; ++i)
         if (sim.entities[i].kind == DIV_ENT_DOOR) CHECK(sim.entities[i].open);
     CHECK(div_world_sim_interact_entity(&sim, NULL, trap_id, NULL, NULL, msg, sizeof msg));
+    /* Secret switch spawns Secret Stash once and rejects duplicate pulls. */
+    CHECK(div_world_sim_interact_entity(&sim, NULL, switch_id, NULL, NULL, msg, sizeof msg));
+    uint32_t stash_count = 0;
+    for (uint32_t i = 0; i < sim.entity_count; ++i)
+        if (sim.entities[i].kind == DIV_ENT_CHEST && strcmp(sim.entities[i].name, "Secret Stash") == 0) ++stash_count;
+    CHECK(stash_count == 1u);
+    CHECK(!div_world_sim_interact_entity(&sim, NULL, switch_id, NULL, NULL, msg, sizeof msg));
+    stash_count = 0;
+    for (uint32_t i = 0; i < sim.entity_count; ++i)
+        if (sim.entities[i].kind == DIV_ENT_CHEST && strcmp(sim.entities[i].name, "Secret Stash") == 0) ++stash_count;
+    CHECK(stash_count == 1u);
 
     /* v4 save/load round-trip preserves skills and battlefield state */
     CHECK(div_world_sim_learn_skill(&sim, 5u, msg, sizeof msg));

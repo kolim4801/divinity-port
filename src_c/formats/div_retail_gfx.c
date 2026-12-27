@@ -216,6 +216,14 @@ div_status_t div_collide_parse(const uint8_t *buf, size_t len, div_collide_table
     return DIV_OK;
 }
 
+bool div_collide_hits_box(const div_collide_table_t *t, uint32_t entry_idx, int32_t px, int32_t py)
+{
+    if (!t || !t->entries || entry_idx >= t->count) return false;
+    const div_collide_entry_t *e = &t->entries[entry_idx];
+    return px >= (int32_t)e->min_x && px <= (int32_t)e->max_x &&
+           py >= (int32_t)e->min_y && py <= (int32_t)e->max_y;
+}
+
 void div_collide_free(div_collide_table_t *t)
 {
     if (!t) return;

@@ -858,6 +858,7 @@ div_status_t div_ml_font_draw_rgba(const div_ml_font_t *f, uint8_t *rgba, uint32
                                    uint32_t fb_h, uint32_t stride, int32_t x, int32_t y,
                                    const char *text, uint32_t rgb);
 div_status_t div_collide_parse(const uint8_t *buf, size_t len, div_collide_table_t *out);
+bool div_collide_hits_box(const div_collide_table_t *t, uint32_t entry_idx, int32_t px, int32_t py);
 void div_collide_free(div_collide_table_t *t);
 div_status_t div_roof_dat_parse(const uint8_t *buf, size_t len, div_roof_table_t *out);
 void div_roof_table_free(div_roof_table_t *t);

@@ -1148,7 +1148,7 @@ static void interact_nearest(play_t *p, div_world_sim_t *sim, div_story_runtime_
             if (d<best_portal) { best_portal=d; portal_id=v->id; }
             continue;
         }
-        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_LEVER || (v->kind==DIV_ENT_TRAP && v->alive) || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
+        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_SWITCH || (v->kind==DIV_ENT_TRAP && v->alive) || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
         double d=hypot(v->x-ax,v->y-ay);
         if (d<best) { best=d; id=v->id; }
     }
@@ -1656,6 +1656,10 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 fill(&p.game,x+(v->open?2:-3),y-9,2,8,0xb89650u,255);
                 fill(&p.game,x+(v->open?1:-4),y-10,4,2,0xd8be78u,255);
             }
+            if (v->kind==DIV_ENT_SWITCH) {
+                draw_box(&p.game,x-5,y-6,10,10,v->open?0x3a3228u:0x544838u,v->open?0x8a7040u:0xd8b460u);
+                fill(&p.game,x-2,y-(v->open?1:3),4,3,v->open?0x68c870u:0xe8c878u,255);
+            }
             if (v->kind==DIV_ENT_TRAP && v->alive) {
                 draw_box(&p.game,x-8,y-4,16,8,0x1d1915u,0x4a4238u);
                 fill(&p.game,x-5,y-2,2,2,0xa8a4a0u,190);
@@ -1821,7 +1825,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 }
                 for (uint32_t i=0;i<sim.entity_count;i++) {
                     div_sim_entity_t *v=&sim.entities[i]; uint32_t color=0;
-                    if (v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LEVER) color=0xe0b040u;
+                    if (v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_SWITCH) color=0xe0b040u;
                     else if (v->kind==DIV_ENT_TRAP && v->alive) color=0xff6020u;
                     else if (v->kind==DIV_ENT_NPC) color=0x40e060u;
                     else if (v->kind==DIV_ENT_ENEMY && v->alive) color=0xe04040u;
