@@ -41,13 +41,102 @@ typedef struct {
     div_display_layout_t layout;
     div_side_borders_t sb;
     div_ui_window_stack_t windows;
+    div_retail_ui_t retail_ui;
     div_framebuffer_t full, game;
     div_live_audio_t audio;
     div_platform_t platform;
     uint32_t modal, opened, border, aspect, toast_frames;
     bool paused, hd2d, screenshot;
     char toast[96];
+    char active_merchant[40];
 } play_t;
+
+static void fill_ui_view(const div_world_sim_t *sim, const char *hero_name,
+                         const char *merchant_name, const char *status_line,
+                         div_retail_ui_view_t *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!sim) return;
+    snprintf(out->hero_name, sizeof out->hero_name, "%s",
+             (hero_name && hero_name[0]) ? hero_name : (sim->is_bd ? "Marked One" : "Hero"));
+    out->hp = sim->hero.hp; out->max_hp = sim->hero.max_hp;
+    out->mp = sim->hero.mp; out->max_mp = sim->hero.max_mp;
+    out->level = sim->hero.level; out->xp = sim->hero.xp; out->xp_next = sim->hero.xp_next;
+    out->gold = sim->hero.gold;
+    out->str = sim->hero.str; out->con = sim->hero.con;
+    out->agi = sim->hero.agi; out->spd = sim->hero.agi;
+    out->surv = 1; out->intel = sim->hero.intel;
+    out->atk = sim->hero.atk; out->def = sim->hero.def;
+    out->stat_points = sim->hero.stat_points;
+    out->max_weight = 100 + sim->hero.str * 10;
+    out->barter_buy_pct = div_world_sim_barter_buy_pct(sim);
+    out->barter_sell_pct = div_world_sim_barter_sell_pct(sim);
+    out->repair_all_cost = div_world_sim_repair_all_cost(sim);
+    out->doll_active = sim->doll_active;
+    out->doll_hp = sim->doll_hp; out->doll_max_hp = sim->doll_max_hp;
+    int64_t total_wt = 0;
+    uint32_t ic = sim->item_count <= DIV_RETAIL_MAX_ITEMS ? sim->item_count : DIV_RETAIL_MAX_ITEMS;
+    out->item_count = ic;
+    for (uint32_t i = 0; i < sim->item_count; ++i) {
+        const div_sim_item_t *it = &sim->items[i];
+        if (it->qty > 0 && it->weight > 0) total_wt += (int64_t)it->weight * it->qty;
+        if (it->equipped && it->slot < DIV_RETAIL_EQUIP_SLOTS) {
+            snprintf(out->equip_names[it->slot], sizeof out->equip_names[it->slot], "%s", it->name);
+            out->equip_dur[it->slot] = it->durability;
+            out->equip_max_dur[it->slot] = it->max_durability;
+        }
+        if (i < ic) {
+            div_retail_ui_item_t *dst = &out->items[i];
+            snprintf(dst->name, sizeof dst->name, "%s", it->name);
+            dst->kind = it->kind; dst->qty = it->qty; dst->value = it->value;
+            dst->durability = it->durability; dst->max_durability = it->max_durability;
+            dst->power = it->power; dst->equipped = it->equipped; dst->slot = it->slot;
+        }
+    }
+    out->weight = total_wt > INT32_MAX ? INT32_MAX : (int32_t)total_wt;
+    snprintf(out->merchant_name, sizeof out->merchant_name, "%s",
+             (merchant_name && merchant_name[0]) ? merchant_name : (sim->is_bd ? "Quartermaster" : "Elora the Barmaid"));
+    uint32_t mc = sim->merchant_item_count <= DIV_RETAIL_MAX_ITEMS ? sim->merchant_item_count : DIV_RETAIL_MAX_ITEMS;
+    out->merchant_count = mc;
+    for (uint32_t i = 0; i < mc; ++i) {
+        const div_sim_item_t *it = &sim->merchant_items[i];
+        div_retail_ui_item_t *dst = &out->merchant_items[i];
+        snprintf(dst->name, sizeof dst->name, "%s", it->name);
+        dst->kind = it->kind; dst->qty = it->qty; dst->value = it->value;
+        dst->durability = it->durability; dst->max_durability = it->max_durability;
+        dst->power = it->power; dst->equipped = it->equipped; dst->slot = it->slot;
+    }
+    if (status_line && status_line[0])
+        snprintf(out->status_line, sizeof out->status_line, "%s", status_line);
+}
+
+div_status_t div_play_render_ui_overlay(const char *data_dir, bool is_bd, div_ui_screen_t screen,
+                                        div_framebuffer_t *fb)
+{
+    if (!fb || !fb->rgba || !fb->width || !fb->height) return DIV_ERR_INVALID;
+    if (screen == DIV_UI_SCREEN_GAMEPLAY) return DIV_OK;
+    div_retail_ui_t ui;
+    div_retail_ui_init(&ui, is_bd);
+    if (data_dir && data_dir[0]) (void)div_retail_ui_load_dir(&ui, data_dir, is_bd);
+    div_retail_ui_set_screen(&ui, screen);
+    if (screen == DIV_UI_SCREEN_LOAD && ui.save_slot_count == 0u) {
+        ui.save_slot_count = 1u;
+        snprintf(ui.save_slots[0], sizeof ui.save_slots[0], "%s",
+                 is_bd ? "Slot 1: Beyond Divinity Quicksave" : "Slot 1: Divine Divinity Quicksave");
+    }
+    div_world_sim_t sim;
+    div_world_sim_init(&sim, is_bd, is_bd, 0.0, 0.0);
+    if (sim.item_count > 2u && sim.items[2].max_durability > 32)
+        sim.items[2].durability = 32;
+    div_retail_ui_view_t view;
+    fill_ui_view(&sim, ui.char_name, NULL,
+                 screen == DIV_UI_SCREEN_INVENTORY ? "Press I/ESC to close" : "", &view);
+    div_ui_layout_t layout;
+    div_status_t st = div_ui_layout_init(&layout, fb->width, fb->height, ui.opt_ui_scale);
+    if (st == DIV_OK) st = div_retail_ui_draw(&ui, &view, fb, &layout);
+    div_world_sim_free(&sim);
+    return st;
+}
 
 static bool resize_play(play_t *p, uint32_t w, uint32_t h)
 {
@@ -87,7 +176,11 @@ static void action(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story, 
     switch (a) {
     case DIV_BORDER_ACT_TOGGLE_PAUSE: sim->paused = !sim->paused; p->paused = sim->paused; break;
     case DIV_BORDER_ACT_TOGGLE_HD2D: p->hd2d = !p->hd2d; break;
-    case DIV_BORDER_ACT_OPEN_INVENTORY: open_modal(p, 1); break;
+    case DIV_BORDER_ACT_OPEN_INVENTORY:
+        while (p->modal) close_modal(p);
+        div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_INVENTORY);
+        ++p->opened;
+        break;
     case DIV_BORDER_ACT_OPEN_JOURNAL: open_modal(p, 2); break;
     case DIV_BORDER_ACT_QUICKSAVE:
         snprintf(p->toast, sizeof p->toast, "%s", div_ada_state_sha256(&hash) == DIV_OK ? "Quicksave state captured" : "Quicksave failed"); p->toast_frames=120; break;
@@ -249,12 +342,259 @@ static void save_game(play_t *p, div_world_sim_t *sim, div_story_runtime_t *stor
     if (ok) ++sim->saves_done;
     set_toast(p,ok?"Quicksaved":"Save failed");
 }
+static float sfx_gain(const play_t *p, float base)
+{
+    return base * ((float)p->retail_ui.opt_sfx_vol / 100.0f);
+}
+static void refresh_save_slots(play_t *p, const char *save_path)
+{
+    p->retail_ui.save_slot_count = 0u;
+    if (!save_path || !save_path[0]) return;
+    FILE *f = fopen(save_path, "rb");
+    if (f) {
+        fclose(f);
+        p->retail_ui.save_slot_count = 1u;
+        snprintf(p->retail_ui.save_slots[0], sizeof p->retail_ui.save_slots[0], "Slot 1: %s", save_path);
+    }
+}
+static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *scene,
+                           div_story_runtime_t *story, const char *data_dir,
+                           const char *effective_save_dir, const char *save_path,
+                           bool bd, double *stream_x, double *stream_y,
+                           double *cam_fx, double *cam_fy)
+{
+    div_world_sim_t loaded_sim={0}; loaded_sim.is_bd=sim->is_bd;
+    div_world_scene_t next_scene={0};
+    uint8_t quest_states[DIV_STORY_MAX_QUESTS];
+    for (uint32_t i=0;i<story->quest_count;i++) quest_states[i]=story->quests[i].state;
+    uint32_t prev_rules=story->osiris_rules_executed, prev_goals=story->osiris_goals_completed;
+    size_t snapshot_len=0;
+    uint8_t *snapshot=malloc(1024u*1024u);
+    bool ok=snapshot && div_ada_serialize_snapshot(snapshot,1024u*1024u,&snapshot_len)==DIV_OK;
+    if (ok) ok=div_world_sim_load_file(&loaded_sim,story,save_path)==DIV_OK;
+    bool map_failed=false;
+    bool change_map=ok && loaded_sim.current_map_or_act!=div_world_scene_current_map(scene);
+    if (change_map) {
+        ok=div_world_scene_open_map(&next_scene,data_dir,bd,loaded_sim.current_map_or_act,effective_save_dir)==DIV_OK;
+        map_failed=!ok;
+    }
+    if (ok) {
+        div_world_sim_free(sim); *sim=loaded_sim;
+        if (change_map) { div_world_scene_close(scene); *scene=next_scene; }
+        double lax = (sim->dk_joined && sim->party_active) ? sim->dkx : sim->x;
+        double lay = (sim->dk_joined && sim->party_active) ? sim->dky : sim->y;
+        *stream_x = lax; *stream_y = lay;
+        (void)div_world_sim_stream_dynamic_entities(sim,scene,1024.0);
+        *cam_fx = lax - p->game.width * 0.5; *cam_fy = lay - p->game.height * 0.5;
+    } else {
+        div_world_scene_close(&next_scene); div_world_sim_free(&loaded_sim);
+        if (snapshot_len) (void)div_ada_restore_snapshot(snapshot,snapshot_len);
+        for (uint32_t i=0;i<story->quest_count;i++) story->quests[i].state=quest_states[i];
+        story->osiris_rules_executed=prev_rules; story->osiris_goals_completed=prev_goals;
+    }
+    free(snapshot);
+    sync_paused(p,sim);
+    set_toast(p,ok?"Quickloaded":map_failed?"Load failed: map unavailable":"Load failed");
+    return ok;
+}
+static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_scene_t *scene,
+                                    div_story_runtime_t *story, const char *data_dir,
+                                    const char *effective_save_dir, const char *save_path,
+                                    bool bd, double *stream_x, double *stream_y,
+                                    double *cam_fx, double *cam_fy,
+                                    div_retail_ui_action_t act, int32_t idx)
+{
+    char msg[128] = {0};
+    bool sfx = false;
+    switch (act) {
+    case DIV_UI_ACT_CLOSE:
+    case DIV_UI_ACT_NEW_GAME:
+        div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+        break;
+    case DIV_UI_ACT_OPEN_CHARGEN:
+        div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_CHARGEN);
+        break;
+    case DIV_UI_ACT_OPEN_LOAD:
+        refresh_save_slots(p, save_path);
+        div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_LOAD);
+        break;
+    case DIV_UI_ACT_OPEN_OPTIONS:
+        p->retail_ui.opt_aspect_4_3 = (p->aspect == DIV_ASPECT_4_3_BORDERS);
+        p->retail_ui.opt_hd2d = p->hd2d;
+        p->retail_ui.opt_borders_mode = (uint8_t)p->border;
+        div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_OPTIONS);
+        break;
+    case DIV_UI_ACT_QUIT:
+        p->platform.should_quit = true;
+        break;
+    case DIV_UI_ACT_TOGGLE_CAMPAIGN:
+        set_toast(p, bd ? "Use --campaign dd1 to switch to DD1" : "Use --campaign bd to switch to BD");
+        break;
+    case DIV_UI_ACT_SELECT_PRESET:
+        if (idx >= 0 && (uint32_t)idx < p->retail_ui.charsel.stat_count) {
+            p->retail_ui.preset_stat_idx = (uint32_t)idx;
+            const div_charsel_stat_preset_t *pr = &p->retail_ui.charsel.stat_presets[idx];
+            memcpy(p->retail_ui.alloc_stats, pr->stats, sizeof p->retail_ui.alloc_stats);
+            p->retail_ui.stat_points_left = pr->points_left;
+        }
+        break;
+    case DIV_UI_ACT_STAT_INC:
+        if (idx >= 0 && idx < 6 && p->retail_ui.stat_points_left > 0) {
+            ++p->retail_ui.alloc_stats[idx];
+            --p->retail_ui.stat_points_left;
+        }
+        break;
+    case DIV_UI_ACT_STAT_DEC:
+        if (idx >= 0 && idx < 6 && p->retail_ui.alloc_stats[idx] > 1) {
+            --p->retail_ui.alloc_stats[idx];
+            ++p->retail_ui.stat_points_left;
+        }
+        break;
+    case DIV_UI_ACT_NEXT_LOOK:
+        if (p->retail_ui.charsel.look_count > 0u)
+            p->retail_ui.preset_look_idx = (p->retail_ui.preset_look_idx + 1u) % p->retail_ui.charsel.look_count;
+        break;
+    case DIV_UI_ACT_NEXT_HEADPIC:
+        if (p->retail_ui.charsel.headpic_count > 0u)
+            p->retail_ui.headpic_idx = (p->retail_ui.headpic_idx + 1u) % p->retail_ui.charsel.headpic_count;
+        break;
+    case DIV_UI_ACT_CONFIRM_CHARGEN:
+        if (div_retail_name_allowed(&p->retail_ui.charsel, p->retail_ui.char_name)) {
+            sim->hero.str = p->retail_ui.alloc_stats[0];
+            sim->hero.con = p->retail_ui.alloc_stats[1];
+            sim->hero.agi = p->retail_ui.alloc_stats[2];
+            sim->hero.intel = p->retail_ui.alloc_stats[5];
+            sim->portrait_id = p->retail_ui.headpic_idx;
+            div_world_sim_recalc_stats(sim);
+            div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+            set_toast(p, "Character created");
+            sfx = true;
+        } else {
+            set_toast(p, "Invalid character name");
+        }
+        break;
+    case DIV_UI_ACT_LOAD_SLOT:
+        if (idx == 0 && p->retail_ui.save_slot_count > 0u) {
+            if (quickload_game(p, sim, scene, story, data_dir, effective_save_dir,
+                               save_path, bd, stream_x, stream_y, cam_fx, cam_fy))
+                div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+        }
+        break;
+    case DIV_UI_ACT_OPT_TOGGLE_ASPECT:
+        p->aspect = (p->aspect == DIV_ASPECT_4_3_BORDERS) ? DIV_ASPECT_WIDESCREEN : DIV_ASPECT_4_3_BORDERS;
+        p->retail_ui.opt_aspect_4_3 = (p->aspect == DIV_ASPECT_4_3_BORDERS);
+        (void)resize_play(p, p->layout.win_w, p->layout.win_h);
+        break;
+    case DIV_UI_ACT_OPT_TOGGLE_HD2D:
+        p->hd2d = !p->hd2d;
+        p->retail_ui.opt_hd2d = p->hd2d;
+        break;
+    case DIV_UI_ACT_OPT_CYCLE_BORDERS:
+        p->border = (p->border + 1u) % 4u;
+        p->retail_ui.opt_borders_mode = (uint8_t)p->border;
+        (void)resize_play(p, p->layout.win_w, p->layout.win_h);
+        break;
+    case DIV_UI_ACT_OPT_MUSIC_DELTA: {
+        int32_t v = (int32_t)p->retail_ui.opt_music_vol + idx;
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        p->retail_ui.opt_music_vol = (uint8_t)v;
+        break;
+    }
+    case DIV_UI_ACT_OPT_SFX_DELTA: {
+        int32_t v = (int32_t)p->retail_ui.opt_sfx_vol + idx;
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        p->retail_ui.opt_sfx_vol = (uint8_t)v;
+        break;
+    }
+    case DIV_UI_ACT_OPT_SCALE_DELTA: {
+        float ns = p->retail_ui.opt_ui_scale + (idx < 0 ? -0.1f : 0.1f);
+        if (ns < DIV_UI_SCALE_MIN) ns = DIV_UI_SCALE_MIN;
+        if (ns > DIV_UI_SCALE_MAX) ns = DIV_UI_SCALE_MAX;
+        p->retail_ui.opt_ui_scale = ns;
+        break;
+    }
+    case DIV_UI_ACT_INV_USE_OR_EQUIP:
+        if (idx >= 0) {
+            if (sim->paused) { div_world_sim_queue_cmd(sim, DIV_CMD_USE_ITEM, (uint32_t)idx, 0, 0); set_toast(p, "PAUSED - COMMAND QUEUED"); }
+            else sfx = div_world_sim_use_item(sim, (uint32_t)idx, msg, sizeof msg);
+        }
+        break;
+    case DIV_UI_ACT_INV_UNEQUIP:
+        if (idx >= 0 && idx < (int32_t)DIV_RETAIL_EQUIP_SLOTS)
+            sfx = div_world_sim_unequip_slot(sim, (uint8_t)idx, msg, sizeof msg);
+        break;
+    case DIV_UI_ACT_INV_REPAIR_ALL:
+    case DIV_UI_ACT_TRADE_REPAIR:
+        sfx = div_world_sim_repair_all(sim, msg, sizeof msg);
+        break;
+    case DIV_UI_ACT_ALCHEMY:
+        sfx = div_world_sim_alchemy(sim, msg, sizeof msg);
+        break;
+    case DIV_UI_ACT_ENCHANT:
+        sfx = div_world_sim_enchant(sim, msg, sizeof msg);
+        break;
+    case DIV_UI_ACT_SKILL_CATEGORY:
+        if (idx >= 0 && idx < (bd ? 4 : 3)) p->retail_ui.skill_category = (uint8_t)idx;
+        break;
+    case DIV_UI_ACT_SKILL_LEARN:
+        if (idx >= 0 && (uint32_t)idx < p->retail_ui.skills.count) {
+            uint8_t lv = p->retail_ui.skill_levels[idx];
+            int32_t cost = lv < 5u ? p->retail_ui.skills.skills[idx].level_cost[lv] : 0;
+            if (lv < 5u && cost <= 0) cost = 1;
+            if (lv < 5u && p->retail_ui.skill_points >= cost) {
+                p->retail_ui.skill_points -= cost;
+                p->retail_ui.skill_levels[idx] = (uint8_t)(lv + 1u);
+                const char *sn = p->retail_ui.skills.skills[idx].name;
+                if (strstr(sn, "Trader") && sim->hero.trade_skill < 5u) ++sim->hero.trade_skill;
+                else if (strstr(sn, "Lockpick") && sim->hero.lockpick_skill < 5u) ++sim->hero.lockpick_skill;
+                else if (strstr(sn, "Pickpocket") && sim->hero.pickpocket_skill < 5u) ++sim->hero.pickpocket_skill;
+                snprintf(msg, sizeof msg, "Learned %s (Lv %u)", sn, (unsigned)(lv + 1u));
+                sfx = true;
+            } else {
+                snprintf(msg, sizeof msg, "%s", lv >= 5u ? "Skill already maxed" : "Not enough skill points");
+            }
+        }
+        break;
+    case DIV_UI_ACT_SKILL_SUMMON_DOLL:
+        sfx = div_world_sim_toggle_doll(sim, msg, sizeof msg);
+        break;
+    case DIV_UI_ACT_TRADE_BUY:
+        if (idx >= 0) sfx = div_world_sim_buy_item(sim, (uint32_t)idx, msg, sizeof msg);
+        break;
+    case DIV_UI_ACT_TRADE_SELL:
+        if (idx >= 0) sfx = div_world_sim_sell_item(sim, (uint32_t)idx, msg, sizeof msg);
+        break;
+    default:
+        break;
+    }
+    if (msg[0]) set_toast(p, msg);
+    if (sfx) div_live_audio_play_sfx(&p->audio, 1, sfx_gain(p, 0.4f));
+}
+static void interact_nearest(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story,
+                             bool bd, uint32_t *dialog_npc, uint32_t *dialog_stage,
+                             div_story_dialog_t *active_dlg)
+{
+    double ax=(sim->dk_joined && sim->party_active)?sim->dkx:sim->x, ay=(sim->dk_joined && sim->party_active)?sim->dky:sim->y, best=110;
+    uint32_t id=0;
+    for (uint32_t i=0;i<sim->entity_count;i++) {
+        div_sim_entity_t *v=&sim->entities[i];
+        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
+        double d=hypot(v->x-ax,v->y-ay);
+        if (d<best) { best=d; id=v->id; }
+    }
+    if (id) {
+        if (sim->paused) { div_world_sim_queue_cmd(sim,DIV_CMD_INTERACT,id,0,0); set_toast(p,"PAUSED - COMMAND QUEUED"); }
+        else interact(p,sim,story,bd,id,dialog_npc,dialog_stage,active_dlg);
+    }
+}
 
 int div_play_run_interactive(const div_play_config_t *cfg)
 {
     if (!cfg || !cfg->data_dir || !cfg->width || !cfg->height) return 1;
     bool bd=cfg->campaign==DIV_CAMPAIGN_BD, ada=false, story_ready=false, resize_failed=false, present_failed=false;
-    bool keys[DIV_KEY_MINUS+1]={false};
+    bool keys[DIV_KEY_E+1]={false};
     play_t p={0}; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
     uint32_t dialog_npc=0, dialog_stage=0, frame=0; div_story_dialog_t active_dlg={0};
     int result=1; int64_t sx=0,sy=0,camx=0,camy=0;
@@ -263,6 +603,16 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     const char *save_path=(cfg->save_file && cfg->save_file[0])?cfg->save_file:(bd?"divinity_bd_quicksave.divs1":"divinity_dd1_quicksave.divs1");
     p.border=cfg->borders; p.aspect=cfg->aspect; p.hd2d=cfg->hd2d;
     div_side_borders_init(&p.sb); div_ui_window_init(&p.windows);
+    div_retail_ui_init(&p.retail_ui, bd);
+    (void)div_retail_ui_load_dir(&p.retail_ui, cfg->data_dir, bd);
+    p.retail_ui.opt_aspect_4_3 = (cfg->aspect == DIV_ASPECT_4_3_BORDERS);
+    p.retail_ui.opt_hd2d = cfg->hd2d;
+    p.retail_ui.opt_borders_mode = (uint8_t)cfg->borders;
+    refresh_save_slots(&p, save_path);
+    if (cfg->initial_ui_screen != DIV_UI_SCREEN_GAMEPLAY)
+        div_retail_ui_set_screen(&p.retail_ui, cfg->initial_ui_screen);
+    else if (cfg->start_menu)
+        div_retail_ui_set_screen(&p.retail_ui, DIV_UI_SCREEN_TITLE);
     if (cfg->import_retail_save && cfg->import_retail_save[0]) {
         if (div_world_retail_save_load(cfg->import_retail_save,bd,&save_info)!=DIV_OK) {
             fprintf(stderr,"failed to import retail save: %s\n",cfg->import_retail_save);
@@ -347,10 +697,40 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             if (e.kind==DIV_EVENT_QUIT) p.platform.should_quit=true;
             if (e.kind==DIV_EVENT_WINDOW_RESIZED && e.width && e.height && !resize_play(&p,e.width,e.height)) { p.platform.should_quit=true; resize_failed=true; }
             if (p.platform.should_quit) break;
-            if ((e.kind==DIV_EVENT_KEY_DOWN || e.kind==DIV_EVENT_KEY_UP) && e.key<=DIV_KEY_MINUS) {
+            if ((e.kind==DIV_EVENT_KEY_DOWN || e.kind==DIV_EVENT_KEY_UP) && e.key<=DIV_KEY_E) {
                 bool down=e.kind==DIV_EVENT_KEY_DOWN; keys[e.key]=down;
                 if (down && !e.key_repeat) {
-                    if (e.key==DIV_KEY_ESCAPE) { if (p.modal) close_modal(&p); else p.platform.should_quit=true; }
+                    if (e.key==DIV_KEY_ESCAPE) {
+                        if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) div_retail_ui_set_screen(&p.retail_ui,DIV_UI_SCREEN_GAMEPLAY);
+                        else if (p.modal) close_modal(&p);
+                        else p.platform.should_quit=true;
+                    }
+                    else if (e.key==DIV_KEY_I && !p.modal) {
+                        div_retail_ui_set_screen(&p.retail_ui, p.retail_ui.screen==DIV_UI_SCREEN_INVENTORY ? DIV_UI_SCREEN_GAMEPLAY : DIV_UI_SCREEN_INVENTORY);
+                        if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) ++p.opened;
+                    }
+                    else if (e.key==DIV_KEY_K && !p.modal) {
+                        div_retail_ui_set_screen(&p.retail_ui, p.retail_ui.screen==DIV_UI_SCREEN_SKILLS ? DIV_UI_SCREEN_GAMEPLAY : DIV_UI_SCREEN_SKILLS);
+                        if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) ++p.opened;
+                    }
+                    else if (e.key==DIV_KEY_T && !p.modal) {
+                        if (p.retail_ui.screen==DIV_UI_SCREEN_TRADE) div_retail_ui_set_screen(&p.retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+                        else {
+                            double ax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x, ay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y, best=1e30;
+                            p.active_merchant[0]='\0';
+                            for (uint32_t i=0;i<sim.entity_count;i++) {
+                                if (sim.entities[i].is_merchant) {
+                                    double d=hypot(sim.entities[i].x-ax, sim.entities[i].y-ay);
+                                    if (d<best) { best=d; snprintf(p.active_merchant,sizeof p.active_merchant,"%s",sim.entities[i].name); }
+                                }
+                            }
+                            div_retail_ui_set_screen(&p.retail_ui, DIV_UI_SCREEN_TRADE);
+                            ++p.opened;
+                        }
+                    }
+                    else if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
+                        /* Retail UI overlay consumes navigation keys while open. */
+                    }
                     else if (p.modal==5 && e.key>=DIV_KEY_1 && e.key<=DIV_KEY_5)
                         choose_dialog(&p,&sim,&story,bd,dialog_npc,&dialog_stage,&active_dlg,e.key-DIV_KEY_1);
                     else if (p.modal==3 && e.key>=DIV_KEY_1 && e.key<=DIV_KEY_4 && sim.hero.stat_points>0)
@@ -359,12 +739,22 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         char msg[128]={0}; bool used=false;
                         switch (e.key) {
                         case DIV_KEY_SPACE: sim.paused=!sim.paused; sync_paused(&p,&sim); if (sim.paused) set_toast(&p,"PAUSED - COMMANDS QUEUED"); break;
-                        case DIV_KEY_I: open_modal(&p,1); break; case DIV_KEY_J: open_modal(&p,2); break;
+                        case DIV_KEY_J: open_modal(&p,2); break;
                         case DIV_KEY_C: open_modal(&p,3); break; case DIV_KEY_M: open_modal(&p,4); break;
-                        case DIV_KEY_RETURN: {
-                            double ax=sim.party_active?sim.dkx:sim.x, ay=sim.party_active?sim.dky:sim.y, best=110;
-                            uint32_t id=0; for (uint32_t i=0;i<sim.entity_count;i++) { div_sim_entity_t *v=&sim.entities[i]; if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue; double d=hypot(v->x-ax,v->y-ay); if (d<best) { best=d; id=v->id; } }
-                            if (id) { if (sim.paused) { div_world_sim_queue_cmd(&sim,DIV_CMD_INTERACT,id,0,0); set_toast(&p,"PAUSED - COMMAND QUEUED"); } else interact(&p,&sim,&story,bd,id,&dialog_npc,&dialog_stage,&active_dlg); }
+                        case DIV_KEY_RETURN: case DIV_KEY_E:
+                            interact_nearest(&p,&sim,&story,bd,&dialog_npc,&dialog_stage,&active_dlg);
+                            break;
+                        case DIV_KEY_P: {
+                            double ax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x, ay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y, best=120.0;
+                            uint32_t id=0;
+                            for (uint32_t i=0;i<sim.entity_count;i++) {
+                                div_sim_entity_t *v=&sim.entities[i];
+                                if (v->kind!=DIV_ENT_NPC || !v->alive) continue;
+                                double d=hypot(v->x-ax,v->y-ay);
+                                if (d<best) { best=d; id=v->id; }
+                            }
+                            if (id) used=div_world_sim_pickpocket(&sim,id,msg,sizeof msg);
+                            else snprintf(msg,sizeof msg,"No NPC nearby");
                             break;
                         }
                         case DIV_KEY_1: case DIV_KEY_2: {
@@ -376,45 +766,14 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         case DIV_KEY_4: if (sim.paused) { div_world_sim_queue_cmd(&sim,DIV_CMD_HEAL,0,0,0); set_toast(&p,"PAUSED - COMMAND QUEUED"); } else used=div_world_sim_cast_heal(&sim,msg,sizeof msg); break;
                         case DIV_KEY_5: if (sim.paused) { div_world_sim_queue_cmd(&sim,DIV_CMD_PYRAMID,0,0,0); set_toast(&p,"PAUSED - COMMAND QUEUED"); } else used=div_world_sim_use_pyramid(&sim,msg,sizeof msg); break;
                         case DIV_KEY_6: if (sim.paused) div_world_sim_queue_cmd(&sim,DIV_CMD_BARREL,0,0,0); else used=div_world_sim_throw_barrel(&sim,msg,sizeof msg); break;
-                        case DIV_KEY_F5: save_game(&p,&sim,&story,save_path); break;
-                        case DIV_KEY_F9: {
-                            div_world_sim_t loaded_sim={0}; loaded_sim.is_bd=sim.is_bd;
-                            div_world_scene_t next_scene={0};
-                            uint8_t quest_states[DIV_STORY_MAX_QUESTS];
-                            for (uint32_t i=0;i<story.quest_count;i++) quest_states[i]=story.quests[i].state;
-                            uint32_t prev_rules=story.osiris_rules_executed, prev_goals=story.osiris_goals_completed;
-                            size_t snapshot_len=0;
-                            uint8_t *snapshot=malloc(1024u*1024u);
-                            bool ok=snapshot && div_ada_serialize_snapshot(snapshot,1024u*1024u,&snapshot_len)==DIV_OK;
-                            if (ok) ok=div_world_sim_load_file(&loaded_sim,&story,save_path)==DIV_OK;
-                            bool map_failed=false;
-                            bool change_map=ok && loaded_sim.current_map_or_act!=div_world_scene_current_map(&scene);
-                            if (change_map) {
-                                ok=div_world_scene_open_map(&next_scene,cfg->data_dir,bd,loaded_sim.current_map_or_act,effective_save_dir)==DIV_OK;
-                                map_failed=!ok;
-                            }
-                            if (ok) {
-                                div_world_sim_free(&sim); sim=loaded_sim;
-                                if (change_map) { div_world_scene_close(&scene); scene=next_scene; }
-                                double lax = (sim.dk_joined && sim.party_active) ? sim.dkx : sim.x;
-                                double lay = (sim.dk_joined && sim.party_active) ? sim.dky : sim.y;
-                                stream_x = lax; stream_y = lay;
-                                (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
-                                cam_fx = lax - p.game.width * 0.5; cam_fy = lay - p.game.height * 0.5;
-                            } else {
-                                div_world_scene_close(&next_scene); div_world_sim_free(&loaded_sim);
-                                if (snapshot_len) (void)div_ada_restore_snapshot(snapshot,snapshot_len);
-                                for (uint32_t i=0;i<story.quest_count;i++) story.quests[i].state=quest_states[i];
-                                story.osiris_rules_executed=prev_rules; story.osiris_goals_completed=prev_goals;
-                            }
-                            free(snapshot);
-                            sync_paused(&p,&sim); set_toast(&p,ok?"Quickloaded":map_failed?"Load failed: map unavailable":"Load failed"); break; }
+                        case DIV_KEY_F5: save_game(&p,&sim,&story,save_path); refresh_save_slots(&p,save_path); break;
+                        case DIV_KEY_F9: (void)quickload_game(&p,&sim,&scene,&story,cfg->data_dir,effective_save_dir,save_path,bd,&stream_x,&stream_y,&cam_fx,&cam_fy); break;
                         case DIV_KEY_TAB: set_party_active(&sim, sim.party_active^1u); break;
-                        case DIV_KEY_F11: p.hd2d=!p.hd2d; break; case DIV_KEY_F12: p.screenshot=true; break;
+                        case DIV_KEY_F11: p.hd2d=!p.hd2d; p.retail_ui.opt_hd2d=p.hd2d; break; case DIV_KEY_F12: p.screenshot=true; break;
                         default: break;
                         }
                         if (msg[0]) set_toast(&p,msg);
-                        if (used) div_live_audio_play_sfx(&p.audio,1,0.4f);
+                        if (used) div_live_audio_play_sfx(&p.audio,1,sfx_gain(&p,0.4f));
                     }
                 }
             }
@@ -441,6 +800,13 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 } else if (region==DIV_REGION_GAME && (e.kind==DIV_EVENT_TOUCH_DOWN || (e.kind==DIV_EVENT_MOUSE_BUTTON_DOWN && e.mouse_button==1))) {
                     int gx=(int)(mx-r.x),gy=(int)(my-r.y),gw=r.w,gh=r.h;
                     int mw=gw<500?gw-16:500,mh=gh<320?gh-16:320,left=(gw-mw)/2,top=(gh-mh)/2;
+                    if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
+                        div_retail_ui_view_t view; int32_t hit_idx=-1;
+                        fill_ui_view(&sim,p.retail_ui.char_name,p.active_merchant,p.toast_frames?p.toast:"",&view);
+                        div_retail_ui_action_t uact=div_retail_ui_hit_test(&p.retail_ui,&view,(uint32_t)gw,(uint32_t)gh,gx,gy,&hit_idx);
+                        handle_retail_ui_action(&p,&sim,&scene,&story,cfg->data_dir,effective_save_dir,save_path,bd,&stream_x,&stream_y,&cam_fx,&cam_fy,uact,hit_idx);
+                        continue;
+                    }
                     if (p.modal) {
                         if (gx>=left+mw-36 && gx<left+mw && gy>=top && gy<top+32) close_modal(&p);
                         else if (p.modal==1) { int sw=(mw-32)/4,sh=(mh-90)/2; if (sw>0 && sh>0 && gx>=left+16 && gx<left+16+4*sw && gy>=top+40 && gy<top+40+2*sh) { uint32_t idx=(uint32_t)((gy-top-40)/sh*4+(gx-left-16)/sw); char msg[128]={0}; bool ok=false; if (sim.paused) { div_world_sim_queue_cmd(&sim,DIV_CMD_USE_ITEM,idx,0,0); set_toast(&p,"PAUSED - COMMAND QUEUED"); } else ok=div_world_sim_use_item(&sim,idx,msg,sizeof msg); if (msg[0]) set_toast(&p,msg); if (ok) div_live_audio_play_sfx(&p.audio,1,0.4f); } }
@@ -467,7 +833,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             }
         }
         if (p.platform.should_quit) break;
-        double dx=0,dy=0; if (!p.modal) { dx=(keys[DIV_KEY_D]||keys[DIV_KEY_RIGHT])-(keys[DIV_KEY_A]||keys[DIV_KEY_LEFT])+p.sb.stick_nx; dy=(keys[DIV_KEY_S]||keys[DIV_KEY_DOWN])-(keys[DIV_KEY_W]||keys[DIV_KEY_UP])+p.sb.stick_ny; }
+        double dx=0,dy=0; if (!p.modal && p.retail_ui.screen==DIV_UI_SCREEN_GAMEPLAY) { dx=(keys[DIV_KEY_D]||keys[DIV_KEY_RIGHT])-(keys[DIV_KEY_A]||keys[DIV_KEY_LEFT])+p.sb.stick_nx; dy=(keys[DIV_KEY_S]||keys[DIV_KEY_DOWN])-(keys[DIV_KEY_W]||keys[DIV_KEY_UP])+p.sb.stick_ny; }
         bool footstep=false,hit_sfx=false;
         double ax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x,ay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y;
         for (unsigned step=0;step<steps;++step) {
@@ -551,6 +917,31 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 (void)div_ui_draw_text(&p.game,&ui,x-16,y-24,v->name,0xffffffffu,1);
             if (v->kind==DIV_ENT_ENEMY && v->alive && v->max_hp>0 && (bd || v->hp<v->max_hp)) { fill(&p.game,x-16,y-34,32,4,0xa02020u,255); fill(&p.game,x-16,y-34,(int)(32.0*fmax(0,fmin(1,(double)v->hp/v->max_hp))),4,0x30d040u,255); }
         }
+        if (sim.is_bd && sim.doll_active && sim.doll_hp>0) {
+            int dxp=(int)(sim.doll_x-camx), dyp=(int)(sim.doll_y-camy);
+            if (dxp>=-32 && dyp>=-32 && dxp<(int)p.game.width+32 && dyp<(int)p.game.height+32) {
+                for (int dy=-10;dy<=10;dy++) { int hw=10-abs(dy); fill(&p.game,dxp-hw,dyp+dy,hw*2+1,1,0x9060e0u,210); }
+                draw_box(&p.game,dxp-4,dyp-4,8,8,0xd0a0ffu,0xffffffu);
+                if (ui_ok) (void)div_ui_draw_text(&p.game,&ui,dxp-16,dyp-24,"DOLL",0xffe0b0ffu,1);
+                if (sim.doll_max_hp>0) {
+                    fill(&p.game,dxp-14,dyp-16,28,3,0x402060u,255);
+                    fill(&p.game,dxp-14,dyp-16,(int)(28.0*fmax(0.0,fmin(1.0,(double)sim.doll_hp/sim.doll_max_hp))),3,0xc080ffu,255);
+                }
+            }
+        }
+        for (uint32_t i=0;i<DIV_SIM_MAX_FX;i++) if (sim.fx[i].active && sim.fx[i].max_age>0.0f) {
+            const div_sim_fx_t *fx=&sim.fx[i];
+            int fx_x=(int)(fx->x-camx), fx_y=(int)(fx->y-camy);
+            if (fx_x<-40 || fx_y<-40 || fx_x>(int)p.game.width+40 || fx_y>(int)p.game.height+40) continue;
+            float t=fmaxf(0.0f,fminf(1.0f,fx->age/fx->max_age));
+            int rad=6+(int)(t*22.0f);
+            unsigned alpha=(unsigned)((1.0f-t)*220.0f);
+            for (int a=0;a<16;a++) {
+                float ang=(float)a*0.392699f;
+                int px=fx_x+(int)(cosf(ang)*rad), py=fx_y+(int)(sinf(ang)*rad);
+                fill(&p.game,px-1,py-1,3,3,fx->rgb,alpha);
+            }
+        }
         for (uint32_t i=0;i<DIV_SIM_MAX_PROJ;i++) if (sim.projs[i].active) { div_sim_proj_t *v=&sim.projs[i]; double px=v->x-camx,py=v->y-camy; if (px<0 || py<0 || px>=p.game.width || py>=p.game.height) continue; int x=(int)px,y=(int)py; if (v->kind==DIV_PROJ_FIREBALL) { fill(&p.game,x-5,y-5,10,10,0xff8020u,220); fill(&p.game,x-2,y-2,4,4,0xffd060u,255); } else draw_box(&p.game,x-5,y-5,10,10,0x8a5a2au,0x3a2410u); }
         if (ui_ok) for (uint32_t i=0;i<DIV_SIM_MAX_POPUPS;i++) if (sim.popups[i].active) { div_sim_popup_t *v=&sim.popups[i]; double px=v->x-camx,py=v->y-camy; if (px>=0 && py>=0 && px<p.game.width && py<p.game.height) (void)div_ui_draw_text(&p.game,&ui,(int)px,(int)py,v->text,0xff000000u|v->rgb,1); }
         div_world_scene_render_hud_vitals(&scene,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,bd,bd?(two_portraits?0:600):(int32_t)(ay/64),sim.hero.max_hp>0?(float)sim.hero.hp/sim.hero.max_hp:0,sim.hero.max_mp>0?(float)sim.hero.mp/sim.hero.max_mp:0,sim.hero.xp_next>0?(float)sim.hero.xp/sim.hero.xp_next:0);
@@ -631,13 +1022,19 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 }
             }
         }
+        if (ui_ok && p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
+            div_retail_ui_view_t view; div_ui_layout_t rui_layout;
+            fill_ui_view(&sim,p.retail_ui.char_name,p.active_merchant,p.toast_frames?p.toast:"",&view);
+            if (div_ui_layout_init(&rui_layout,p.game.width,p.game.height,p.retail_ui.opt_ui_scale)==DIV_OK)
+                (void)div_retail_ui_draw(&p.retail_ui,&view,&p.game,&rui_layout);
+        }
         if (ui_ok && p.toast_frames) {
             int w=(int)p.game.width<400?(int)p.game.width-16:400, x=((int)p.game.width-w)/2;
             draw_panel(&p.game,x,8,w,38,0x1b1814u,0x9c7b42u,235);
             (void)div_ui_draw_text(&p.game,&ui,x+10,20,p.toast,0xffffffffu,1);
             --p.toast_frames;
         }
-        (void)div_side_borders_update(&p.sb,&p.layout,p.modal?DIV_BORDER_CTX_MODAL:DIV_BORDER_CTX_GAMEPLAY);
+        (void)div_side_borders_update(&p.sb,&p.layout,(p.modal || p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY)?DIV_BORDER_CTX_MODAL:DIV_BORDER_CTX_GAMEPLAY);
         (void)div_side_borders_compose(&p.sb,&p.full,&p.game,&p.layout);
         if (p.screenshot) { (void)div_render_write_png_file(&p.full,"divinity_shot.png"); p.screenshot=false; }
         if (div_platform_present_rgba(&p.platform,p.full.rgba,p.full.width,p.full.height,p.full.stride_bytes) != DIV_OK) { present_failed=true; break; }

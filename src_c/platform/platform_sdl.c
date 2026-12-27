@@ -258,6 +258,10 @@ static div_key_code_t map_key(SDL_Scancode code)
     case SDL_SCANCODE_D: return DIV_KEY_D;
     case SDL_SCANCODE_I: return DIV_KEY_I;
     case SDL_SCANCODE_J: return DIV_KEY_J;
+    case SDL_SCANCODE_K: return DIV_KEY_K;
+    case SDL_SCANCODE_T: return DIV_KEY_T;
+    case SDL_SCANCODE_P: return DIV_KEY_P;
+    case SDL_SCANCODE_E: return DIV_KEY_E;
     case SDL_SCANCODE_M: return DIV_KEY_M;
     case SDL_SCANCODE_C: return DIV_KEY_C;
     case SDL_SCANCODE_TAB: return DIV_KEY_TAB;

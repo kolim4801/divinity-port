@@ -1,0 +1,364 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "divinity/ui.h"
+#include "div_story_runtime.h"
+#include "div_world_sim.h"
+#include "../setup/div_sha256.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+
+typedef struct { uint32_t id, kind; char name[32]; int32_t qty, value; bool equipped; } test_item_v2_t;
+typedef struct { int32_t hp, max_hp, mp, max_mp, stamina, level, xp, xp_next; int32_t str, agi, intel, con, stat_points, gold, atk, def; } test_hero_v2_t;
+typedef struct { uint32_t id, kind; uint64_t world_instance_id; char name[40]; double x, y, home_x, home_y; uint32_t sprite_id; int32_t hp, max_hp, atk, xp_value, gold_value; bool alive, looted, open, aggro; float attack_cd; uint32_t npc_index; uint8_t dir8, anim_state, ai_role, status_mask; float anim_timer, status_timer; char creature_dir[32]; uint32_t portal_target_map; int32_t portal_tx, portal_ty; bool is_merchant; uint8_t lock_level; } test_entity_v2_t;
+typedef struct { bool active; uint32_t kind; double x, y, vx, vy, tx, ty; int32_t damage; float ttl; uint32_t target_id; } test_proj_v2_t;
+typedef struct {
+    uint32_t current_map_or_act; uint8_t character_class, character_gender; uint32_t portrait_id; uint8_t hero_dir8, hero_anim_state, dk_dir8, dk_anim_state; bool map_transition_pending; uint32_t pending_target_map; int32_t pending_target_tx, pending_target_ty;
+    uint32_t map_defeated_mask[6], map_looted_mask[6], map_door_mask[6];
+    uint64_t *cleared_instances[6]; uint32_t cleared_instance_count[6], cleared_instance_cap[6];
+    uint32_t saved_loot_count[6]; float saved_loot_x[6][DIV_SIM_MAX_SAVED_LOOT], saved_loot_y[6][DIV_SIM_MAX_SAVED_LOOT];
+    uint32_t saved_enemy_count[6]; uint64_t saved_enemy_key[6][DIV_SIM_MAX_SAVED_ENEMIES]; int32_t saved_enemy_hp[6][DIV_SIM_MAX_SAVED_ENEMIES];
+    float saved_enemy_x[6][DIV_SIM_MAX_SAVED_ENEMIES], saved_enemy_y[6][DIV_SIM_MAX_SAVED_ENEMIES];
+    bool map_pyramid_placed[6]; double map_pyramid_x[6], map_pyramid_y[6];
+    bool is_bd, dk_joined, bd_started_joined, paused; uint32_t party_active;
+    double x, y, dkx, dky, spawn_x, spawn_y; float hero_yaw, dk_yaw;
+    double pyramid_x, pyramid_y; bool pyramid_placed;
+    float roof_alpha, attack_cd, anim_time, footstep_timer;
+    uint32_t kills, saves_done, rng_state, target_entity_id;
+    double path_x[DIV_SIM_MAX_PATH], path_y[DIV_SIM_MAX_PATH]; uint32_t path_len, path_idx;
+    bool pending_dialog; uint32_t pending_dialog_npc;
+    div_sim_cmd_t cmd_queue[DIV_SIM_MAX_CMD_QUEUE]; uint32_t cmd_queue_len;
+    uint32_t queued_cmd, queued_entity_id; double queued_x, queued_y;
+    test_hero_v2_t hero; test_item_v2_t items[DIV_SIM_MAX_ITEMS]; uint32_t item_count;
+    test_entity_v2_t entities[DIV_SIM_MAX_ENTITIES]; uint32_t entity_count, next_entity_id;
+    test_proj_v2_t projs[DIV_SIM_MAX_PROJ]; div_sim_popup_t popups[DIV_SIM_MAX_POPUPS];
+} test_sim_v2_t;
+typedef struct {
+    test_sim_v2_t sim;
+    uint32_t osiris_rules_executed, osiris_goals_completed, quest_count;
+    uint32_t quest_ids[DIV_STORY_MAX_QUESTS];
+    uint8_t quest_states[DIV_STORY_MAX_QUESTS];
+} test_payload_v2_t;
+
+static void put32(uint8_t *p, uint32_t n)
+{
+    p[0] = (uint8_t)n; p[1] = (uint8_t)(n >> 8);
+    p[2] = (uint8_t)(n >> 16); p[3] = (uint8_t)(n >> 24);
+}
+
+static void test_parsers_and_name_rules(void)
+{
+    static const char dd1_skills[] =
+        "Sword Expertise (Passive)\n"
+        "Boosts sword damage.\n"
+        "Level 1\nLevel 2\nLevel 3\nLevel 4\nLevel 5\n"
+        "Trader\n"
+        "Improves merchant prices.\n"
+        "T1\nT2\nT3\nT4\nT5\n";
+    div_retail_skill_db_t sdb = {0};
+    CHECK(div_retail_skills_parse_dd1(dd1_skills, sizeof dd1_skills - 1, &sdb) == DIV_OK);
+    CHECK(sdb.count == 2u && !strcmp(sdb.skills[0].name, "Sword Expertise (Passive)"));
+    CHECK(sdb.skills[0].level_cost[0] == 1 && !strcmp(sdb.skills[1].name, "Trader"));
+    CHECK(div_retail_skills_parse_dd1("", 0, &sdb) != DIV_OK);
+
+    static const char bd_skills[] =
+        "Sword Mastery\n65\n1,2,3,4,5\n1,3,5,7,9\n"
+        "Fireball\n72\n2,2,3,4,5\n2,4,6,8,10\n";
+    div_retail_skill_db_t bsdb = {0};
+    CHECK(div_retail_skills_parse_bd(bd_skills, sizeof bd_skills - 1, &bsdb) == DIV_OK);
+    CHECK(bsdb.count == 2u && bsdb.has_costs && bsdb.skills[0].icon_id == 65u);
+    CHECK(bsdb.skills[0].level_cost[2] == 3 && bsdb.skills[1].level_req[4] == 10);
+    CHECK(div_retail_skills_parse_bd(NULL, 0, &bsdb) != DIV_OK);
+
+    static const char stats_txt[] =
+        "Begin Statsdefinition \"Warrior\"\nPointsLeft 10\nStrength 12\nConstitution 10\n"
+        "Agility 8\nSpeed 7\nSurvival 5\nIntelligence 6\nEnd Statsdefinition\n";
+    static const char looks_txt[] =
+        "Begin Looksdefinition \"Knight\"\nGender 0\nBody 1\nHead 2\nHairstyle 3\nHair Colour 4\nEnd Looksdefinition\n";
+    static const char misc_txt[] =
+        "allowed name characters \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ \"\n"
+        "NOT allowed name characters \"<>?*\"\n";
+    static const char headpics_txt[] = "Header\n10, 20, 30\n40 50\n";
+    div_charsel_db_t cdb = {0};
+    CHECK(div_retail_charsel_parse_stats(stats_txt, sizeof stats_txt - 1, &cdb) == DIV_OK);
+    CHECK(cdb.stat_count == 1u && cdb.stat_presets[0].points_left == 10 && cdb.stat_presets[0].stats[0] == 12);
+    CHECK(div_retail_charsel_parse_looks(looks_txt, sizeof looks_txt - 1, &cdb) == DIV_OK);
+    CHECK(cdb.look_count == 1u && cdb.look_presets[0].hair_color == 4);
+    CHECK(div_retail_charsel_parse_misc(misc_txt, sizeof misc_txt - 1, &cdb) == DIV_OK);
+    CHECK(div_retail_charsel_parse_headpics(headpics_txt, sizeof headpics_txt - 1, &cdb) == DIV_OK);
+    CHECK(cdb.headpic_count == 5u && cdb.headpic_ids[4] == 50u);
+    CHECK(div_retail_name_allowed(&cdb, "Aldric"));
+    CHECK(!div_retail_name_allowed(&cdb, "Bad*Name"));
+    CHECK(!div_retail_name_allowed(&cdb, ""));
+}
+
+static void test_ui_draw_and_hit_test(void)
+{
+    div_retail_ui_t ui;
+    div_retail_ui_init(&ui, true);
+    static const char dd1_skills[] = "Slash\nHit hard.\n1\n2\n3\n4\n5\n";
+    CHECK(div_retail_skills_parse_dd1(dd1_skills, sizeof dd1_skills - 1, &ui.skills) == DIV_OK);
+    ui.charsel.stat_count = 1u;
+    snprintf(ui.charsel.stat_presets[0].name, sizeof ui.charsel.stat_presets[0].name, "Hero");
+    ui.save_slot_count = 1u;
+    snprintf(ui.save_slots[0], sizeof ui.save_slots[0], "Slot 1");
+
+    div_retail_ui_view_t view = {0};
+    view.level = 2; view.hp = 80; view.max_hp = 100; view.mp = 40; view.max_mp = 60;
+    view.gold = 200; view.barter_buy_pct = 110; view.barter_sell_pct = 45;
+    view.repair_all_cost = 12; view.doll_max_hp = 70;
+    view.item_count = 2u;
+    snprintf(view.items[0].name, sizeof view.items[0].name, "Health Potion");
+    view.items[0].qty = 2; view.items[0].value = 25;
+    snprintf(view.items[1].name, sizeof view.items[1].name, "Short Sword");
+    view.items[1].qty = 1; view.items[1].value = 45; view.items[1].equipped = true; view.items[1].slot = 8u;
+    snprintf(view.equip_names[8], sizeof view.equip_names[8], "Short Sword");
+    view.equip_dur[8] = 28; view.equip_max_dur[8] = 40;
+    view.merchant_count = 1u;
+    snprintf(view.merchant_items[0].name, sizeof view.merchant_items[0].name, "Broad Sword");
+    view.merchant_items[0].qty = 1; view.merchant_items[0].value = 90;
+
+    div_framebuffer_t fb = {0};
+    div_ui_layout_t layout;
+    CHECK(div_fb_init(&fb, 960, 600) == DIV_OK);
+    CHECK(div_ui_layout_init(&layout, 960, 600, 1.0f) == DIV_OK);
+
+    const div_ui_screen_t screens[] = {
+        DIV_UI_SCREEN_TITLE, DIV_UI_SCREEN_CHARGEN, DIV_UI_SCREEN_LOAD,
+        DIV_UI_SCREEN_OPTIONS, DIV_UI_SCREEN_INVENTORY, DIV_UI_SCREEN_SKILLS,
+        DIV_UI_SCREEN_TRADE
+    };
+    for (size_t i = 0; i < sizeof screens / sizeof screens[0]; ++i) {
+        memset(fb.rgba, 0, fb.stride_bytes * fb.height);
+        div_retail_ui_set_screen(&ui, screens[i]);
+        CHECK(div_retail_ui_draw(&ui, &view, &fb, &layout) == DIV_OK);
+        bool drew = false;
+        for (size_t j = 0; j < fb.stride_bytes * fb.height; ++j) if (fb.rgba[j]) { drew = true; break; }
+        CHECK(drew);
+    }
+
+    int32_t w = 720, h = 480, l = (960 - w) / 2, t = (600 - h) / 2, idx = -1;
+    div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_TITLE);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + w - 20, t + 14, &idx) == DIV_UI_ACT_CLOSE);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + w / 2, t + 140, &idx) == DIV_UI_ACT_NEW_GAME);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + w / 2, t + 184, &idx) == DIV_UI_ACT_OPEN_CHARGEN);
+
+    div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_INVENTORY);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 50, t + 385, &idx) == DIV_UI_ACT_INV_REPAIR_ALL);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 180, t + 385, &idx) == DIV_UI_ACT_ALCHEMY);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 260, t + 385, &idx) == DIV_UI_ACT_ENCHANT);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 340, t + 65, &idx) == DIV_UI_ACT_INV_USE_OR_EQUIP && idx == 0);
+
+    div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_SKILLS);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 16 + 3 * 116 + 20, t + 50, &idx) == DIV_UI_ACT_SKILL_CATEGORY && idx == 3);
+    ui.skill_category = 3u;
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 60, t + 175, &idx) == DIV_UI_ACT_SKILL_SUMMON_DOLL);
+
+    div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_TRADE);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 40, t + 70, &idx) == DIV_UI_ACT_TRADE_SELL && idx == 0);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 400, t + 70, &idx) == DIV_UI_ACT_TRADE_BUY && idx == 0);
+
+    div_fb_free(&fb);
+}
+
+static void test_rpg_mechanics_and_ai(void)
+{
+    div_world_sim_t sim;
+    char msg[128] = {0};
+    div_world_sim_init(&sim, false, false, 118 * 64.0, 304 * 64.0);
+    int32_t base_atk = sim.hero.atk;
+    CHECK(div_world_sim_unequip_slot(&sim, 8u, msg, sizeof msg));
+    CHECK(sim.hero.atk < base_atk);
+    CHECK(div_world_sim_use_item(&sim, 2u, msg, sizeof msg));
+    CHECK(sim.hero.atk == base_atk);
+
+    sim.items[2].durability = 30;
+    CHECK(div_world_sim_repair_all_cost(&sim) == 10);
+    int32_t gold_before = sim.hero.gold;
+    CHECK(div_world_sim_repair_all(&sim, msg, sizeof msg));
+    CHECK(sim.items[2].durability == sim.items[2].max_durability && sim.hero.gold == gold_before - 10);
+
+    /* Alchemy success + full-inventory safety */
+    CHECK(div_world_sim_alchemy(&sim, msg, sizeof msg));
+    CHECK(sim.items[0].qty == 1);
+    sim.items[0].qty = 2;
+    for (uint32_t i = sim.item_count; i < DIV_SIM_MAX_ITEMS; ++i) {
+        char nm[24]; snprintf(nm, sizeof nm, "Junk %u", i);
+        div_world_sim_add_item(&sim, DIV_ITEM_MISC, nm, 1, 1);
+    }
+    sim.item_count = DIV_SIM_MAX_ITEMS;
+    uint32_t super_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < sim.item_count; ++i)
+        if (!strcmp(sim.items[i].name, "Super Health Potion")) super_idx = i;
+    if (super_idx != UINT32_MAX) snprintf(sim.items[super_idx].name, sizeof sim.items[super_idx].name, "Filled");
+    int32_t hp_qty = sim.items[0].qty;
+    CHECK(!div_world_sim_alchemy(&sim, msg, sizeof msg));
+    CHECK(sim.items[0].qty == hp_qty);
+
+    /* Buy full-inventory safety */
+    int32_t gold_buy = sim.hero.gold, stock_buy = sim.merchant_items[2].qty;
+    CHECK(!div_world_sim_buy_item(&sim, 2u, msg, sizeof msg));
+    CHECK(sim.hero.gold == gold_buy && sim.merchant_items[2].qty == stock_buy);
+
+    /* Enchant success + 20u cap safety */
+    sim.hero.gold = 200;
+    CHECK(div_world_sim_enchant(&sim, msg, sizeof msg));
+    CHECK(sim.items[2].charm_bonus == 2u);
+    sim.items[2].charm_bonus = 20u;
+    int32_t gold_enc = sim.hero.gold;
+    CHECK(!div_world_sim_enchant(&sim, msg, sizeof msg));
+    CHECK(sim.items[2].charm_bonus == 20u && sim.hero.gold == gold_enc);
+
+    /* Lockpick & interact gating on locked chest/door */
+    uint32_t chest_id = 0, door_id = 0, npc_id = 0;
+    for (uint32_t i = 0; i < sim.entity_count; ++i) {
+        if (sim.entities[i].kind == DIV_ENT_CHEST) chest_id = sim.entities[i].id;
+        if (sim.entities[i].kind == DIV_ENT_DOOR) door_id = sim.entities[i].id;
+        if (sim.entities[i].kind == DIV_ENT_NPC) npc_id = sim.entities[i].id;
+    }
+    CHECK(chest_id != 0 && door_id != 0 && npc_id != 0);
+    for (uint32_t i = 0; i < sim.entity_count; ++i)
+        if (sim.entities[i].id == door_id) { sim.entities[i].open = false; sim.entities[i].lock_level = 1u; }
+    for (uint32_t i = 0; i < sim.item_count; ++i)
+        if (sim.items[i].kind == DIV_ITEM_KEY) sim.items[i].qty = 0;
+    sim.hero.lockpick_skill = 0; sim.hero.agi = 0;
+    CHECK(!div_world_sim_interact_entity(&sim, NULL, chest_id, NULL, NULL, msg, sizeof msg));
+    CHECK(!div_world_sim_interact_entity(&sim, NULL, door_id, NULL, NULL, msg, sizeof msg));
+    sim.hero.lockpick_skill = 2;
+    CHECK(div_world_sim_interact_entity(&sim, NULL, chest_id, NULL, NULL, msg, sizeof msg));
+    CHECK(div_world_sim_interact_entity(&sim, NULL, door_id, NULL, NULL, msg, sizeof msg));
+
+    /* Pickpocket failure alerts guards */
+    sim.hero.pickpocket_skill = 0; sim.hero.agi = 0;
+    bool caught = false;
+    for (int tries = 0; tries < 40; ++tries) {
+        if (!div_world_sim_pickpocket(&sim, npc_id, msg, sizeof msg)) { caught = true; break; }
+    }
+    CHECK(caught);
+    bool guard_aggro = false;
+    for (uint32_t i = 0; i < sim.entity_count; ++i)
+        if (sim.entities[i].ai_role == DIV_AI_GUARD && sim.entities[i].aggro && sim.entities[i].kind == DIV_ENT_ENEMY)
+            guard_aggro = true;
+    CHECK(guard_aggro);
+
+    /* Barter buy/sell */
+    sim.item_count = 7u;
+    CHECK(div_world_sim_barter_buy_pct(&sim) > 0 && div_world_sim_barter_sell_pct(&sim) > 0);
+    sim.hero.gold = 300;
+    CHECK(div_world_sim_buy_item(&sim, 2u, msg, sizeof msg));
+    CHECK(div_world_sim_sell_item(&sim, 6u, msg, sizeof msg));
+
+    /* Status FX ticking + FX ring wraparound */
+    sim.hero.hp = 50;
+    sim.hero_status_mask = DIV_STATUS_POISON | DIV_STATUS_FREEZE;
+    sim.hero_status_timer = 3.0f;
+    div_world_sim_tick(&sim, NULL, NULL, 1.05f, 0, 0, NULL, NULL);
+    CHECK(sim.hero.hp < 50);
+    for (uint32_t i = 0; i < DIV_SIM_MAX_FX + 5u; ++i)
+        div_world_sim_spawn_fx(&sim, DIV_FX_SPARK, sim.x, sim.y, 0xffffffu, 1.0f);
+    CHECK(sim.fx_head < DIV_SIM_MAX_FX);
+    div_world_sim_free(&sim);
+
+    /* BD Summoning Doll AI + ranged/caster enemy AI */
+    div_world_sim_init(&sim, true, false, 172 * 64.0, 586 * 64.0);
+    CHECK(div_world_sim_toggle_doll(&sim, msg, sizeof msg) && sim.doll_active);
+    int32_t enemy_hp_before = 0;
+    for (uint32_t i = 0; i < sim.entity_count; ++i) {
+        if (sim.entities[i].kind == DIV_ENT_ENEMY) {
+            sim.entities[i].x = sim.x + 80; sim.entities[i].y = sim.y;
+            enemy_hp_before = sim.entities[i].hp;
+        }
+    }
+    div_world_sim_tick(&sim, NULL, NULL, 0.2f, 0, 0, NULL, NULL);
+    bool proj_or_dmg = false;
+    for (unsigned i = 0; i < DIV_SIM_MAX_PROJ; ++i) if (sim.projs[i].active && sim.projs[i].from_enemy) proj_or_dmg = true;
+    for (uint32_t i = 0; i < sim.entity_count; ++i)
+        if (sim.entities[i].kind == DIV_ENT_ENEMY && sim.entities[i].hp < enemy_hp_before) proj_or_dmg = true;
+    CHECK(proj_or_dmg);
+    div_world_sim_free(&sim);
+}
+
+static void test_save_v2_and_v3_roundtrip(void)
+{
+    const char *tmp_dir = getenv("TMPDIR");
+    char path_v2[512], path_v3[512];
+    snprintf(path_v2, sizeof path_v2, "%s/div_test_l3c_v2.divs1", (tmp_dir && tmp_dir[0]) ? tmp_dir : ".");
+    snprintf(path_v3, sizeof path_v3, "%s/div_test_l3c_v3.divs1", (tmp_dir && tmp_dir[0]) ? tmp_dir : ".");
+
+    /* v3 -> v3 round-trip */
+    div_world_sim_t sim, loaded = {0};
+    div_world_sim_init(&sim, false, false, 100.0, 200.0);
+    sim.hero.gold = 777;
+    sim.items[2].charm_bonus = 4u;
+    sim.hero.trade_skill = 3u;
+    CHECK(div_world_sim_save_file(&sim, NULL, path_v3) == DIV_OK);
+    loaded.is_bd = false;
+    CHECK(div_world_sim_load_file(&loaded, NULL, path_v3) == DIV_OK);
+    CHECK(loaded.hero.gold == 777 && loaded.items[2].charm_bonus == 4u && loaded.hero.trade_skill == 3u);
+    div_world_sim_free(&loaded);
+    div_world_sim_free(&sim);
+
+    /* Corrupted-checksum rejection on flipped byte in v3 save */
+    {
+        FILE *cf = fopen(path_v3, "r+b");
+        CHECK(cf != NULL);
+        CHECK(fseek(cf, 60, SEEK_SET) == 0);
+        int byte = fgetc(cf);
+        CHECK(byte != EOF);
+        CHECK(fseek(cf, 60, SEEK_SET) == 0);
+        CHECK(fputc(byte ^ 0xFF, cf) != EOF);
+        CHECK(fclose(cf) == 0);
+        memset(&loaded, 0, sizeof loaded);
+        loaded.is_bd = false;
+        CHECK(div_world_sim_load_file(&loaded, NULL, path_v3) == DIV_ERR_CHECKSUM);
+    }
+
+    /* Synthetic v2 -> v3 migration */
+    test_payload_v2_t p2 = {0};
+    p2.sim.is_bd = false; p2.sim.current_map_or_act = 0u;
+    p2.sim.x = 128.0; p2.sim.y = 256.0; p2.sim.spawn_x = 128.0; p2.sim.spawn_y = 256.0;
+    p2.sim.hero.hp = 90; p2.sim.hero.max_hp = 100; p2.sim.hero.mp = 50; p2.sim.hero.max_mp = 60;
+    p2.sim.hero.level = 3; p2.sim.hero.xp_next = 300; p2.sim.hero.atk = 18; p2.sim.hero.def = 7;
+    p2.sim.hero.gold = 321;
+    p2.sim.item_count = 1u;
+    p2.sim.items[0].id = 1u; p2.sim.items[0].kind = DIV_ITEM_WEAPON;
+    snprintf(p2.sim.items[0].name, sizeof p2.sim.items[0].name, "Legacy Blade");
+    p2.sim.items[0].qty = 1; p2.sim.items[0].value = 50; p2.sim.items[0].equipped = true;
+    uint8_t extra[28] = {0};
+    uint8_t h[52] = {0};
+    memcpy(h, "DIVS1\0\0\0", 8);
+    put32(h + 8, 2u);
+    put32(h + 12, (uint32_t)sizeof p2);
+    put32(h + 16, (uint32_t)sizeof extra);
+    div_sha256_ctx_t ctx; div_sha256_t hash;
+    div_sha256_init(&ctx);
+    div_sha256_update(&ctx, (const uint8_t *)&p2, sizeof p2);
+    div_sha256_update(&ctx, extra, sizeof extra);
+    div_sha256_final(&ctx, &hash);
+    memcpy(h + 20, hash.bytes, 32);
+    FILE *f = fopen(path_v2, "wb");
+    CHECK(f && fwrite(h, 1, sizeof h, f) == sizeof h && fwrite(&p2, 1, sizeof p2, f) == sizeof p2 && fwrite(extra, 1, sizeof extra, f) == sizeof extra);
+    CHECK(fclose(f) == 0);
+    memset(&loaded, 0, sizeof loaded);
+    loaded.is_bd = false;
+    CHECK(div_world_sim_load_file(&loaded, NULL, path_v2) == DIV_OK);
+    CHECK(loaded.hero.gold == 321 && loaded.hero.base_atk == 18 && loaded.hero.base_def == 7);
+    CHECK(loaded.doll_max_hp == 60 && loaded.hero.trade_skill == 1u);
+    CHECK(loaded.item_count == 1u && loaded.items[0].slot == 8u);
+    div_world_sim_free(&loaded);
+
+    remove(path_v2);
+    remove(path_v3);
+}
+
+int main(void)
+{
+    test_parsers_and_name_rules();
+    test_ui_draw_and_hit_test();
+    test_rpg_mechanics_and_ai();
+    test_save_v2_and_v3_roundtrip();
+    puts("test_l3_ui_rpg: PASS");
+    return 0;
+}

@@ -416,7 +416,7 @@ void div_retail_ui_init(div_retail_ui_t *ui, bool is_bd)
     ui->opt_music_vol = 80;
     ui->opt_sfx_vol = 90;
     ui->opt_ui_scale = 1.0f;
-    copy_str(ui->char_name, sizeof ui->char_name, is_bd ? "Champion" : "Marked One");
+    copy_str(ui->char_name, sizeof ui->char_name, is_bd ? "Champion" : "Hero");
     init_default_skills_and_charsel(ui, is_bd);
     memcpy(ui->alloc_stats, ui->charsel.stat_presets[0].stats, sizeof ui->alloc_stats);
     ui->stat_points_left = ui->charsel.stat_presets[0].points_left;
@@ -678,11 +678,26 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
                 snprintf(line, sizeof line, "%s [LV %u/5]  COST %d", sk->name, (unsigned)lv, cost);
                 (void)div_ui_draw_text(fb, layout, l + 24, ry + 6, line, 0xf6e6c4ffu, 1);
                 if (sk->desc[0]) {
-                    char desc_clip[68];
-                    copy_str(desc_clip, sizeof desc_clip, sk->desc);
+                    char desc_clip[96];
+                    size_t di = 0, oi = 0;
+                    while (sk->desc[di] && oi + 1u < sizeof desc_clip) {
+                        if (sk->desc[di] == '\\' && (sk->desc[di + 1u] == 'n' || sk->desc[di + 1u] == 'r')) {
+                            if (oi && desc_clip[oi - 1u] != ' ') desc_clip[oi++] = ' ';
+                            di += 2u;
+                            continue;
+                        }
+                        unsigned char ch = (unsigned char)sk->desc[di++];
+                        desc_clip[oi++] = (ch >= 32u && ch <= 126u) ? (char)ch : ' ';
+                    }
+                    desc_clip[oi] = '\0';
+                    if (sk->desc[di]) {
+                        char *sp = strrchr(desc_clip, ' ');
+                        if (sp && (size_t)(sp - desc_clip) > 20u) *sp = '\0';
+                    }
                     (void)div_ui_draw_text(fb, layout, l + 24, ry + 19, desc_clip, 0xbaa47cffu, 1);
                 }
-                draw_btn(fb, layout, l + w - 102, ry + 5, 76, 22, lv < 5u ? "LEARN" : "MAX", ui->skill_points > 0 && lv < 5u);
+                int32_t req_cost = cost > 0 ? cost : 1;
+                draw_btn(fb, layout, l + w - 102, ry + 5, 76, 22, lv < 5u ? "LEARN" : "MAX", ui->skill_points >= req_cost && lv < 5u);
                 ++shown;
             }
         }
@@ -697,8 +712,14 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
             const div_retail_ui_item_t *it = &view->items[i];
             int32_t sp = (int32_t)((int64_t)it->value * view->barter_sell_pct / 100);
             if (sp < 1) sp = 1;
-            snprintf(line, sizeof line, "%s x%d (+%dg)", it->name, it->qty, sp);
-            draw_btn(fb, layout, l + 16, t + 60 + (int32_t)i * 28, half, 24, line, false);
+            bool sellable = !it->equipped && it->kind != 5u && it->qty > 0;
+            if (it->equipped)
+                snprintf(line, sizeof line, "%s x%d [E]", it->name, it->qty);
+            else if (it->kind == 5u)
+                snprintf(line, sizeof line, "%s x%d [KEY]", it->name, it->qty);
+            else
+                snprintf(line, sizeof line, "%s x%d (+%dg)", it->name, it->qty, sp);
+            draw_btn(fb, layout, l + 16, t + 60 + (int32_t)i * 28, half, 24, line, sellable);
         }
         for (uint32_t i = 0; i < view->merchant_count && i < 12u; ++i) {
             const div_retail_ui_item_t *it = &view->merchant_items[i];

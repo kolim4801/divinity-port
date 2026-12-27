@@ -63,7 +63,23 @@ typedef struct {
     bool pan_speed_explicit;
     bool probe, setup, verify, repair, headless, host, editor;
     bool hd2d, soak, soak_bd, replay, borders_explicit, campaign_explicit;
+    bool start_menu;
+    div_ui_screen_t ui_screen;
 } config_t;
+
+static bool parse_ui_screen(const char *s, div_ui_screen_t *out)
+{
+    if (!s || !out) return false;
+    if (!strcmp(s, "title")) *out = DIV_UI_SCREEN_TITLE;
+    else if (!strcmp(s, "chargen")) *out = DIV_UI_SCREEN_CHARGEN;
+    else if (!strcmp(s, "load")) *out = DIV_UI_SCREEN_LOAD;
+    else if (!strcmp(s, "options")) *out = DIV_UI_SCREEN_OPTIONS;
+    else if (!strcmp(s, "inventory")) *out = DIV_UI_SCREEN_INVENTORY;
+    else if (!strcmp(s, "skills")) *out = DIV_UI_SCREEN_SKILLS;
+    else if (!strcmp(s, "trade")) *out = DIV_UI_SCREEN_TRADE;
+    else return false;
+    return true;
+}
 
 static void usage(void)
 {
@@ -87,6 +103,8 @@ static void usage(void)
          "  --hd2d  --width W  --height H\n"
          "  --soak-dd1 | --soak-bd [--soak-ticks N]\n"
          "  --max-frames N   Auto-exit interactive mode after N frames\n"
+         "  --start-menu     Open on the retail title menu\n"
+         "  --ui-screen S    title|chargen|load|options|inventory|skills|trade\n"
          "  --editor");
 }
 
@@ -829,6 +847,9 @@ static int screenshot(const config_t *cfg, const div_render_snapshot_t *replay_s
         if (status == DIV_OK)
             status = div_renderer_render_frame(&renderer, &fb, 1.0f, elapsed_seconds);
     }
+    if (status == DIV_OK && cfg->ui_screen != DIV_UI_SCREEN_GAMEPLAY)
+        status = div_play_render_ui_overlay(cfg->data_dir, cfg->campaign == DIV_CAMPAIGN_BD,
+                                            cfg->ui_screen, &fb);
     if (status == DIV_OK && cfg->aspect == DIV_ASPECT_4_3_BORDERS) {
         div_side_borders_t sb;
         div_side_borders_init(&sb);
@@ -1246,7 +1267,8 @@ int main(int argc, char **argv)
             !strcmp(arg, "--height") || !strcmp(arg, "--soak-ticks") || !strcmp(arg, "--max-frames") ||
             !strcmp(arg, "--input-script") || !strcmp(arg, "--screenshot-internal") ||
             !strcmp(arg, "--join") || !strcmp(arg, "--aspect") ||
-            !strcmp(arg, "--borders") || !strcmp(arg, "--pan-speed")) {
+            !strcmp(arg, "--borders") || !strcmp(arg, "--pan-speed") ||
+            !strcmp(arg, "--ui-screen")) {
             if (i + 1 >= argc || (argv[i + 1][0] == '-' &&
                 strcmp(arg, "--width") && strcmp(arg, "--height") &&
                 strcmp(arg, "--soak-ticks") && strcmp(arg, "--max-frames") && strcmp(arg, "--pan-speed") &&
@@ -1276,6 +1298,13 @@ int main(int argc, char **argv)
         else if (!strcmp(arg, "--repair")) cfg.repair = true;
         else if (!strcmp(arg, "--headless")) cfg.headless = true;
         else if (!strcmp(arg, "--hd2d")) cfg.hd2d = true;
+        else if (!strcmp(arg, "--start-menu")) cfg.start_menu = true;
+        else if (!strcmp(arg, "--ui-screen")) {
+            if (!parse_ui_screen(value, &cfg.ui_screen)) {
+                fprintf(stderr, "invalid ui-screen: %s\n", value);
+                return 1;
+            }
+        }
         else if (!strcmp(arg, "--nightmare")) cfg.rules |= DIV_RULE_NIGHTMARE;
         else if (!strcmp(arg, "--widescreen")) cfg.aspect = DIV_ASPECT_WIDESCREEN;
         else if (!strcmp(arg, "--aspect")) {
@@ -1547,7 +1576,9 @@ int main(int argc, char **argv)
             .width = cfg.width, .height = cfg.height, .rules = cfg.rules,
             .pan_speed_pct = cfg.pan_speed_pct, .max_frames = cfg.max_frames,
             .start_cam_tx = cfg.cam_tx, .start_cam_ty = cfg.cam_ty, .has_cam = cfg.has_cam,
-            .hd2d = cfg.hd2d, .headless = cfg.headless, .aspect = cfg.aspect, .borders = cfg.borders
+            .hd2d = cfg.hd2d, .headless = cfg.headless,
+            .start_menu = cfg.start_menu, .initial_ui_screen = cfg.ui_screen,
+            .aspect = cfg.aspect, .borders = cfg.borders
         };
         return div_play_run_interactive(&pcfg);
     }

@@ -5,6 +5,7 @@
 #include "divinity/abi.h"
 #include "divinity/borders.h"
 #include "divinity/formats.h"
+#include "divinity/ui.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -25,9 +26,15 @@ typedef struct {
     bool has_cam;
     bool hd2d;
     bool headless;
+    bool start_menu;
+    div_ui_screen_t initial_ui_screen;
     div_aspect_mode_t aspect;
     div_border_mode_t borders;
 } div_play_config_t;
+
+/* Populate a view from a temporary sim and draw the specified retail UI screen over fb. */
+div_status_t div_play_render_ui_overlay(const char *data_dir, bool is_bd, div_ui_screen_t screen,
+                                        div_framebuffer_t *fb);
 
 int div_play_run_interactive(const div_play_config_t *cfg);
 
