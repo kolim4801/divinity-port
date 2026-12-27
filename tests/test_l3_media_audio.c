@@ -286,10 +286,64 @@ static void test_spatial_audio_and_voice_cmp(void) {
     (void)remove(dir_snd); (void)remove(dir_eng); (void)remove(dir_loc); (void)remove(root);
 }
 
+static void test_bd_track_switch_and_voice_scan(void)
+{
+    char root[256], dir_wav[300], dir_mus[340], dir_acts[300], dir_a1[340], dir_v[380], p[440];
+    const char *td = getenv("TMPDIR");
+    if (!td || !td[0]) td = ".";
+#ifdef _WIN32
+    snprintf(root, sizeof(root), "%s/div_bd_audio_tmp", td);
+#else
+    snprintf(root, sizeof(root), "%s/div_bd_audio_tmp_%d", td, (int)getpid());
+#endif
+    snprintf(dir_wav, sizeof(dir_wav), "%s/Wav", root);
+    snprintf(dir_mus, sizeof(dir_mus), "%s/Wav/music", root);
+    snprintf(dir_acts, sizeof(dir_acts), "%s/Acts", root);
+    snprintf(dir_a1, sizeof(dir_a1), "%s/Acts/Act1", root);
+    snprintf(dir_v, sizeof(dir_v), "%s/Acts/Act1/Voice", root);
+    (void)div_mkdir(root);
+    (void)div_mkdir(dir_wav);
+    (void)div_mkdir(dir_mus);
+    (void)div_mkdir(dir_acts);
+    (void)div_mkdir(dir_a1);
+    (void)div_mkdir(dir_v);
+
+    uint8_t *w0 = NULL, *w1 = NULL, *vv = NULL;
+    size_t s0 = 0, s1 = 0, sv = 0;
+    make_sine_wav(&w0, &s0, 22050u, 2205u, 261.63);
+    make_sine_wav(&w1, &s1, 22050u, 2205u, 329.63);
+    make_sine_wav(&vv, &sv, 22050u, 1102u, 440.0);
+    snprintf(p, sizeof(p), "%s/t0.wav", dir_mus); write_file_bytes(p, w0, s0);
+    snprintf(p, sizeof(p), "%s/t1.wav", dir_mus); write_file_bytes(p, w1, s1);
+    snprintf(p, sizeof(p), "%s/v1.wav", dir_v);   write_file_bytes(p, vv, sv);
+    free(w0); free(w1); free(vv);
+
+    div_live_audio_t bd = {0};
+    CHECK(div_live_audio_init(&bd, root, true, true) == DIV_OK, "BD live audio init");
+    CHECK(div_live_audio_bd_voice_count(&bd) == 1u, "BD Act1 Voice cue count == 1");
+    CHECK(div_live_audio_select_track(&bd, 0u) == DIV_OK, "BD select track 0");
+    CHECK(bd.music_track_index == 0u && bd.music_loaded, "BD track 0 loaded");
+    div_live_audio_tick(&bd, 800u);
+    CHECK(div_live_audio_select_track(&bd, 1u) == DIV_OK, "BD select track 1");
+    CHECK(bd.music_track_index == 1u, "BD track 1 active");
+    div_live_audio_tick(&bd, 800u);
+    CHECK(div_live_audio_select_track(&bd, 0u) == DIV_OK, "BD switch back to track 0");
+    CHECK(div_live_audio_select_track(&bd, 9u) == DIV_ERR_BOUNDS, "BD OOB track rejected");
+    CHECK(bd.music_track_index == 0u, "BD failed switch keeps active track");
+    div_live_audio_shutdown(&bd);
+
+    snprintf(p, sizeof(p), "%s/t0.wav", dir_mus); (void)remove(p);
+    snprintf(p, sizeof(p), "%s/t1.wav", dir_mus); (void)remove(p);
+    snprintf(p, sizeof(p), "%s/v1.wav", dir_v);   (void)remove(p);
+    (void)remove(dir_v); (void)remove(dir_a1); (void)remove(dir_acts);
+    (void)remove(dir_mus); (void)remove(dir_wav); (void)remove(root);
+}
+
 int main(void) {
     test_mpeg1_and_mp2();
     test_bink_codec_configs();
     test_spatial_audio_and_voice_cmp();
+    test_bd_track_switch_and_voice_scan();
     if (g_failures != 0) {
         fprintf(stderr, "test_l3_media_audio: %d failures\n", g_failures);
         return 1;

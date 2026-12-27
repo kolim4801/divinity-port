@@ -241,6 +241,9 @@ typedef struct {
     div_cmp_archive_t sound_archive;
     char sound_cmp_path[DIV_LIVE_AUDIO_PATH_CAP];
     bool sound_index_loaded;
+    char data_root[512];
+    bool is_bd;
+    uint32_t bd_voice_count;
     uint64_t frames_mixed;
     double rms_accum;
     uint64_t rms_samples;
@@ -256,6 +259,8 @@ void div_live_audio_update_spatial(div_live_audio_t *audio, int32_t tile_x, int3
 void div_live_audio_update_zone(div_live_audio_t *audio, const char *zone_name, int32_t tile_x, int32_t tile_y, bool in_combat);
 div_status_t div_live_audio_play_sound_cue(div_live_audio_t *audio, uint32_t cue_id, float gain);
 div_status_t div_live_audio_play_voice_cue(div_live_audio_t *audio, uint32_t voice_cue_id);
+div_status_t div_live_audio_select_track(div_live_audio_t *audio, uint32_t track_idx);
+uint32_t div_live_audio_bd_voice_count(const div_live_audio_t *audio);
 void div_live_audio_push_pcm_s16(div_live_audio_t *audio, const int16_t *pcm, size_t frames, uint32_t sample_rate, uint32_t channels);
 void div_live_audio_tick(div_live_audio_t *audio, uint32_t frames);
 void div_live_audio_set_muted(div_live_audio_t *audio, bool muted);

@@ -465,6 +465,8 @@ div_status_t div_live_audio_init(div_live_audio_t *a,const char *root,bool bd,bo
 #endif
     }
     if (root) {
+        snprintf(a->data_root, sizeof(a->data_root), "%s", root);
+        a->is_bd = bd;
         if (!bd) {
             load_dd_audio_meta(a, root);
             load_dd(a,root);
@@ -473,6 +475,34 @@ div_status_t div_live_audio_init(div_live_audio_t *a,const char *root,bool bd,bo
             if (!a->music_pcm) scan_assets(a,root,"Wav/music",true,&slot);
             if (resolve_path(path,root,"Wav/Ambience/Dungeon.ogg")) (void)load_asset(path,true,&a->ambient_pcm,&a->ambient_frames);
             scan_assets(a,root,"Wav/Steps",false,&slot); if (slot<4) scan_assets(a,root,"Wav/UserInterface2",false,&slot);
+            for (unsigned act = 1u; act <= 5u; ++act) {
+                char vrel[64], vdir[PATH_CAP];
+                snprintf(vrel, sizeof(vrel), "Acts/Act%u/Voice", act);
+                if (!resolve_path(vdir, root, vrel)) continue;
+#ifdef _WIN32
+                char pat[PATH_CAP];
+                if (snprintf(pat, sizeof(pat), "%s/*", vdir) < (int)sizeof(pat)) {
+                    WIN32_FIND_DATAA fe; HANDLE h = FindFirstFileA(pat, &fe);
+                    if (h != INVALID_HANDLE_VALUE) {
+                        do {
+                            if (has_ext(fe.cFileName, ".ogg") || has_ext(fe.cFileName, ".wav"))
+                                ++a->bd_voice_count;
+                        } while (FindNextFileA(h, &fe));
+                        FindClose(h);
+                    }
+                }
+#else
+                DIR *vd = opendir(vdir);
+                if (vd) {
+                    struct dirent *ve;
+                    while ((ve = readdir(vd)) != NULL) {
+                        if (has_ext(ve->d_name, ".ogg") || has_ext(ve->d_name, ".wav"))
+                            ++a->bd_voice_count;
+                    }
+                    closedir(vd);
+                }
+#endif
+            }
         }
     }
     a->music_loaded=a->music_pcm!=NULL; for (unsigned i=0;i<DIV_LIVE_AUDIO_MAX_SFX;i++) if (a->sfx_pcm[i]) a->sfx_loaded=true;
@@ -591,6 +621,91 @@ void div_live_audio_update_spatial(div_live_audio_t *a, int32_t tile_x, int32_t 
         a->active_reverb_preset = target;
     }
     update_music_crossfade(a, tile_x, in_combat);
+}
+
+static int cmp_track_names(const void *pa, const void *pb)
+{
+    return strcmp((const char *)pa, (const char *)pb);
+}
+
+uint32_t div_live_audio_bd_voice_count(const div_live_audio_t *a)
+{
+    return a ? a->bd_voice_count : 0u;
+}
+
+div_status_t div_live_audio_select_track(div_live_audio_t *a, uint32_t track_idx)
+{
+    if (!a || !a->initialized || !a->data_root[0]) return DIV_ERR_INVALID;
+    char chosen[PATH_CAP];
+    chosen[0] = '\0';
+    bool is_ogg = false;
+    if (!a->is_bd) {
+        if (a->music_table.count == 0u || track_idx >= a->music_table.count) return DIV_ERR_BOUNDS;
+        const char *fname = a->music_table.entries[track_idx].file;
+        if (!fname || !fname[0]) return DIV_ERR_INVALID;
+        char rel[512];
+        snprintf(rel, sizeof(rel), "sound/%.480s", fname);
+        if (!resolve_path(chosen, a->data_root, rel)) {
+            snprintf(rel, sizeof(rel), "music/%.480s", fname);
+            if (!resolve_path(chosen, a->data_root, rel)) return DIV_ERR_INVALID;
+        }
+        is_ogg = has_ext(chosen, ".ogg");
+    } else {
+        char mdir[PATH_CAP];
+        if (!resolve_path(mdir, a->data_root, "Wav/music")) return DIV_ERR_INVALID;
+        char names[64][256];
+        uint32_t ncount = 0u;
+#ifdef _WIN32
+        char pat[PATH_CAP];
+        if (snprintf(pat, sizeof(pat), "%s/*", mdir) < (int)sizeof(pat)) {
+            WIN32_FIND_DATAA fe; HANDLE h = FindFirstFileA(pat, &fe);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (ncount < 64u && strlen(fe.cFileName) < sizeof(names[0]) &&
+                        (has_ext(fe.cFileName, ".ogg") || has_ext(fe.cFileName, ".wav")))
+                        snprintf(names[ncount++], sizeof(names[0]), "%s", fe.cFileName);
+                } while (FindNextFileA(h, &fe));
+                FindClose(h);
+            }
+        }
+#else
+        DIR *md = opendir(mdir);
+        if (!md) return DIV_ERR_INVALID;
+        struct dirent *me;
+        while ((me = readdir(md)) != NULL) {
+            if (ncount < 64u && strlen(me->d_name) < sizeof(names[0]) &&
+                (has_ext(me->d_name, ".ogg") || has_ext(me->d_name, ".wav")))
+                snprintf(names[ncount++], sizeof(names[0]), "%s", me->d_name);
+        }
+        closedir(md);
+#endif
+        if (ncount == 0u || track_idx >= ncount) return DIV_ERR_BOUNDS;
+        qsort(names, ncount, sizeof(names[0]), cmp_track_names);
+        int written = snprintf(chosen, sizeof(chosen), "%s/%s", mdir, names[track_idx]);
+        if (written < 0 || (size_t)written >= sizeof(chosen)) return DIV_ERR_BOUNDS;
+        is_ogg = has_ext(chosen, ".ogg");
+    }
+
+    float *new_pcm = NULL;
+    uint32_t new_frames = 0u;
+    if (!load_asset(chosen, is_ogg, &new_pcm, &new_frames) || !new_pcm || !new_frames) {
+        free(new_pcm);
+        return DIV_ERR_INVALID;
+    }
+
+    /* Stop old music voice BEFORE freeing its PCM buffer (zero UAF). */
+    if (a->music_voice_id != 0u) {
+        (void)div_eax_dsp_stop_voice(&a->dsp, a->music_voice_id);
+        a->music_voice_id = 0u;
+    }
+    free(a->music_pcm);
+    a->music_pcm = new_pcm;
+    a->music_frames = new_frames;
+    a->music_loaded = true;
+    a->music_track_index = track_idx;
+    a->music_voice_id = play_voice(a, a->music_pcm, a->music_frames,
+                                   0.45f * a->music_vol * (1.0f - 0.35f * a->music_fade_t), true);
+    return DIV_OK;
 }
 
 div_status_t div_live_audio_play_voice_cue(div_live_audio_t *a, uint32_t voice_cue_id)
