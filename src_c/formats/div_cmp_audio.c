@@ -664,8 +664,54 @@ div_status_t div_bd_sav_parse_header(const uint8_t *buf, size_t len,
     }
     byte_reader_t reader = {buf, len, 0};
     div_bd_sav_header_t header = {0};
-    if (!take_u32(&reader, &header.entry_count) ||
-        !records_fit(&reader, header.entry_count, DIV_MAX_ARCHIVE_ENTRIES, 13)) {
+    if (!take_u32(&reader, &header.entry_count)) {
+        return DIV_ERR_BOUNDS;
+    }
+    if (header.entry_count > 0 && header.entry_count <= DIV_MAX_ARCHIVE_ENTRIES &&
+        (uint64_t)header.entry_count <= (len - 4u) / 264u) {
+        uint64_t payload_offset = 4u + (uint64_t)header.entry_count * 264u;
+        const uint8_t *name = buf + 12;
+        const uint8_t *end = memchr(name, '\0', 256);
+        bool valid_name = end != NULL && end != name;
+        if (read_u32_le(buf + 8) == payload_offset && valid_name) {
+            if (len - payload_offset > UINT32_MAX) {
+                return DIV_ERR_BOUNDS;
+            }
+            header.entries = alloc_records(header.entry_count, sizeof(*header.entries));
+            if (header.entries == NULL) {
+                return DIV_ERR_INTERNAL;
+            }
+            for (uint32_t i = 0; i < header.entry_count; ++i) {
+                const uint8_t *record = buf + 4u + (size_t)i * 264u;
+                div_sav_entry_t *entry = &header.entries[i];
+                name = record + 8;
+                end = memchr(name, '\0', 256);
+                if (end == NULL) {
+                    div_bd_sav_free(&header);
+                    return DIV_ERR_INVALID;
+                }
+                size_t name_len = (size_t)(end - name);
+                if (name_len >= sizeof(entry->name)) {
+                    name_len = sizeof(entry->name) - 1;
+                }
+                memcpy(entry->name, name, name_len);
+                entry->name[name_len] = '\0';
+                entry->size = read_u32_le(record);
+                entry->offset = read_u32_le(record + 4);
+                if (entry->offset < payload_offset || entry->offset > len ||
+                    entry->size > len - entry->offset) {
+                    div_bd_sav_free(&header);
+                    return DIV_ERR_BOUNDS;
+                }
+            }
+            header.payload_offset = (uint32_t)payload_offset;
+            header.payload_size = (uint32_t)(len - payload_offset);
+            header.first_entry_count = header.entry_count;
+            *out_header = header;
+            return DIV_OK;
+        }
+    }
+    if (!records_fit(&reader, header.entry_count, DIV_MAX_ARCHIVE_ENTRIES, 13)) {
         return DIV_ERR_BOUNDS;
     }
     if (header.entry_count != 0) {
