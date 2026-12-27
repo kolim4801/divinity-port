@@ -1,0 +1,312 @@
+#ifndef DIVINITY_AUDIO_H
+#define DIVINITY_AUDIO_H
+
+#include "divinity/abi.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DIV_AUDIO_MAX_VOICES 32u
+#define DIV_EAX_FDN_LINES 4u
+#define DIV_EAX_MAX_DELAY_SAMPLES 8192u
+#define DIV_EAX_EARLY_BUF_SAMPLES 2048u
+
+typedef enum {
+    DIV_EAX_CATACOMBS,
+    DIV_EAX_ALEROTH_HALL,
+    DIV_EAX_DWARVEN_HALLS,
+    DIV_EAX_FOREST_PLAINS,
+    DIV_EAX_DARK_FOREST,
+    DIV_EAX_TAVERN,
+    DIV_EAX_VERDISTIS_SEWERS,
+    DIV_EAX_IMP_CITADEL,
+    DIV_EAX_BATTLEFIELDS,
+    DIV_EAX_PRESET_COUNT = 9
+} div_eax_preset_t;
+
+typedef struct {
+    float decay_sec;
+    float early_reflection;
+    float hf_damping;
+    float wet_send;
+    float room_gain;
+    float pre_delay_ms;
+    float diffusion;
+} div_eax_params_t;
+
+typedef struct {
+    float pos[3];
+    float vel[3];
+    float forward[3];
+    float up[3];
+} div_audio_listener_t;
+
+typedef struct {
+    const float *pcm; /* Mono source frames borrowed for the voice lifetime. */
+    size_t frame_count;
+    uint32_t sample_rate;
+    uint32_t priority;
+    float gain;
+    float pitch;
+    float pos[3];
+    float vel[3];
+    float ref_dist;
+    float max_dist;
+    float rolloff;
+    uint16_t cue_id;
+    bool looping;
+} div_audio_voice_desc_t;
+
+typedef struct {
+    div_audio_voice_desc_t desc;
+    bool active;
+    uint32_t id;
+    double playback_pos;
+    float doppler;
+    float attenuation;
+    float occlusion_gain;
+    float occlusion_gain_target;
+    float occlusion_lpf_hz;
+    float occlusion_lpf_hz_target;
+    float occlusion_wet_send;
+    float occlusion_wet_send_target;
+    float lpf_state;
+    uint64_t last_ray_tick;
+} div_audio_voice_t;
+
+typedef struct {
+    uint32_t sample_rate;
+    div_eax_preset_t current_preset;
+    div_eax_preset_t target_preset;
+    div_eax_params_t blended_params;
+    div_eax_params_t crossfade_start_params;
+    size_t crossfade_total_frames;
+    size_t crossfade_pos_frames;
+    float fdn_delay[DIV_EAX_FDN_LINES][DIV_EAX_MAX_DELAY_SAMPLES];
+    float early_buffer[DIV_EAX_EARLY_BUF_SAMPLES];
+    size_t fdn_write_indices[DIV_EAX_FDN_LINES];
+    size_t early_write_index;
+    float damping_state[DIV_EAX_FDN_LINES];
+    float dc_input_state[DIV_EAX_FDN_LINES];
+    float dc_output_state[DIV_EAX_FDN_LINES];
+    div_audio_voice_t voices[DIV_AUDIO_MAX_VOICES];
+    uint32_t next_voice_id;
+    div_audio_listener_t listener;
+    float peak_out;
+    uint64_t clip_count;
+    uint64_t underrun_count;
+} div_eax_dsp_t;
+
+enum {
+    DIV_OCC_TILE_OPEN = 0,
+    DIV_OCC_TILE_WALL = 1,
+    DIV_OCC_TILE_DOOR = 2
+};
+
+typedef struct {
+    uint8_t kind;
+    uint8_t door_index;
+} div_occlusion_tile_t;
+
+typedef struct {
+    const div_occlusion_tile_t *tiles; /* Borrowed row-major array. */
+    uint32_t width;
+    uint32_t height;
+    float tile_size;
+    uint32_t door_open_mask;
+    uint32_t cache_version;
+    uint32_t max_rays_per_tick;
+} div_occlusion_map_t;
+
+typedef struct {
+    float gain;
+    float lpf_hz;
+    float wet_send;
+    uint32_t wall_hits;
+    uint32_t door_hits;
+    bool occluded;
+    bool valid;
+} div_occlusion_result_t;
+
+typedef struct {
+    uint32_t voice_id;
+    uint32_t map_version;
+    uint32_t listener_tile[2];
+    uint32_t voice_tile[2];
+    div_occlusion_result_t result;
+} div_occlusion_cache_entry_t;
+
+typedef struct {
+    div_occlusion_cache_entry_t entries[DIV_AUDIO_MAX_VOICES];
+    uint32_t door_mask_stamp;
+    uint64_t last_tick;
+    uint32_t rays_used_last_tick;
+} div_occlusion_cache_t;
+
+typedef struct {
+    bool library_loaded;
+    bool device_opened;
+    bool efx_available;
+    bool hrtf_available;
+    bool fallback_active;
+    uint32_t active_source_count;
+    char backend_name[64];
+} div_openal_status_t;
+
+typedef struct {
+    void *lib_handle;
+    void *device;
+    void *context;
+    void *aux_slot;
+    void *effect;
+    div_openal_status_t status;
+} div_openal_bridge_t;
+
+typedef enum {
+    DIV_MUSIC_MASTER_CLASSIC = 0,
+    DIV_MUSIC_MASTER_REMASTERED = 1
+} div_music_mastering_mode_t;
+
+typedef struct {
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t bits_per_sample;
+    size_t frame_count;
+    size_t data_offset;
+    size_t data_size;
+    const uint8_t *pcm_bytes;
+    bool is_valid;
+} div_wav_pcm_t;
+
+typedef struct {
+    uint32_t serial_number;
+    uint8_t version;
+    uint8_t channels;
+    uint32_t sample_rate;
+    bool is_vorbis;
+    bool is_valid;
+} div_ogg_info_t;
+
+typedef struct {
+    /* A null callback disables Vorbis decoding. Capacity is in stereo frames. */
+    div_status_t (*decode_i16_stereo)(const uint8_t *data, size_t data_size,
+                                      int16_t *out_pcm, size_t frame_capacity,
+                                      size_t *out_frames, uint32_t *out_sample_rate);
+} div_vorbis_hook_t;
+
+typedef struct {
+    uint16_t cue_id;
+    const char *pack_name;
+    const char *entry_name;
+} div_music_cue_entry_t;
+
+typedef struct {
+    const int16_t *pcm_stereo;
+    size_t frame_count;
+    size_t frame_pos;
+    uint32_t sample_rate;
+    uint16_t cue_id;
+    float gain;
+    bool active;
+    bool looping;
+} div_music_slot_t;
+
+typedef struct {
+    uint32_t sample_rate;
+    div_music_mastering_mode_t mastering;
+    uint32_t crossfade_ms;
+    div_music_slot_t current;
+    div_music_slot_t incoming;
+    size_t crossfade_total_frames;
+    size_t crossfade_pos_frames;
+    bool crossfading;
+    float master_gain;
+    uint64_t underrun_count;
+    float peak_out;
+    float eq_low_state[2];
+    float eq_high_state[2];
+    div_vorbis_hook_t vorbis_hook;
+} div_soundtrack_mixer_t;
+
+div_status_t div_eax_get_preset_params(div_eax_preset_t preset,
+                                       div_eax_params_t *out_params);
+const char *div_eax_preset_name(div_eax_preset_t preset);
+div_status_t div_eax_dsp_init(div_eax_dsp_t *dsp, uint32_t sample_rate,
+                              div_eax_preset_t preset);
+div_status_t div_eax_dsp_set_preset(div_eax_dsp_t *dsp, div_eax_preset_t preset,
+                                    uint32_t crossfade_ms);
+void div_eax_dsp_set_listener(div_eax_dsp_t *dsp,
+                              const div_audio_listener_t *listener);
+div_status_t div_eax_dsp_play_voice(div_eax_dsp_t *dsp,
+                                    const div_audio_voice_desc_t *desc,
+                                    uint32_t *out_voice_id);
+div_status_t div_eax_dsp_stop_voice(div_eax_dsp_t *dsp, uint32_t voice_id);
+div_status_t div_eax_dsp_set_voice_occlusion(div_eax_dsp_t *dsp, uint32_t voice_id,
+                                            const div_occlusion_result_t *result);
+float div_audio_soft_limit(float sample);
+float div_audio_doppler_factor(const div_audio_listener_t *listener,
+                                const float source_pos[3], const float source_vel[3]);
+/* Writes two interleaved samples per frame using only caller-owned storage. */
+void div_eax_dsp_mix_stereo(div_eax_dsp_t *dsp, float *out_stereo, size_t frame_count);
+
+div_status_t div_occlusion_map_init(div_occlusion_map_t *map,
+                                     const div_occlusion_tile_t *tiles,
+                                     uint32_t width, uint32_t height, float tile_size,
+                                     uint32_t max_rays_per_tick);
+void div_occlusion_set_door_mask(div_occlusion_map_t *map, uint32_t door_open_mask);
+void div_occlusion_cache_init(div_occlusion_cache_t *cache);
+/* Positions use map-plane world coordinates. */
+div_occlusion_result_t div_occlusion_raycast(const div_occlusion_map_t *map,
+                                              const float from[2], const float to[2]);
+void div_occlusion_update_voices(const div_occlusion_map_t *map,
+                                 div_occlusion_cache_t *cache, div_eax_dsp_t *dsp,
+                                 uint64_t tick);
+
+div_status_t div_openal_bridge_init(div_openal_bridge_t *bridge, bool request_hrtf);
+void div_openal_bridge_shutdown(div_openal_bridge_t *bridge);
+div_status_t div_openal_bridge_apply_eax(div_openal_bridge_t *bridge,
+                                         const div_eax_params_t *params);
+div_openal_status_t div_openal_bridge_get_status(const div_openal_bridge_t *bridge);
+
+/* The parsed PCM view borrows the input bytes. */
+div_status_t div_wav_parse_header(const uint8_t *data, size_t data_size,
+                                  div_wav_pcm_t *out_pcm);
+div_status_t div_wav_decode_i16_stereo(const div_wav_pcm_t *pcm,
+                                       int16_t *out_stereo, size_t frame_capacity,
+                                       size_t *out_frames);
+div_status_t div_ogg_verify_header(const uint8_t *data, size_t data_size,
+                                   div_ogg_info_t *out_info);
+const div_music_cue_entry_t *div_soundtrack_lookup_cue(div_campaign_id_t campaign,
+                                                       uint32_t act, uint16_t cue_id);
+div_status_t div_soundtrack_init(div_soundtrack_mixer_t *mixer, uint32_t sample_rate,
+                                 uint32_t crossfade_ms);
+void div_soundtrack_set_mastering(div_soundtrack_mixer_t *mixer,
+                                  div_music_mastering_mode_t mastering);
+void div_soundtrack_set_vorbis_hook(div_soundtrack_mixer_t *mixer,
+                                    div_vorbis_hook_t hook);
+/* Decode a WAV or hooked Vorbis cue at the mixer rate into caller-owned PCM.
+ * The buffer must remain available until its slot stops playing. */
+div_status_t div_soundtrack_start_cue(div_soundtrack_mixer_t *mixer, uint16_t cue_id,
+                                      const uint8_t *data, size_t data_size,
+                                      int16_t *pcm_stereo, size_t frame_capacity,
+                                      float gain, bool looping);
+div_status_t div_soundtrack_crossfade_to(div_soundtrack_mixer_t *mixer, uint16_t cue_id,
+                                         const uint8_t *data, size_t data_size,
+                                         int16_t *pcm_stereo, size_t frame_capacity,
+                                         float gain, bool looping);
+void div_soundtrack_render_i16_stereo(div_soundtrack_mixer_t *mixer,
+                                      int16_t *out_stereo, size_t frame_count);
+void div_soundtrack_render_f32_stereo(div_soundtrack_mixer_t *mixer,
+                                      float *out_stereo, size_t frame_count);
+uint64_t div_soundtrack_underruns(const div_soundtrack_mixer_t *mixer);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

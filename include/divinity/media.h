@@ -1,0 +1,157 @@
+#ifndef DIVINITY_MEDIA_H
+#define DIVINITY_MEDIA_H
+
+#include "divinity/abi.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DIV_BINK_MAX_AUDIO_TRACKS 16u
+#define DIV_BINK_MAX_FRAMES 1048576u
+#define DIV_BINK_QUEUE_CAP 32u
+#define DIV_BINK_AUD_FLAG_STEREO 0x2000u
+#define DIV_BINK_AUD_FLAG_DCT 0x1000u
+
+#define DIV_MPEG1_QUEUE_CAP 64u
+#define DIV_MPEG1_PACK_START 0x000001BAu
+#define DIV_MPEG1_SYS_HDR_START 0x000001BBu
+#define DIV_MPEG1_END_CODE 0x000001B9u
+
+typedef struct {
+    uint32_t max_in_buf;
+    uint16_t sample_rate;
+    uint16_t flags;
+    uint32_t track_id;
+    uint8_t channels;
+    bool uses_dct;
+    bool supported;
+} div_bink_audio_track_t;
+
+typedef struct {
+    char signature[4]; /* Four file bytes, including the BIKi or BIKf revision. */
+    char revision;
+    uint32_t file_size_field;
+    uint64_t total_file_size;
+    uint32_t frame_count;
+    uint32_t max_frame_size;
+    uint32_t frame_count_dup;
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    uint32_t video_flags;
+    uint32_t audio_track_count;
+    div_bink_audio_track_t audio_tracks[DIV_BINK_MAX_AUDIO_TRACKS];
+    size_t index_table_offset;
+    bool video_supported;
+} div_bink_header_t;
+
+typedef struct {
+    uint32_t offset;
+    uint32_t size;
+    bool is_keyframe;
+} div_bink_frame_entry_t;
+
+typedef struct {
+    uint32_t frame_index;
+    uint32_t offset;
+    uint32_t size;
+    uint64_t pts_us;
+    bool is_keyframe;
+    bool is_audio;
+    uint8_t audio_track_index;
+    bool skipped_unsupported;
+} div_bink_packet_t;
+
+typedef struct {
+    div_bink_packet_t packets[DIV_BINK_QUEUE_CAP];
+    size_t head;
+    size_t count;
+} div_bink_queue_t;
+
+typedef struct {
+    uint64_t audio_clock_us;
+    uint64_t video_pts_us;
+    int64_t video_minus_audio_us;
+} div_bink_av_sync_t;
+
+typedef struct {
+    div_bink_header_t header;
+    const uint8_t *data;
+    size_t data_size;
+    uint32_t next_frame_index;
+    div_bink_queue_t queue;
+    div_bink_av_sync_t sync;
+    uint32_t skipped_frames;
+} div_bink_stream_t;
+
+/* Stream data is borrowed. Packet and frame offsets are relative to its start. */
+div_status_t div_bink_open_memory(div_bink_stream_t *stream,
+                                  const uint8_t *data, size_t data_size);
+div_status_t div_bink_get_frame_entry(const div_bink_stream_t *stream,
+                                      uint32_t frame_index,
+                                      div_bink_frame_entry_t *out_entry);
+/* Return a borrowed view of the complete indexed frame. */
+div_status_t div_bink_read_frame(const div_bink_stream_t *stream, uint32_t frame_index,
+                                 const uint8_t **out_data, size_t *out_size);
+/* Set the cursor to the keyframe at or before frame_index and clear the queue. */
+div_status_t div_bink_seek_keyframe(div_bink_stream_t *stream, uint32_t frame_index);
+/* Enqueue all packets for one frame. A full queue leaves the cursor unchanged. */
+div_status_t div_bink_enqueue_next(div_bink_stream_t *stream);
+bool div_bink_dequeue_packet(div_bink_stream_t *stream, div_bink_packet_t *out_packet);
+void div_bink_update_av_sync(div_bink_stream_t *stream, uint64_t audio_clock_us,
+                             uint64_t video_pts_us);
+
+typedef enum {
+    DIV_MPEG1_STREAM_OTHER = 0,
+    DIV_MPEG1_STREAM_VIDEO,
+    DIV_MPEG1_STREAM_AUDIO
+} div_mpeg1_stream_kind_t;
+
+typedef struct {
+    div_mpeg1_stream_kind_t kind;
+    uint8_t stream_id;
+    size_t offset; /* Payload offset from the start of the input. */
+    size_t size;
+    uint64_t pts_90khz;
+    uint64_t dts_90khz;
+    bool has_pts;
+    bool has_dts;
+} div_mpeg1_packet_t;
+
+typedef struct {
+    div_mpeg1_packet_t packets[DIV_MPEG1_QUEUE_CAP];
+    size_t head;
+    size_t count;
+} div_mpeg1_queue_t;
+
+typedef struct {
+    const uint8_t *data;
+    size_t data_size;
+    size_t cursor;
+    div_mpeg1_queue_t video_queue;
+    div_mpeg1_queue_t audio_queue;
+    bool at_end;
+} div_mpeg1_demuxer_t;
+
+/* Input storage must remain available while the demuxer and its packets are used. */
+div_status_t div_mpeg1_init_memory(div_mpeg1_demuxer_t *demuxer,
+                                   const uint8_t *data, size_t data_size);
+/* Process one packet or header. On queue backpressure, drain and retry. */
+div_status_t div_mpeg1_step(div_mpeg1_demuxer_t *demuxer);
+/* Run until at_end, backpressure, or a parse error. */
+div_status_t div_mpeg1_demux_all(div_mpeg1_demuxer_t *demuxer);
+bool div_mpeg1_dequeue_video(div_mpeg1_demuxer_t *demuxer, div_mpeg1_packet_t *out_packet);
+bool div_mpeg1_dequeue_audio(div_mpeg1_demuxer_t *demuxer, div_mpeg1_packet_t *out_packet);
+bool div_mpeg1_cutscene_name_valid(const char *name);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
