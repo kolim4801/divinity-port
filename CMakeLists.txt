@@ -86,13 +86,18 @@ add_library(div_formats STATIC
     src_c/formats/div_tga_lzb.c
     src_c/formats/div_story000.c)
 add_library(div_audio STATIC
+    src_c/audio/div_live_audio.c
     src_c/audio/div_eax_dsp.c
     src_c/audio/div_occlusion.c
     src_c/audio/div_openal_bridge.c
     src_c/audio/div_soundtrack.c)
 add_library(div_media STATIC
     src_c/media/div_bink1.c
-    src_c/media/div_mpeg1.c)
+    src_c/media/div_mpeg1.c
+    src_c/media/div_mpeg1_video.c)
+if(UNIX)
+    target_link_libraries(div_media PUBLIC m)
+endif()
 add_library(div_platform STATIC src_c/platform/platform_sdl.c)
 if(DIV_HEADLESS_ONLY OR NOT DIV_ENABLE_SDL)
     target_compile_definitions(div_platform PRIVATE DIV_HEADLESS_ONLY=1)
@@ -119,6 +124,7 @@ foreach(lib IN ITEMS div_formats div_audio div_media div_platform div_render div
     target_include_directories(${lib} PUBLIC include)
 endforeach()
 target_link_libraries(div_render PUBLIC div_formats)
+target_link_libraries(div_audio PUBLIC div_formats)
 if(UNIX)
     target_link_libraries(div_audio PUBLIC m ${CMAKE_DL_LIBS})
 endif()
@@ -154,6 +160,7 @@ function(div_program name source)
     target_link_libraries(${name} PRIVATE div_common)
 endfunction()
 div_program(divinity-port src_c/app/main.c)
+target_sources(divinity-port PRIVATE src_c/app/div_play_loop.c src_c/app/div_story_runtime.c src_c/app/div_world_sim.c)
 target_link_libraries(divinity-port PRIVATE div_audio div_media div_render div_platform div_net div_ui div_editor)
 if(DIV_HEADLESS_ONLY OR NOT DIV_ENABLE_SDL)
     target_compile_definitions(divinity-port PRIVATE DIV_HEADLESS_ONLY=1)
@@ -179,6 +186,14 @@ add_test(NAME test_osiris_vm COMMAND test_osiris_vm)
 add_executable(test_audio_media tests/test_audio_media.c)
 target_link_libraries(test_audio_media PRIVATE div_audio div_media m ${CMAKE_DL_LIBS})
 add_test(NAME test_audio_media COMMAND test_audio_media)
+
+add_executable(test_gameplay_m2 tests/test_gameplay_m2.c src_c/app/div_story_runtime.c src_c/app/div_world_sim.c)
+target_include_directories(test_gameplay_m2 PRIVATE include src_c/app src_c/setup)
+target_link_libraries(test_gameplay_m2 PRIVATE div_formats div_media div_common)
+if(UNIX)
+    target_link_libraries(test_gameplay_m2 PRIVATE m)
+endif()
+add_test(NAME test_gameplay_m2 COMMAND test_gameplay_m2)
 
 add_executable(test_render_hd2d tests/test_render_hd2d.c)
 target_link_libraries(test_render_hd2d PRIVATE div_render div_platform m)

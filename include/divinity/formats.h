@@ -226,6 +226,13 @@ typedef struct div_world_scene {
     struct div_world_scene_state *state;
 } div_world_scene_t;
 
+typedef struct {
+    int64_t world_x, world_y, foot_sort_y;
+    uint32_t bank, sprite_id;
+    bool draw_ring;
+    uint32_t ring_rgb;
+} div_world_actor_overlay_t;
+
 /* Open initializes scene, including on failure. Close before reopening.
  * save_dir may be NULL. Calls on the same scene must be serialized. */
 div_status_t div_world_scene_open(div_world_scene_t *scene, const char *data_dir,
@@ -234,7 +241,7 @@ void div_world_scene_close(div_world_scene_t *scene);
 /* Borrowed until eviction from the twelve-sector LRU or scene close. */
 const div_world_sector_t *div_world_scene_get_sector(div_world_scene_t *scene,
                                                       uint32_t sx, uint32_t sy);
-/* Borrowed until eviction or close. Banks 0, 2, 3, 8, 10 and 12 are supported. */
+/* Borrowed until eviction or close. Banks 0, 1, 2, 3, 8 and 12 are supported. */
 const div_sprite_rgba_t *div_world_scene_sprite(div_world_scene_t *scene,
                                                  uint32_t bank_idx, uint32_t sprite_id);
 bool div_world_scene_find_densest_sector(div_world_scene_t *scene, uint32_t *out_sx,
@@ -248,9 +255,27 @@ div_status_t div_world_scene_render(div_world_scene_t *scene, uint8_t *fb_rgba,
                                      int32_t cam_tx, int32_t cam_ty,
                                      bool hd2d, bool draw_hud, bool is_bd);
 
+div_status_t div_world_scene_render_px(div_world_scene_t *scene, uint8_t *fb_rgba,
+                                       uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                                       int64_t cam_x, int64_t cam_y,
+                                       bool hd2d, bool draw_hud, bool is_bd,
+                                       const div_world_actor_overlay_t *actors, size_t actor_count);
+bool div_world_scene_is_walkable(div_world_scene_t *scene, int64_t world_x,
+                                 int64_t world_y, bool is_bd);
+bool div_world_scene_is_indoor_tile(div_world_scene_t *scene, int64_t wx, int64_t wy);
+void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb,
+                                        uint32_t w, uint32_t h, size_t stride,
+                                        int64_t cam_x, int64_t cam_y, float roof_alpha);
+void div_world_scene_find_default_spawn(div_world_scene_t *scene, bool is_bd,
+                                       int64_t *out_wx, int64_t *out_wy);
+
 void div_world_scene_render_hud(div_world_scene_t *scene, uint8_t *fb_rgba,
                                 uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
                                 bool is_bd, int32_t cam_ty);
+void div_world_scene_render_hud_vitals(div_world_scene_t *scene, uint8_t *fb,
+                                       uint32_t w, uint32_t h, size_t stride,
+                                       bool bd, int32_t cam_ty, float hp_ratio,
+                                       float mp_ratio, float xp_ratio);
 
 typedef struct {
     uint32_t offset, size, flags, reserved;

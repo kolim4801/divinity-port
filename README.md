@@ -1,22 +1,31 @@
-# Divinity Port v1.1.0
+# Divinity Port v1.2.0
 
-Divinity Port v1.1.0 is the stable public release of a unified native port for
+Divinity Port v1.2.0 is the stable public release of a unified native port for
 *Divine Divinity* (DD1 v2.0.0.21) and *Beyond Divinity* (BD v1.4.9). It includes
 an isolated Museum Mode for *The Lady, The Mage, and The Knight* (LMK).
 
 [Website](https://goodoldgames.dev/en/page/divinity) ·
 [Public Source Code](https://github.com/kolim4801/divinity-port) ·
-[Releases (v1.0.0)](https://github.com/kolim4801/divinity-port/releases/tag/v1.0.0)
+[Releases (v1.2.0)](https://github.com/kolim4801/divinity-port/releases/tag/v1.2.0)
 
-## v1.1.0
+## v1.2.0
 
-Authentic GOG asset rendering supports LZO1X-compressed `CPackedi/b.*c` banks
-0, 2, 3, 8, and 12; 1024×512 row-major `world.x0` with object sprite IDs
-`(w1>>10)&0x3FFF`; and bilinear 513×1025 `shroud.x0`. Authentic Bank 8/3
-HUDs and Granny2 v6 `.GR2` meshes with BGR565 textures use software Z-buffered
-character compositing. Select assets and viewpoint with `--data-dir`,
-`--save-dir`, and `--camera TX,TY`. The project remains 100% clean-room,
-GPL-3.0-or-later, with zero bundled game assets.
+The complete playable clean-room engine includes:
+
+- An interactive 60 Hz SDL2/SDL3 windowed loop with WASD and 8-directional
+  A* click-to-move, combat, spells, pyramids, barrelmancy, tactical pause,
+  smooth indoor/outdoor roof fade, and `DIVS1` binary save/load via
+  `--save-file`. Branching NPC dialogs and quests use real `story.000`,
+  `text.cmp`, `.qst`, and `.dlg` data and the Ada Osiris VM.
+- Pixel-accurate sprite drawing and sorting, layer-0 floor decals, BD Act 2
+  colossal temple gate culling, aligned Bank 8 HUD bars and button slots,
+  clamped De Boor B-spline Granny2 `.GR2` skeletal animation and cast shadows,
+  and clean bitmap font glyphs.
+- Live PCM WAV and `libvorbisfile` OGG streaming audio with OpenAL/EAX 3.0.
+- A zero-FFmpeg ISO/IEC 11172-2 MPEG-1 cutscene decoder:
+  `--decode-cutscene INPUT.mpg OUTPUT.png`.
+- Exact 4-way SHA-256 parity across `linux-x86_64`, `linux-aarch64` (VIM1S),
+  `win64` (SDL3), and `macos-arm64` (Cocoa SDL2).
 
 ## Features
 
@@ -56,10 +65,8 @@ emulator.
 
 - **Win64** — Set `-DDIV_WIN64_SDL3_ROOT=...` when configuring to override the
   target SDL3 prefix. The default comes from the `DIV_WIN64_SDL3_ROOT` environment
-  variable, then `$WIN64_DEPS/SDL3-3.4.22/x86_64-w64-mingw32` if `WIN64_DEPS` is
-  set, or `/usr/x86_64-w64-mingw32`.
+  variable, followed by the configured Win64 dependencies.
 - **macOS arm64** — Set `GNAT_ROOT` to a GNAT installation containing `bin/gcc`.
-  The build also checks `$HOME/tools/gnat-arm64/gnat`.
 - **Optional real-data verification** — Use `divinity-port --campaign dd1|bd|lmk
   --verify-real-data DIR` with an extracted game directory, or
   `divinity-port --verify-extras DIR` for GOG extras. For live test probes, set

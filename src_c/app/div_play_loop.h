@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef DIV_PLAY_LOOP_H
+#define DIV_PLAY_LOOP_H
+
+#include "divinity/abi.h"
+#include "divinity/borders.h"
+#include "divinity/formats.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    div_campaign_id_t campaign;
+    const char *data_dir;
+    const char *save_dir;
+    const char *save_file;
+    uint32_t width;
+    uint32_t height;
+    uint32_t rules;
+    uint32_t pan_speed_pct;
+    uint32_t max_frames;
+    int32_t start_cam_tx;
+    int32_t start_cam_ty;
+    bool has_cam;
+    bool hd2d;
+    bool headless;
+    div_aspect_mode_t aspect;
+    div_border_mode_t borders;
+} div_play_config_t;
+
+int div_play_run_interactive(const div_play_config_t *cfg);
+
+/* Helper shared by screenshot mode in main.c to get authentic DD1 bank-1 hero + NPC overlays. */
+size_t div_play_dd1_showcase_actors(int64_t hero_wx, int64_t hero_wy,
+                                    div_world_actor_overlay_t *out_actors,
+                                    size_t max_actors);
+#endif

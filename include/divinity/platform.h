@@ -4,6 +4,7 @@
 #include "divinity/abi.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -41,6 +42,7 @@ typedef struct {
     bool allow_hidpi;
     bool prefer_gles2;
     div_gl_profile_t gl_profile;
+    bool headless;
 } div_platform_config_t;
 
 typedef uint32_t div_event_kind_t;
@@ -83,7 +85,10 @@ enum {
     DIV_KEY_RIGHT,
     DIV_KEY_F10,
     DIV_KEY_F11,
-    DIV_KEY_F12
+    DIV_KEY_F12,
+    DIV_KEY_I, DIV_KEY_J, DIV_KEY_M, DIV_KEY_C, DIV_KEY_TAB,
+    DIV_KEY_F5, DIV_KEY_F9, DIV_KEY_1, DIV_KEY_2, DIV_KEY_3,
+    DIV_KEY_4, DIV_KEY_5, DIV_KEY_6, DIV_KEY_PLUS, DIV_KEY_MINUS
 };
 
 typedef struct {
@@ -128,6 +133,10 @@ typedef struct {
     div_gamepad_state_t gamepads[4];
     void *window_handle;
     void *gl_context_handle;
+    void *renderer_handle;
+    void *texture_handle;
+    uint32_t texture_w;
+    uint32_t texture_h;
     bool initialized;
 } div_platform_t;
 
@@ -138,6 +147,9 @@ div_status_t div_platform_init(div_platform_t *platform,
 void div_platform_shutdown(div_platform_t *platform);
 bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out_event);
 void div_platform_swap_buffers(div_platform_t *platform);
+div_status_t div_platform_present_rgba(div_platform_t *platform, const uint8_t *rgba,
+                                       uint32_t width, uint32_t height, size_t stride_bytes);
+void div_platform_sleep_ms(uint32_t ms);
 /* Clamp scale to [1, 2]. */
 void div_platform_set_dpi_scale(div_platform_t *platform, float scale);
 /* Return the connected gamepad with this instance ID, or NULL. */

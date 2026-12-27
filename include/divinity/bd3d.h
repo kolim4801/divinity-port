@@ -123,11 +123,24 @@ typedef struct {
     uint32_t bone_count;
     div_bd_batch_t *batches;
     uint32_t batch_count;
+    char (*bone_binding_names)[64];
+    uint32_t bone_binding_count;
     float foot_y_min;
     float radius;
     div_bd_vec3_t bounds_min;
     div_bd_vec3_t bounds_max;
 } div_bd_mesh_t;
+
+typedef struct {
+    char name[64];
+    int32_t parent_index;
+    float pos[3], ori[4], scale_shear[9];
+    div_bd_mat4_t inv_world;
+} div_bd_gr2_bone_t;
+typedef struct { div_bd_gr2_bone_t *bones; uint32_t bone_count; } div_bd_gr2_skeleton_t;
+typedef struct { uint32_t degree, knot_count, control_count; float *knots, *controls; } div_bd_gr2_curve_t;
+typedef struct { char name[64]; div_bd_gr2_curve_t pos, ori, scale_shear; } div_bd_gr2_track_t;
+typedef struct { float duration, time_step; div_bd_gr2_track_t *tracks; uint32_t track_count; } div_bd_gr2_anim_t;
 
 typedef struct {
     uint32_t width;
@@ -265,6 +278,23 @@ div_status_t div_bd_gr2_load_texture_file(const char *path, uint32_t texture_ind
    Release its owned arrays with div_bd_gr2_free_mesh(). */
 div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name,
                                        div_bd_mesh_t *out_mesh);
+
+div_status_t div_bd_gr2_load_skeleton_file(const char *path, div_bd_gr2_skeleton_t *out_skel);
+void div_bd_gr2_free_skeleton(div_bd_gr2_skeleton_t *skel);
+div_status_t div_bd_gr2_load_anim_file(const char *path, div_bd_gr2_anim_t *out_anim);
+void div_bd_gr2_free_anim(div_bd_gr2_anim_t *anim);
+div_status_t div_bd_gr2_eval_anim(const div_bd_gr2_skeleton_t *skel, const div_bd_gr2_anim_t *anim,
+                                  float time_sec, div_bd_mat4_t *out_world_mats, div_bd_mat4_t *out_skin_mats);
+div_status_t div_bd_gr2_skin_mesh(const div_bd_mesh_t *src_mesh, const div_bd_gr2_skeleton_t *skel,
+                                  const div_bd_mat4_t *world_mats, const div_bd_mat4_t *skin_mats,
+                                  div_bd_mesh_t *out_skinned_mesh);
+void div_bd_blit_mesh_shadow(uint8_t *fb_rgba, uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                             uint8_t *shadow_mask, const div_bd_mesh_t *mesh, const div_bd_mesh_blit_t *params);
+div_status_t div_bd_render_real_actor(const char *data_dir, uint8_t *fb_rgba,
+                                      uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                                      float foot_x, float foot_y, float scale, float yaw_rad,
+                                      const char *anim_rel_path, float anim_time,
+                                      bool is_dk, uint32_t ring_rgb, bool hd2d);
 
 /* Partition an unbatched mesh in triangle order and remap vertex bone indices
    to their batch palette. */

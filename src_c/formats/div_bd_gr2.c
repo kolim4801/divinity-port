@@ -362,6 +362,7 @@ void div_bd_gr2_free_mesh(div_bd_mesh_t *mesh)
     free(mesh->indices);
     free(mesh->bones);
     free(mesh->batches);
+    free(mesh->bone_binding_names);
     *mesh = (div_bd_mesh_t){0};
 }
 

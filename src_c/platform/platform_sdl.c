@@ -1,5 +1,4 @@
-#if (defined(DIV_HEADLESS_ONLY) || (defined(DIV_SDL_MAJOR) && DIV_SDL_MAJOR == 2)) && \
-    !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -18,18 +17,11 @@
 #endif
 #endif
 
-#ifdef DIV_HEADLESS_ONLY
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <errno.h>
 #include <time.h>
-#endif
-#elif DIV_SDL_MAJOR == 2 && !SDL_VERSION_ATLEAST(2, 0, 18)
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <time.h>
-#endif
 #endif
 
 #ifndef DIV_HEADLESS_ONLY
@@ -86,7 +78,6 @@ const div_gamepad_state_t *div_platform_get_gamepad(const div_platform_t *platfo
     return slot < DIV_PAD_COUNT ? &platform->gamepads[slot] : NULL;
 }
 
-#ifdef DIV_HEADLESS_ONLY
 #define DIV_QUEUE_CAPACITY 64u
 
 /* Headless instances own their queue through the otherwise unused window handle. */
@@ -100,7 +91,7 @@ typedef struct div_event_queue {
 
 static div_event_queue_t *g_headless_queues = NULL;
 
-static bool next_event(div_platform_t *platform, div_platform_event_t *event)
+static bool next_headless_event(div_platform_t *platform, div_platform_event_t *event)
 {
     div_event_queue_t *queue = platform->window_handle;
     if (!queue || !queue->count) return false;
@@ -109,9 +100,10 @@ static bool next_event(div_platform_t *platform, div_platform_event_t *event)
     --queue->count;
     return true;
 }
-#else
+#ifndef DIV_HEADLESS_ONLY
 
 static bool g_sdl_active = false;
+static const div_platform_t *g_sdl_owner = NULL;
 static bool g_pad_rescan_needed = false;
 
 #if DIV_SDL_MAJOR == 3
@@ -195,6 +187,7 @@ static div_status_t start_sdl(div_platform_t *platform, const div_platform_confi
     Uint32 flags = config->allow_hidpi ? SDL_WINDOW_ALLOW_HIGHDPI : 0;
 #endif
     g_sdl_subsystems_started = true;
+    flags |= SDL_WINDOW_RESIZABLE;
     if (config->fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
     if (platform->gl_profile != DIV_GL_NONE) {
         bool es = platform->gl_profile == DIV_GL_ES2;
@@ -217,6 +210,18 @@ static div_status_t start_sdl(div_platform_t *platform, const div_platform_confi
         platform->gl_context_handle = SDL_GL_CreateContext(platform->window_handle);
         if (!platform->gl_context_handle) return DIV_ERR_UNSUPPORTED;
         SDL_GL_SetSwapInterval(config->vsync ? 1 : 0);
+    } else {
+#if DIV_SDL_MAJOR == 3
+        platform->renderer_handle = SDL_CreateRenderer(platform->window_handle, NULL);
+        if (!platform->renderer_handle)
+            platform->renderer_handle = SDL_CreateRenderer(platform->window_handle, "software");
+#else
+        platform->renderer_handle = SDL_CreateRenderer(platform->window_handle, -1,
+                                                       SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (!platform->renderer_handle)
+            platform->renderer_handle = SDL_CreateRenderer(platform->window_handle, -1, SDL_RENDERER_SOFTWARE);
+#endif
+        if (!platform->renderer_handle) return DIV_ERR_INTERNAL;
     }
     refresh_size(platform);
 #if DIV_SDL_MAJOR == 3
@@ -251,6 +256,21 @@ static div_key_code_t map_key(SDL_Scancode code)
     case SDL_SCANCODE_A: return DIV_KEY_A;
     case SDL_SCANCODE_S: return DIV_KEY_S;
     case SDL_SCANCODE_D: return DIV_KEY_D;
+    case SDL_SCANCODE_I: return DIV_KEY_I;
+    case SDL_SCANCODE_J: return DIV_KEY_J;
+    case SDL_SCANCODE_M: return DIV_KEY_M;
+    case SDL_SCANCODE_C: return DIV_KEY_C;
+    case SDL_SCANCODE_TAB: return DIV_KEY_TAB;
+    case SDL_SCANCODE_F5: return DIV_KEY_F5;
+    case SDL_SCANCODE_F9: return DIV_KEY_F9;
+    case SDL_SCANCODE_1: return DIV_KEY_1;
+    case SDL_SCANCODE_2: return DIV_KEY_2;
+    case SDL_SCANCODE_3: return DIV_KEY_3;
+    case SDL_SCANCODE_4: return DIV_KEY_4;
+    case SDL_SCANCODE_5: return DIV_KEY_5;
+    case SDL_SCANCODE_6: return DIV_KEY_6;
+    case SDL_SCANCODE_EQUALS: case SDL_SCANCODE_KP_PLUS: return DIV_KEY_PLUS;
+    case SDL_SCANCODE_MINUS: case SDL_SCANCODE_KP_MINUS: return DIV_KEY_MINUS;
     case SDL_SCANCODE_UP: return DIV_KEY_UP;
     case SDL_SCANCODE_DOWN: return DIV_KEY_DOWN;
     case SDL_SCANCODE_LEFT: return DIV_KEY_LEFT;
@@ -507,14 +527,15 @@ div_status_t div_platform_init(div_platform_t *platform, const div_platform_conf
 {
     if (!platform || !config || !config->width || !config->height ||
         config->gl_profile > DIV_GL_DESKTOP_30) return DIV_ERR_INVALID;
-#ifdef DIV_HEADLESS_ONLY
     for (div_event_queue_t *node = g_headless_queues; node; node = node->next) {
         if (node->owner == platform) return DIV_ERR_INVALID;
     }
-#endif
 #ifndef DIV_HEADLESS_ONLY
-    if (config->width > INT_MAX || config->height > INT_MAX) return DIV_ERR_BOUNDS;
-    if (g_sdl_active) return DIV_ERR_UNSUPPORTED;
+    if (g_sdl_active && g_sdl_owner == platform) return DIV_ERR_INVALID;
+    if (!config->headless) {
+        if (config->width > INT_MAX || config->height > INT_MAX) return DIV_ERR_BOUNDS;
+        if (g_sdl_active) return DIV_ERR_UNSUPPORTED;
+    }
 #endif
     *platform = (div_platform_t){
         .width = config->width,
@@ -523,26 +544,42 @@ div_status_t div_platform_init(div_platform_t *platform, const div_platform_conf
     };
     div_platform_set_dpi_scale(platform, 1.0f);
 #ifdef DIV_HEADLESS_ONLY
-    platform->backend = DIV_PLATFORM_HEADLESS;
-    platform->gl_profile = DIV_GL_NONE;
-    platform->window_handle = calloc(1, sizeof(div_event_queue_t));
-    if (!platform->window_handle) return DIV_ERR_INTERNAL;
-    div_event_queue_t *queue = platform->window_handle;
-    queue->owner = platform;
-    queue->next = g_headless_queues;
-    g_headless_queues = queue;
+    if (true) {
 #else
-    div_status_t status = start_sdl(platform, config);
-    if (status != DIV_OK) {
-        if (platform->window_handle) SDL_DestroyWindow(platform->window_handle);
-        if (g_sdl_subsystems_started) {
-            SDL_QuitSubSystem(DIV_SDL_SUBSYSTEMS);
-            g_sdl_subsystems_started = false;
-        }
-        *platform = (div_platform_t){0};
-        return status;
+    if (config->headless) {
+#endif
+        platform->backend = DIV_PLATFORM_HEADLESS;
+        platform->gl_profile = DIV_GL_NONE;
+        platform->window_handle = calloc(1, sizeof(div_event_queue_t));
+        if (!platform->window_handle) return DIV_ERR_INTERNAL;
+        div_event_queue_t *queue = platform->window_handle;
+        queue->owner = platform;
+        queue->next = g_headless_queues;
+        g_headless_queues = queue;
     }
-    g_sdl_active = true;
+#ifndef DIV_HEADLESS_ONLY
+    else {
+        div_status_t status = start_sdl(platform, config);
+        if (status != DIV_OK) {
+            if (platform->renderer_handle) SDL_DestroyRenderer(platform->renderer_handle);
+            if (platform->gl_context_handle) {
+#if DIV_SDL_MAJOR == 3
+                SDL_GL_DestroyContext(platform->gl_context_handle);
+#else
+                SDL_GL_DeleteContext(platform->gl_context_handle);
+#endif
+            }
+            if (platform->window_handle) SDL_DestroyWindow(platform->window_handle);
+            if (g_sdl_subsystems_started) {
+                SDL_QuitSubSystem(DIV_SDL_SUBSYSTEMS);
+                g_sdl_subsystems_started = false;
+            }
+            *platform = (div_platform_t){0};
+            return status;
+        }
+        g_sdl_active = true;
+        g_sdl_owner = platform;
+    }
 #endif
     platform->initialized = true;
     return DIV_OK;
@@ -551,34 +588,40 @@ div_status_t div_platform_init(div_platform_t *platform, const div_platform_conf
 void div_platform_shutdown(div_platform_t *platform)
 {
     if (!platform || !platform->initialized) return;
-#ifdef DIV_HEADLESS_ONLY
-    div_event_queue_t **link = &g_headless_queues;
-    while (*link) {
-        div_event_queue_t *node = *link;
-        if (node->owner == platform && node == platform->window_handle) {
-            *link = node->next;
-            free(node);
-            break;
+    if (platform->backend == DIV_PLATFORM_HEADLESS) {
+        div_event_queue_t **link = &g_headless_queues;
+        while (*link) {
+            div_event_queue_t *node = *link;
+            if (node->owner == platform && node == platform->window_handle) {
+                *link = node->next;
+                free(node);
+                break;
+            }
+            link = &node->next;
         }
-        link = &node->next;
     }
-#else
-    for (size_t i = 0; i < DIV_PAD_COUNT; ++i) {
-        if (platform->gamepads[i].connected) close_pad(platform->gamepads[i].instance_id);
-    }
-    if (platform->gl_context_handle) {
+#ifndef DIV_HEADLESS_ONLY
+    else {
+        for (size_t i = 0; i < DIV_PAD_COUNT; ++i) {
+            if (platform->gamepads[i].connected) close_pad(platform->gamepads[i].instance_id);
+        }
+        if (platform->gl_context_handle) {
 #if DIV_SDL_MAJOR == 3
-        SDL_GL_DestroyContext(platform->gl_context_handle);
+            SDL_GL_DestroyContext(platform->gl_context_handle);
 #else
-        SDL_GL_DeleteContext(platform->gl_context_handle);
+            SDL_GL_DeleteContext(platform->gl_context_handle);
 #endif
-    }
-    SDL_DestroyWindow(platform->window_handle);
-    g_sdl_active = false;
-    g_pad_rescan_needed = false;
-    if (g_sdl_subsystems_started) {
-        SDL_QuitSubSystem(DIV_SDL_SUBSYSTEMS);
-        g_sdl_subsystems_started = false;
+        }
+        if (platform->texture_handle) SDL_DestroyTexture(platform->texture_handle);
+        if (platform->renderer_handle) SDL_DestroyRenderer(platform->renderer_handle);
+        SDL_DestroyWindow(platform->window_handle);
+        g_sdl_active = false;
+        g_sdl_owner = NULL;
+        g_pad_rescan_needed = false;
+        if (g_sdl_subsystems_started) {
+            SDL_QuitSubSystem(DIV_SDL_SUBSYSTEMS);
+            g_sdl_subsystems_started = false;
+        }
     }
 #endif
     *platform = (div_platform_t){0};
@@ -588,7 +631,7 @@ div_status_t div_platform_inject_event(div_platform_t *platform,
                                        const div_platform_event_t *event)
 {
     if (!platform || !platform->initialized || !event) return DIV_ERR_INVALID;
-#ifdef DIV_HEADLESS_ONLY
+    if (platform->backend != DIV_PLATFORM_HEADLESS) return DIV_ERR_UNSUPPORTED;
     div_event_queue_t *queue = platform->window_handle;
     if (!queue) return DIV_ERR_INVALID;
     if (queue->count == DIV_QUEUE_CAPACITY) return DIV_ERR_BOUNDS;
@@ -596,9 +639,6 @@ div_status_t div_platform_inject_event(div_platform_t *platform,
     queue->events[tail] = *event;
     ++queue->count;
     return DIV_OK;
-#else
-    return DIV_ERR_UNSUPPORTED;
-#endif
 }
 
 static bool update_pad(div_platform_t *platform, div_platform_event_t *event)
@@ -614,7 +654,7 @@ static bool update_pad(div_platform_t *platform, div_platform_event_t *event)
         div_gamepad_state_t *pad = &platform->gamepads[slot];
         *pad = (div_gamepad_state_t){.connected = true, .instance_id = id};
 #ifndef DIV_HEADLESS_ONLY
-        div_sdl_pad_t *handle = DIV_PAD_LOOKUP((SDL_JoystickID)id);
+        div_sdl_pad_t *handle = platform->backend == DIV_PLATFORM_HEADLESS ? NULL : DIV_PAD_LOOKUP((SDL_JoystickID)id);
         const char *name = handle ? DIV_PAD_NAME(handle) : NULL;
         if (name) SDL_strlcpy(pad->name, name, sizeof(pad->name));
 #endif
@@ -625,7 +665,7 @@ static bool update_pad(div_platform_t *platform, div_platform_event_t *event)
     div_gamepad_state_t *pad = &platform->gamepads[slot];
     if (event->kind == DIV_EVENT_GAMEPAD_REMOVED) {
 #ifndef DIV_HEADLESS_ONLY
-        close_pad(id);
+        if (platform->backend != DIV_PLATFORM_HEADLESS) close_pad(id);
 #endif
         *pad = (div_gamepad_state_t){0};
         --platform->active_gamepad_count;
@@ -652,7 +692,13 @@ bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out
 {
     if (!platform || !platform->initialized || !out_event) return false;
     *out_event = (div_platform_event_t){0};
-    while (next_event(platform, out_event)) {
+    while (platform->backend == DIV_PLATFORM_HEADLESS ? next_headless_event(platform, out_event)
+#ifndef DIV_HEADLESS_ONLY
+           : next_event(platform, out_event)
+#else
+           : false
+#endif
+    ) {
 
     div_event_kind_t action = out_event->kind;
     if (action == DIV_EVENT_KEY_DOWN && !out_event->key_repeat) {
@@ -687,13 +733,13 @@ bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out
         }
         if (action != DIV_EVENT_GAMEPAD_ADDED) update_pad(platform, out_event);
         break;
-#ifdef DIV_HEADLESS_ONLY
     case DIV_EVENT_WINDOW_RESIZED:
-        platform->width = out_event->width;
-        platform->height = out_event->height;
-        div_platform_set_dpi_scale(platform, platform->dpi_scale);
+        if (platform->backend == DIV_PLATFORM_HEADLESS) {
+            platform->width = out_event->width;
+            platform->height = out_event->height;
+            div_platform_set_dpi_scale(platform, platform->dpi_scale);
+        }
         break;
-#endif
     default:
         break;
     }
@@ -705,10 +751,72 @@ bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out
 void div_platform_swap_buffers(div_platform_t *platform)
 {
 #ifndef DIV_HEADLESS_ONLY
-    if (platform && platform->initialized && platform->window_handle && platform->gl_context_handle)
+    if (platform && platform->initialized && platform->backend != DIV_PLATFORM_HEADLESS &&
+        platform->window_handle && platform->gl_context_handle)
         SDL_GL_SwapWindow(platform->window_handle);
 #else
     (void)platform;
+#endif
+}
+
+div_status_t div_platform_present_rgba(div_platform_t *platform, const uint8_t *rgba,
+                                       uint32_t width, uint32_t height, size_t stride_bytes)
+{
+    if (!platform || !platform->initialized) return DIV_ERR_INVALID;
+    if (platform->backend == DIV_PLATFORM_HEADLESS) return DIV_OK;
+    if (!rgba || !width || !height || width > INT_MAX || height > INT_MAX ||
+#if SIZE_MAX <= UINT32_MAX
+        width > SIZE_MAX / 4 ||
+#endif
+        stride_bytes < (size_t)width * 4 ||
+        stride_bytes > INT_MAX || (size_t)(height - 1) > (SIZE_MAX - (size_t)width * 4) / stride_bytes)
+        return DIV_ERR_INVALID;
+#ifndef DIV_HEADLESS_ONLY
+    SDL_Renderer *renderer = platform->renderer_handle;
+    if (!renderer) return DIV_ERR_UNSUPPORTED;
+    if (!platform->texture_handle || platform->texture_w != width || platform->texture_h != height) {
+        if (platform->texture_handle) SDL_DestroyTexture(platform->texture_handle);
+        platform->texture_handle = NULL;
+        platform->texture_w = 0;
+        platform->texture_h = 0;
+#ifndef SDL_PIXELFORMAT_RGBA32
+#define SDL_PIXELFORMAT_RGBA32 SDL_PIXELFORMAT_ABGR8888
+#endif
+        platform->texture_handle = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                                      SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
+        if (!platform->texture_handle) return DIV_ERR_INTERNAL;
+        platform->texture_w = width;
+        platform->texture_h = height;
+    }
+#if DIV_SDL_MAJOR == 3
+    if (!SDL_UpdateTexture(platform->texture_handle, NULL, rgba, (int)stride_bytes) ||
+        !SDL_RenderClear(renderer) || !SDL_RenderTexture(renderer, platform->texture_handle, NULL, NULL) ||
+        !SDL_RenderPresent(renderer)) return DIV_ERR_INTERNAL;
+#else
+    if (SDL_UpdateTexture(platform->texture_handle, NULL, rgba, (int)stride_bytes) != 0 ||
+        SDL_RenderClear(renderer) != 0 || SDL_RenderCopy(renderer, platform->texture_handle, NULL, NULL) != 0)
+        return DIV_ERR_INTERNAL;
+    SDL_RenderPresent(renderer);
+#endif
+    return DIV_OK;
+#else
+    return DIV_ERR_UNSUPPORTED;
+#endif
+}
+
+void div_platform_sleep_ms(uint32_t ms)
+{
+#ifndef DIV_HEADLESS_ONLY
+    if (g_sdl_active) {
+        SDL_Delay(ms);
+        return;
+    }
+#endif
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    struct timespec remaining = {(time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L};
+    while (nanosleep(&remaining, &remaining) != 0 && errno == EINTR) {}
 #endif
 }
 

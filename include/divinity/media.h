@@ -150,6 +150,27 @@ bool div_mpeg1_dequeue_video(div_mpeg1_demuxer_t *demuxer, div_mpeg1_packet_t *o
 bool div_mpeg1_dequeue_audio(div_mpeg1_demuxer_t *demuxer, div_mpeg1_packet_t *out_packet);
 bool div_mpeg1_cutscene_name_valid(const char *name);
 
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint8_t *rgba;
+    size_t rgba_size;
+    uint32_t picture_type;
+    uint32_t frame_index;
+} div_mpeg1_video_frame_t;
+
+div_status_t div_mpeg1_video_decode_es_iframe(const uint8_t *es_data, size_t es_size,
+                                              div_mpeg1_video_frame_t *out_frame);
+div_status_t div_mpeg1_video_decode_first_iframe(const uint8_t *ps_data, size_t ps_size,
+                                                 div_mpeg1_video_frame_t *out_frame);
+/* Decode the first visually non-black I-frame for cutscene preview extraction,
+ * falling back to the first valid I-frame if all decoded I-frames are dark. */
+div_status_t div_mpeg1_video_decode_preview_iframe(const uint8_t *ps_data, size_t ps_size,
+                                                  div_mpeg1_video_frame_t *out_frame);
+void div_mpeg1_video_frame_free(div_mpeg1_video_frame_t *frame);
+div_status_t div_bink_probe_summary(const uint8_t *data, size_t data_size,
+                                    div_bink_header_t *out_hdr, uint32_t *out_keyframes);
+
 #ifdef __cplusplus
 }
 #endif

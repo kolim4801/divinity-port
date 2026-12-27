@@ -36,6 +36,7 @@
         "DIV_BUILD_MODE": "Release",
         "CMAKE_BUILD_TYPE": "Release",
         "DIV_SANITIZERS": "OFF",
+        "DIV_ENABLE_SDL": "ON",
         "DIV_SDL_MAJOR": "2",
         "DIV_HEADLESS_ONLY": "OFF"
       }
@@ -50,6 +51,7 @@
         "DIV_BUILD_MODE": "Release",
         "CMAKE_BUILD_TYPE": "Release",
         "DIV_SANITIZERS": "OFF",
+        "DIV_ENABLE_SDL": "ON",
         "DIV_SDL_MAJOR": "2",
         "DIV_HEADLESS_ONLY": "OFF"
       }
@@ -64,6 +66,7 @@
         "DIV_BUILD_MODE": "Release",
         "CMAKE_BUILD_TYPE": "Release",
         "DIV_SANITIZERS": "OFF",
+        "DIV_ENABLE_SDL": "ON",
         "DIV_SDL_MAJOR": "3",
         "DIV_HEADLESS_ONLY": "OFF"
       }
@@ -77,6 +80,7 @@
         "DIV_BUILD_MODE": "Release",
         "CMAKE_BUILD_TYPE": "Release",
         "DIV_SANITIZERS": "OFF",
+        "DIV_ENABLE_SDL": "ON",
         "DIV_SDL_MAJOR": "2",
         "DIV_HEADLESS_ONLY": "OFF",
         "CMAKE_OSX_ARCHITECTURES": "arm64"

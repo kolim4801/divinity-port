@@ -1027,16 +1027,6 @@ static bool bd_mesh_project(const div_bd_vertex_t *v, const div_bd_mesh_blit_t *
 {
     float x = v->pos.x, y = v->pos.y, z = v->pos.z;
     float nx = v->normal.x, ny = v->normal.y, nz = v->normal.z;
-    if (p->arm_pose_drop && fabsf(x) > 16.0f && z > 130.0f) {
-        float sx = x > 0.0f ? 17.0f : -17.0f;
-        float angle = x > 0.0f ? -1.25f : 1.25f;
-        float c = cosf(angle), s = sinf(angle), dx = x - sx, dz = z - 148.0f;
-        x = sx + c * dx - s * dz;
-        z = 148.0f + s * dx + c * dz;
-        float n = c * nx - s * nz;
-        nz = s * nx + c * nz;
-        nx = n;
-    }
     float c = cosf(p->yaw_rad), s = sinf(p->yaw_rad);
     float rx = c * x - s * y, ry = s * x + c * y;
     out->nx = c * nx - s * ny;
@@ -1216,46 +1206,135 @@ static bool bd_real_path(char out[BD_PATH_CAP], const char *root, const char *re
     return true;
 }
 
-static div_status_t bd_real_character(const char *root, const char *mesh_path,
-                                       uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
-                                       const bd_real_part_t *parts, size_t count,
-                                       div_bd_mesh_blit_t params, uint32_t ring)
+void div_bd_blit_mesh_shadow(uint8_t *fb_rgba, uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                             uint8_t *shadow_mask, const div_bd_mesh_t *mesh,
+                             const div_bd_mesh_blit_t *params)
 {
-    size_t pixels = (size_t)w * h;
-    float *depth = malloc(pixels * sizeof(*depth));
-    if (!depth) return DIV_ERR_INTERNAL;
-    for (size_t i = 0; i < pixels; ++i) depth[i] = -INFINITY;
-    bool ground_drawn = false;
-    for (size_t i = 0; i < count; ++i) {
-        div_bd_mesh_t mesh = {0};
-        div_bd_texture_t texture = {0};
-        char path[BD_PATH_CAP];
-        if (div_bd_gr2_load_mesh_file(mesh_path, parts[i].mesh, &mesh) == DIV_OK) {
-            if (!ground_drawn) {
-                div_bd_draw_actor_ground_fx(fb, w, h, stride, params.foot_screen_x,
-                                            params.foot_screen_y, 22.0f, ring);
-                ground_drawn = true;
-            }
-            if (bd_real_path(path, root, parts[i].texture))
-                (void)div_bd_gr2_load_texture_file(path, 0, &texture);
-            params.tint_rgba = parts[i].tint;
-            div_bd_blit_textured_mesh(fb, w, h, stride, depth, &mesh,
-                                      texture.rgba ? &texture : NULL, &params);
+    if (!fb_rgba || !shadow_mask || !mesh || !params || !mesh->vertices || !mesh->indices ||
+        !fb_w || !fb_h || fb_stride / 4 < fb_w || (size_t)fb_h > SIZE_MAX / fb_stride ||
+        (size_t)fb_h > SIZE_MAX / fb_w || !isfinite(params->foot_screen_x) ||
+        !isfinite(params->foot_screen_y) || !isfinite(params->scale) ||
+        !isfinite(params->yaw_rad) || !isfinite(params->pitch_rad)) return;
+    float c = cosf(params->yaw_rad), s = sinf(params->yaw_rad);
+    float pitch = sinf(params->pitch_rad);
+    for (uint32_t i = 0; mesh->index_count >= 3 && i <= mesh->index_count - 3; i += 3) {
+        float x[3], y[3];
+        bool valid = true;
+        for (unsigned j = 0; j < 3; ++j) {
+            uint32_t index = mesh->indices[i + j];
+            if (index >= mesh->vertex_count) { valid = false; break; }
+            div_bd_vec3_t p = mesh->vertices[index].pos;
+            float rx = c * p.x - s * p.y, ry = s * p.x + c * p.y;
+            x[j] = params->foot_screen_x + (rx + p.z * .42f) * params->scale;
+            y[j] = params->foot_screen_y + (-ry * pitch - p.z * .30f) * params->scale;
+            if (!isfinite(x[j]) || !isfinite(y[j])) { valid = false; break; }
         }
-        div_bd_texture_free(&texture);
-        div_bd_gr2_free_mesh(&mesh);
+        if (!valid) continue;
+        float area = bd_mesh_edge(x[0], y[0], x[1], y[1], x[2], y[2]);
+        if (!isfinite(area) || fabsf(area) < 1e-8f) continue;
+        float min_x = fminf(x[0], fminf(x[1], x[2]));
+        float max_x = fmaxf(x[0], fmaxf(x[1], x[2]));
+        float min_y = fminf(y[0], fminf(y[1], y[2]));
+        float max_y = fmaxf(y[0], fmaxf(y[1], y[2]));
+        if (max_x < 0 || max_y < 0 || min_x >= (float)fb_w || min_y >= (float)fb_h) continue;
+        uint32_t x0 = (uint32_t)fmaxf(0, floorf(min_x));
+        uint32_t y0 = (uint32_t)fmaxf(0, floorf(min_y));
+        uint32_t x1 = max_x >= (float)(fb_w - 1) ? fb_w - 1 : (uint32_t)ceilf(max_x);
+        uint32_t y1 = max_y >= (float)(fb_h - 1) ? fb_h - 1 : (uint32_t)ceilf(max_y);
+        for (uint32_t py = y0; py <= y1; ++py) for (uint32_t px = x0; px <= x1; ++px) {
+            float fx = (float)px + .5f, fy = (float)py + .5f;
+            float a = bd_mesh_edge(x[1], y[1], x[2], y[2], fx, fy) / area;
+            float b = bd_mesh_edge(x[2], y[2], x[0], y[0], fx, fy) / area;
+            float d = bd_mesh_edge(x[0], y[0], x[1], y[1], fx, fy) / area;
+            if (a >= 0 && b >= 0 && d >= 0) shadow_mask[(size_t)py * fb_w + px] = 1;
+        }
     }
-    free(depth);
-    return DIV_OK;
 }
 
-div_status_t div_bd_composite_real_characters(const char *data_dir, uint8_t *fb_rgba,
-                                              uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
-                                              int32_t cam_ty, bool hd2d)
+static void bd_real_ring(uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
+                         float foot_x, float foot_y, uint32_t rgb)
+{
+    const float rx = 20.0f, ry = 8.8f;
+    if (foot_x + rx + 2 < 0 || foot_y + ry + 2 < 0 ||
+        foot_x - rx - 2 >= (float)w || foot_y - ry - 2 >= (float)h) return;
+    uint32_t x0 = (uint32_t)fmaxf(0, floorf(foot_x - rx - 2));
+    uint32_t y0 = (uint32_t)fmaxf(0, floorf(foot_y - ry - 2));
+    uint32_t x1 = foot_x + rx + 2 >= (float)(w - 1) ? w - 1 : (uint32_t)ceilf(foot_x + rx + 2);
+    uint32_t y1 = foot_y + ry + 2 >= (float)(h - 1) ? h - 1 : (uint32_t)ceilf(foot_y + ry + 2);
+    for (uint32_t y = y0; y <= y1; ++y) for (uint32_t x = x0; x <= x1; ++x) {
+        float dx = ((float)x + .5f - foot_x) / rx, dy = ((float)y + .5f - foot_y) / ry;
+        float edge = fabsf(sqrtf(dx * dx + dy * dy) - 1.0f) * ry;
+        float alpha = fmaxf(0, fminf(1, 1.5f - edge));
+        uint8_t *dst = fb + (size_t)y * stride + (size_t)x * 4;
+        for (unsigned k = 0; k < 3; ++k) {
+            float color = (float)((rgb >> (16u - 8u * k)) & 255u);
+            dst[k] = (uint8_t)(dst[k] * (1.0f - alpha) + color * alpha);
+        }
+    }
+}
+
+typedef struct {
+    bool initialized, atexit_registered;
+    char data_dir[BD_PATH_CAP];
+    div_bd_gr2_skeleton_t skel;
+    div_bd_mesh_t hero_meshes[7], dk_meshes[8];
+    div_bd_texture_t hero_textures[7], dk_textures[8];
+    struct { char rel_path[256]; bool valid; div_bd_gr2_anim_t anim; } anims[4];
+    size_t next_anim_evict;
+    div_bd_mat4_t *world, *skin;
+} bd_real_cache_t;
+
+static bd_real_cache_t g_bd_cache;
+
+static void bd_real_cache_clear(void)
+{
+    bool registered = g_bd_cache.atexit_registered;
+    for (size_t i = 0; i < 4; ++i) div_bd_gr2_free_anim(&g_bd_cache.anims[i].anim);
+    for (size_t i = 0; i < 7; ++i) {
+        div_bd_gr2_free_mesh(&g_bd_cache.hero_meshes[i]);
+        div_bd_texture_free(&g_bd_cache.hero_textures[i]);
+    }
+    for (size_t i = 0; i < 8; ++i) {
+        div_bd_gr2_free_mesh(&g_bd_cache.dk_meshes[i]);
+        div_bd_texture_free(&g_bd_cache.dk_textures[i]);
+    }
+    div_bd_gr2_free_skeleton(&g_bd_cache.skel);
+    free(g_bd_cache.world); free(g_bd_cache.skin);
+    memset(&g_bd_cache, 0, sizeof(g_bd_cache));
+    g_bd_cache.atexit_registered = registered;
+}
+
+static div_bd_gr2_anim_t *bd_real_cache_get_anim(const char *data_dir, const char *rel_path)
+{
+    if (!rel_path || strlen(rel_path) >= sizeof(g_bd_cache.anims[0].rel_path)) return NULL;
+    for (size_t i = 0; i < 4; ++i)
+        if (g_bd_cache.anims[i].valid && !strcmp(g_bd_cache.anims[i].rel_path, rel_path))
+            return &g_bd_cache.anims[i].anim;
+    char path[BD_PATH_CAP];
+    if (!bd_real_path(path, data_dir, rel_path)) return NULL;
+    size_t index = g_bd_cache.next_anim_evict % 4;
+    div_bd_gr2_free_anim(&g_bd_cache.anims[index].anim);
+    memset(&g_bd_cache.anims[index], 0, sizeof(g_bd_cache.anims[index]));
+    if (div_bd_gr2_load_anim_file(path, &g_bd_cache.anims[index].anim) != DIV_OK) {
+        div_bd_gr2_free_anim(&g_bd_cache.anims[index].anim);
+        memset(&g_bd_cache.anims[index], 0, sizeof(g_bd_cache.anims[index]));
+        return NULL;
+    }
+    memcpy(g_bd_cache.anims[index].rel_path, rel_path, strlen(rel_path) + 1);
+    g_bd_cache.anims[index].valid = true;
+    ++g_bd_cache.next_anim_evict;
+    return &g_bd_cache.anims[index].anim;
+}
+
+div_status_t div_bd_render_real_actor(const char *data_dir, uint8_t *fb_rgba,
+                                      uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                                      float foot_x, float foot_y, float scale, float yaw_rad,
+                                      const char *anim_rel_path, float anim_time,
+                                      bool is_dk, uint32_t ring_rgb, bool hd2d)
 {
     static const bd_real_part_t hero[] = {
         {"Hero_Head", "Artwork/Hero/Textures/head01a.gr2", 0xffffffffu},
-        {"Hero_Hair02A", "Artwork/Hero/Textures/hair01a.gr2", 0xe8c888ffu},
+        {"Hero_Hair02A", "Artwork/Hero/Textures/hair01a.gr2", 0xf0d28effu},
         {"Hero_Body", "Artwork/Hero/Textures/body06.gr2", 0xffffffffu},
         {"Hero_Legs", "Artwork/Hero/Textures/legs01.gr2", 0xffffffffu},
         {"Hero_arms", "Artwork/Hero/Textures/arms01.gr2", 0xffffffffu},
@@ -1263,33 +1342,111 @@ div_status_t div_bd_composite_real_characters(const char *data_dir, uint8_t *fb_
         {"Hero_Feet", "Artwork/Hero/Textures/legs01.gr2", 0xffffffffu}
     };
     static const bd_real_part_t knight[] = {
-        {"Hero_Head", "Artwork/Hero/Textures/helmDK.gr2", 0xffffffffu},
+        {"HelmetDK", "Artwork/Hero/Textures/helmDK.gr2", 0xffffffffu},
         {"Hero_Body", "Artwork/Hero/Textures/bodyDK.gr2", 0xffffffffu},
-        {"Hero_Legs", "Artwork/Hero/Textures/legsDK.gr2", 0xffffffffu},
+        {"Hero Pad plate", "Artwork/Hero/Textures/armsDK.gr2", 0xffffffffu},
+        {"LegsDK", "Artwork/Hero/Textures/legsDK.gr2", 0xffffffffu},
         {"Hero_arms", "Artwork/Hero/Textures/armsDK.gr2", 0xffffffffu},
         {"Hero_hands", "Artwork/Hero/Textures/glovDK.gr2", 0xffffffffu},
         {"Hero_Feet", "Artwork/Hero/Textures/legsDK.gr2", 0xffffffffu},
         {"Sword Deathknight01", "Artwork/Hero/Textures/armsDK.gr2", 0xc8d0dcffu}
     };
-    if (!data_dir || !fb_rgba || !fb_w || !fb_h) return DIV_ERR_INVALID;
+    if (!data_dir || !fb_rgba || !fb_w || !fb_h || !isfinite(foot_x) ||
+        !isfinite(foot_y) || !isfinite(scale) || !isfinite(yaw_rad)) return DIV_ERR_INVALID;
     if ((uint64_t)fb_w * 4u > SIZE_MAX || fb_stride < (size_t)fb_w * 4u ||
         (size_t)fb_h > SIZE_MAX / fb_stride || (size_t)fb_h > SIZE_MAX / fb_w ||
         (size_t)fb_w * fb_h > SIZE_MAX / sizeof(float)) return DIV_ERR_BOUNDS;
-    char path[BD_PATH_CAP];
-    if (!bd_real_path(path, data_dir, "Artwork/Hero/Hero_Male_Armed.GR2")) return DIV_OK;
-    div_bd_mesh_blit_t p = {
-        .foot_screen_x = fb_w * (cam_ty > 300 ? .50f : .34f),
-        .foot_screen_y = fb_h * (cam_ty > 300 ? .59f : .72f),
-        .scale = .62f, .yaw_rad = cam_ty > 300 ? .18f : .22f,
-        .pitch_rad = .65f, .hd2d = hd2d, .arm_pose_drop = true
-    };
-    div_status_t status = bd_real_character(data_dir, path, fb_rgba, fb_w, fb_h, fb_stride,
-                                             hero, sizeof(hero) / sizeof(hero[0]), p, 0x3048e8u);
-    if (status == DIV_OK && cam_ty <= 300) {
-        p.foot_screen_x = fb_w * .44f; p.foot_screen_y = fb_h * .74f;
-        p.scale = .64f; p.yaw_rad = -.30f;
-        status = bd_real_character(data_dir, path, fb_rgba, fb_w, fb_h, fb_stride,
-                                   knight, sizeof(knight) / sizeof(knight[0]), p, 0xa0a4b0u);
+    if (!g_bd_cache.atexit_registered) {
+        if (atexit(bd_real_cache_clear) != 0) return DIV_ERR_INTERNAL;
+        g_bd_cache.atexit_registered = true;
     }
+    if (!g_bd_cache.initialized || strcmp(g_bd_cache.data_dir, data_dir) != 0) {
+        bd_real_cache_clear();
+        size_t len = strlen(data_dir);
+        if (len >= BD_PATH_CAP) return DIV_ERR_BOUNDS;
+        memcpy(g_bd_cache.data_dir, data_dir, len + 1);
+        char mesh_path[BD_PATH_CAP], path[BD_PATH_CAP];
+        if (!bd_real_path(mesh_path, data_dir, "Artwork/Hero/Hero_Male_Armed.GR2")) return DIV_OK;
+        if (div_bd_gr2_load_skeleton_file(mesh_path, &g_bd_cache.skel) == DIV_OK &&
+            g_bd_cache.skel.bone_count &&
+            (uint64_t)g_bd_cache.skel.bone_count * sizeof(*g_bd_cache.world) <= SIZE_MAX) {
+            size_t bytes = (size_t)g_bd_cache.skel.bone_count * sizeof(*g_bd_cache.world);
+            g_bd_cache.world = malloc(bytes);
+            g_bd_cache.skin = malloc(bytes);
+            if (!g_bd_cache.world || !g_bd_cache.skin) {
+                bd_real_cache_clear();
+                return DIV_ERR_INTERNAL;
+            }
+        }
+        for (size_t group = 0; group < 2; ++group) {
+            const bd_real_part_t *parts = group ? knight : hero;
+            div_bd_mesh_t *meshes = group ? g_bd_cache.dk_meshes : g_bd_cache.hero_meshes;
+            div_bd_texture_t *textures = group ? g_bd_cache.dk_textures : g_bd_cache.hero_textures;
+            size_t count = group ? 8 : 7;
+            for (size_t i = 0; i < count; ++i) {
+                if (div_bd_gr2_load_mesh_file(mesh_path, parts[i].mesh, &meshes[i]) != DIV_OK) continue;
+                if (bd_real_path(path, data_dir, parts[i].texture))
+                    (void)div_bd_gr2_load_texture_file(path, 0, &textures[i]);
+            }
+        }
+        g_bd_cache.initialized = true;
+    }
+    div_bd_gr2_anim_t *anim = bd_real_cache_get_anim(data_dir, anim_rel_path);
+    if (!anim) anim = bd_real_cache_get_anim(data_dir, "Artwork/Hero/Still_X.gr2");
+    bool ready = anim && g_bd_cache.world && g_bd_cache.skin &&
+        div_bd_gr2_eval_anim(&g_bd_cache.skel, anim, anim_time,
+                             g_bd_cache.world, g_bd_cache.skin) == DIV_OK;
+    div_bd_mesh_t skinned[8] = {0};
+    div_bd_mesh_t *meshes = is_dk ? g_bd_cache.dk_meshes : g_bd_cache.hero_meshes;
+    div_bd_texture_t *textures = is_dk ? g_bd_cache.dk_textures : g_bd_cache.hero_textures;
+    const bd_real_part_t *parts = is_dk ? knight : hero;
+    size_t count = is_dk ? sizeof(knight) / sizeof(knight[0]) : sizeof(hero) / sizeof(hero[0]);
+    for (size_t i = 0; i < count; ++i) {
+        if (ready && meshes[i].vertices)
+            (void)div_bd_gr2_skin_mesh(&meshes[i], &g_bd_cache.skel,
+                                       g_bd_cache.world, g_bd_cache.skin, &skinned[i]);
+    }
+    size_t pixels = (size_t)fb_w * fb_h;
+    uint8_t *mask = calloc(pixels, 1);
+    float *depth = malloc(pixels * sizeof(*depth));
+    div_status_t status = mask && depth ? DIV_OK : DIV_ERR_INTERNAL;
+    if (status == DIV_OK) {
+        div_bd_mesh_blit_t p = {.foot_screen_x = foot_x, .foot_screen_y = foot_y,
+                                .scale = scale, .yaw_rad = yaw_rad, .pitch_rad = .65f, .hd2d = hd2d};
+        bd_real_ring(fb_rgba, fb_w, fb_h, fb_stride, foot_x, foot_y, ring_rgb);
+        for (size_t i = 0; i < count; ++i)
+            div_bd_blit_mesh_shadow(fb_rgba, fb_w, fb_h, fb_stride, mask,
+                                    skinned[i].vertices ? &skinned[i] : &meshes[i], &p);
+        for (uint32_t y = 0; y < fb_h; ++y) for (uint32_t x = 0; x < fb_w; ++x) {
+            size_t i = (size_t)y * fb_w + x;
+            depth[i] = -INFINITY;
+            if (mask[i]) {
+                uint8_t *dst = fb_rgba + (size_t)y * fb_stride + (size_t)x * 4;
+                for (unsigned k = 0; k < 3; ++k) dst[k] = (uint8_t)(dst[k] * .38f);
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            p.tint_rgba = parts[i].tint;
+            div_bd_blit_textured_mesh(fb_rgba, fb_w, fb_h, fb_stride, depth,
+                                      skinned[i].vertices ? &skinned[i] : &meshes[i],
+                                      textures[i].rgba ? &textures[i] : NULL, &p);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) div_bd_gr2_free_mesh(&skinned[i]);
+    free(mask); free(depth);
+    return status;
+}
+
+div_status_t div_bd_composite_real_characters(const char *data_dir, uint8_t *fb_rgba,
+                                              uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
+                                              int32_t cam_ty, bool hd2d)
+{
+    div_status_t status = div_bd_render_real_actor(data_dir, fb_rgba, fb_w, fb_h, fb_stride,
+        fb_w * .50f, fb_h * (cam_ty > 300 ? .56f : .54f), .62f,
+        cam_ty > 300 ? .20f : .22f, "Artwork/Hero/Still_X.gr2", 0.0f, false, 0x3048e8u, hd2d);
+    if (status == DIV_OK && cam_ty <= 300)
+        status = div_bd_render_real_actor(data_dir, fb_rgba, fb_w, fb_h, fb_stride,
+            fb_w * .63f, fb_h * .54f, .64f, -.70f, "Artwork/Hero/1HS_fightstillX.gr2",
+            0.0f, true, 0xa0a4b0u, hd2d);
     return status;
 }

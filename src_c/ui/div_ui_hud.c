@@ -30,7 +30,7 @@
 #define UI_PI 3.14159265358979323846f
 
 /* Five columns per glyph, with bit zero at the top. */
-static const uint8_t glyphs[59][5] = {
+static const uint8_t glyphs[65][5] = {
     {0,0,0,0,0}, {0,0,95,0,0}, {0,7,0,7,0}, {20,127,20,127,20},
     {36,42,127,42,18}, {35,19,8,100,98}, {54,73,85,34,80}, {0,5,3,0,0},
     {0,28,34,65,0}, {0,65,34,28,0}, {20,8,62,8,20}, {8,8,62,8,8},
@@ -45,7 +45,9 @@ static const uint8_t glyphs[59][5] = {
     {127,64,64,64,64}, {127,2,12,2,127}, {127,4,8,16,127}, {62,65,65,65,62},
     {127,9,9,9,6}, {62,65,81,33,94}, {127,9,25,41,70}, {70,73,73,73,49},
     {1,1,127,1,1}, {63,64,64,64,63}, {31,32,64,32,31}, {63,64,56,64,63},
-    {99,20,8,20,99}, {7,8,112,8,7}, {97,81,73,69,67}
+    {99,20,8,20,99}, {7,8,112,8,7}, {97,81,73,69,67},
+    {0,127,65,65,0}, {2,4,8,16,32}, {0,65,65,127,0},
+    {4,2,1,2,4}, {64,64,64,64,64}, {0,0,127,0,0}
 };
 
 static void copy_text(char *dst, size_t cap, const char *src)
@@ -148,10 +150,15 @@ div_status_t div_ui_draw_text(div_framebuffer_t *fb, const div_ui_layout_t *layo
             continue;
         }
         if (cx >= (int64_t)fb->width || cy >= (int64_t)fb->height) continue;
-        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
-        if (ch < 32 || ch > 90) ch = '?';
+        unsigned gi;
+        if (ch == '|') gi = 64u;
+        else {
+            if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+            if (ch < 32 || ch > 95) ch = '?';
+            gi = ch - 32u;
+        }
         for (unsigned gx = 0; gx < 5; ++gx) for (unsigned gy = 0; gy < 7; ++gy) {
-            if (!(glyphs[ch - 32][gx] & (1u << gy))) continue;
+            if (!(glyphs[gi][gx] & (1u << gy))) continue;
             int64_t x0 = cx + (int64_t)gx * scale, y0 = cy + (int64_t)gy * scale;
             int64_t x1 = x0 + scale, y1 = y0 + scale;
             if (x0 < 0) x0 = 0;

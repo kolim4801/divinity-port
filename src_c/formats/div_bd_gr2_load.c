@@ -18,6 +18,7 @@ typedef struct {
     uint8_t *bytes; section_t sections[DIV_BD_GR2_MAX_SECTIONS];
     uint32_t count; fix_t *fix; size_t nfix; jmp_buf error;
     div_status_t status; div_bd_mesh_t mesh; div_bd_texture_t texture;
+    div_bd_gr2_skeleton_t skeleton; div_bd_gr2_anim_t anim;
 } reader_t;
 typedef struct { ref_t type, data; } object_t;
 typedef struct { const char *name; uint32_t kind, width; uint64_t unit; ref_t type, data; } field_t;
@@ -242,6 +243,17 @@ div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name, 
     }
     if (!present(mesh.data)) fail(r,DIV_ERR_INVALID);
     if (name) { size_t n=strlen(name); if (n>=sizeof r->mesh.name) n=sizeof r->mesh.name-1; memcpy(r->mesh.name,name,n); }
+    array_t bindings=array(r,mesh,"BoneBindings");
+    if (bindings.count) {
+        r->mesh.bone_binding_names=calloc(bindings.count,sizeof *r->mesh.bone_binding_names);
+        if (!r->mesh.bone_binding_names) fail(r,DIV_ERR_INTERNAL);
+        r->mesh.bone_binding_count=bindings.count;
+        for (uint32_t i=0;i<bindings.count;i++) {
+            field_t f=field(r,item(r,bindings,i),"BoneName");
+            const char *n=f.kind==STRING ? str(r,pointer(r,f.data)) : NULL;
+            if (n) snprintf(r->mesh.bone_binding_names[i],64,"%s",n);
+        }
+    }
     object_t vd=target(r,mesh,"PrimaryVertexData"), topology=target(r,mesh,"PrimaryTopology");
     array_t vertices=array(r,vd,"Vertices"), indices=array(r,topology,"Indices");
     if (!indices.count) indices=array(r,topology,"Indices16");
@@ -249,6 +261,9 @@ div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name, 
     if (!vertices.count || !indices.count || indices.count%3 || (is!=2 && is!=4) || vertices.kind==ARRAY_OF_REFERENCES || indices.kind==ARRAY_OF_REFERENCES) fail(r,DIV_ERR_INVALID);
     object_t first={vertices.type,vertices.data};
     field_t pos=field(r,first,"Position"), normal=field(r,first,"Normal"), uv=field(r,first,"TextureCoordinates0");
+    field_t weights=field(r,first,"BoneWeights"), bi=field(r,first,"BoneIndices");
+    if ((weights.kind && (weights.kind!=NORMAL_UINT8 || weights.width!=4)) ||
+        (bi.kind && (bi.kind!=UINT8 || bi.width!=4))) fail(r,DIV_ERR_INVALID);
     if (pos.kind!=REAL32 || pos.width!=3 || (normal.kind && (normal.kind!=REAL32 || normal.width!=3)) || (uv.kind && (uv.kind!=REAL32 || uv.width!=2))) fail(r,DIV_ERR_INVALID);
     if ((uint64_t)vertices.count*sizeof *r->mesh.vertices>SIZE_MAX || (uint64_t)indices.count*sizeof *r->mesh.indices>SIZE_MAX) fail(r,DIV_ERR_BOUNDS);
     r->mesh.vertex_count=vertices.count; r->mesh.index_count=indices.count;
@@ -261,6 +276,8 @@ div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name, 
         if (normal.kind) { p=add(normal.data,vs*i); v->normal=(div_bd_vec3_t){real(r,p),real(r,add(p,4)),real(r,add(p,8))}; }
         if (uv.kind) { p=add(uv.data,vs*i); v->u=real(r,p); v->v=real(r,add(p,4)); }
         v->color_rgba=UINT32_MAX; v->bone_weights[0]=1.0f;
+        if (weights.kind) { const uint8_t *q=span(r,add(weights.data,vs*i),4); for (unsigned j=0;j<4;j++) v->bone_weights[j]=q[j]/255.0f; }
+        if (bi.kind) { const uint8_t *q=span(r,add(bi.data,vs*i),4); memcpy(v->bone_indices,q,4); }
         if (!i) r->mesh.bounds_min=r->mesh.bounds_max=v->pos;
         r->mesh.bounds_min.x=fminf(r->mesh.bounds_min.x,v->pos.x); r->mesh.bounds_min.y=fminf(r->mesh.bounds_min.y,v->pos.y); r->mesh.bounds_min.z=fminf(r->mesh.bounds_min.z,v->pos.z);
         r->mesh.bounds_max.x=fmaxf(r->mesh.bounds_max.x,v->pos.x); r->mesh.bounds_max.y=fmaxf(r->mesh.bounds_max.y,v->pos.y); r->mesh.bounds_max.z=fmaxf(r->mesh.bounds_max.z,v->pos.z);
@@ -289,4 +306,287 @@ div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name, 
         }
     }
     *out_mesh=r->mesh; cleanup(r); free(r); return DIV_OK;
+}
+
+static void copy_name(reader_t *r, object_t o, const char *key, char dst[64])
+{
+    field_t f=field(r,o,key);
+    const char *s=f.kind==STRING ? str(r,pointer(r,f.data)) : NULL;
+    if (s) snprintf(dst,64,"%s",s);
+}
+
+void div_bd_gr2_free_skeleton(div_bd_gr2_skeleton_t *skel)
+{
+    if (skel) { free(skel->bones); *skel=(div_bd_gr2_skeleton_t){0}; }
+}
+
+void div_bd_gr2_free_anim(div_bd_gr2_anim_t *anim)
+{
+    if (!anim) return;
+    for (uint32_t i=0;i<anim->track_count;i++) {
+        div_bd_gr2_track_t *t=&anim->tracks[i];
+        free(t->pos.knots); free(t->pos.controls);
+        free(t->ori.knots); free(t->ori.controls);
+        free(t->scale_shear.knots); free(t->scale_shear.controls);
+    }
+    free(anim->tracks); *anim=(div_bd_gr2_anim_t){0};
+}
+
+div_status_t div_bd_gr2_load_skeleton_file(const char *path, div_bd_gr2_skeleton_t *out_skel)
+{
+    if (!path || !out_skel) return DIV_ERR_INVALID;
+    *out_skel=(div_bd_gr2_skeleton_t){0};
+    reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
+    if (setjmp(r->error)) { div_status_t s=r->status; div_bd_gr2_free_skeleton(&r->skeleton); cleanup(r); free(r); return s; }
+    object_t root=load(r,path), skeleton=item(r,array(r,root,"Skeletons"),0);
+    array_t bones=array(r,skeleton,"Bones");
+    if (!bones.count || (uint64_t)bones.count*sizeof *r->skeleton.bones>SIZE_MAX) fail(r,DIV_ERR_INVALID);
+    r->skeleton.bones=calloc(bones.count,sizeof *r->skeleton.bones);
+    if (!r->skeleton.bones) fail(r,DIV_ERR_INTERNAL);
+    r->skeleton.bone_count=bones.count;
+    for (uint32_t i=0;i<bones.count;i++) {
+        object_t o=item(r,bones,i); div_bd_gr2_bone_t *b=&r->skeleton.bones[i];
+        copy_name(r,o,"Name",b->name);
+        field_t parent=field(r,o,"ParentIndex"), tr=field(r,o,"Transform"), inv=field(r,o,"InverseWorldTransform");
+        if (parent.kind!=INT32 || tr.kind!=TRANSFORM || inv.kind!=REAL32 || inv.width!=16) fail(r,DIV_ERR_INVALID);
+        uint32_t bits=number(r,parent,0); memcpy(&b->parent_index,&bits,4);
+        if (b->parent_index < -1 || b->parent_index >= (int32_t)bones.count) fail(r,DIV_ERR_INVALID);
+        for (unsigned j=0;j<3;j++) b->pos[j]=real(r,add(tr.data,4+4*j));
+        for (unsigned j=0;j<4;j++) b->ori[j]=real(r,add(tr.data,16+4*j));
+        for (unsigned j=0;j<9;j++) b->scale_shear[j]=real(r,add(tr.data,32+4*j));
+        for (unsigned j=0;j<16;j++) b->inv_world.m[j]=real(r,add(inv.data,4*j));
+    }
+    *out_skel=r->skeleton; cleanup(r); free(r); return DIV_OK;
+}
+
+static void curve_array(reader_t *r, object_t o, const char *name, float **out, uint32_t *count)
+{
+    array_t a=array(r,o,name); if (!a.count) return;
+    if (a.kind==ARRAY_OF_REFERENCES || stride(r,a)!=4 || (uint64_t)a.count*sizeof(float)>SIZE_MAX) fail(r,DIV_ERR_INVALID);
+    *out=malloc((size_t)a.count*sizeof(float)); if (!*out) fail(r,DIV_ERR_INTERNAL);
+    *count=a.count;
+    for (uint32_t i=0;i<a.count;i++) (*out)[i]=real(r,add(a.data,4u*(uint64_t)i));
+}
+static void read_curve(reader_t *r, object_t track, const char *name, div_bd_gr2_curve_t *curve)
+{
+    field_t f=field(r,track,name); if (!f.kind) return;
+    if (f.kind!=INLINE && f.kind!=REFERENCE && f.kind!=VARIANT_REFERENCE) fail(r,DIV_ERR_INVALID);
+    object_t o=target(r,track,name); field_t data=field(r,o,"CurveData");
+    if (data.kind==VARIANT_REFERENCE || data.kind==REFERENCE) {
+        ref_t type=data.kind==VARIANT_REFERENCE ? pointer(r,data.data) : data.type;
+        ref_t ptr=pointer(r,add(data.data,data.kind==VARIANT_REFERENCE ? 4 : 0));
+        if (!present(type) || !present(ptr)) return;
+        o=(object_t){type,ptr};
+    } else if (data.kind==INLINE) o=(object_t){data.type,data.data};
+    field_t d=field(r,o,"Degree");
+    if (d.kind) { if (d.kind!=INT32 && d.kind!=UINT32) fail(r,DIV_ERR_INVALID); curve->degree=number(r,d,0); }
+    curve_array(r,o,"Knots",&curve->knots,&curve->knot_count);
+    curve_array(r,o,"Controls",&curve->controls,&curve->control_count);
+}
+
+div_status_t div_bd_gr2_load_anim_file(const char *path, div_bd_gr2_anim_t *out_anim)
+{
+    if (!path || !out_anim) return DIV_ERR_INVALID;
+    *out_anim=(div_bd_gr2_anim_t){0};
+    reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
+    if (setjmp(r->error)) { div_status_t s=r->status; div_bd_gr2_free_anim(&r->anim); cleanup(r); free(r); return s; }
+    object_t root=load(r,path), a=item(r,array(r,root,"Animations"),0);
+    field_t duration=field(r,a,"Duration"), step=field(r,a,"TimeStep");
+    if (duration.kind!=REAL32 || step.kind!=REAL32) fail(r,DIV_ERR_INVALID);
+    r->anim.duration=real(r,duration.data); r->anim.time_step=real(r,step.data);
+    object_t group=item(r,array(r,a,"TrackGroups"),0); array_t tracks=array(r,group,"TransformTracks");
+    if (tracks.count) {
+        if ((uint64_t)tracks.count*sizeof *r->anim.tracks>SIZE_MAX) fail(r,DIV_ERR_BOUNDS);
+        r->anim.tracks=calloc(tracks.count,sizeof *r->anim.tracks); if (!r->anim.tracks) fail(r,DIV_ERR_INTERNAL);
+        r->anim.track_count=tracks.count;
+        for (uint32_t i=0;i<tracks.count;i++) {
+            object_t o=item(r,tracks,i); div_bd_gr2_track_t *t=&r->anim.tracks[i];
+            copy_name(r,o,"Name",t->name);
+            read_curve(r,o,"PositionCurve",&t->pos); read_curve(r,o,"OrientationCurve",&t->ori);
+            read_curve(r,o,"ScaleShearCurve",&t->scale_shear);
+        }
+    }
+    *out_anim=r->anim; cleanup(r); free(r); return DIV_OK;
+}
+
+static void curve_eval(const div_bd_gr2_curve_t *c, unsigned dim, float t, float *out)
+{
+    if (!c || !out || !c->controls || !dim || dim > 9 ||
+        c->control_count < dim || (c->control_count % dim) != 0) return;
+    uint32_t n = c->control_count / dim;
+    float result[9] = {0};
+    if (n == 1u) {
+        memcpy(result, c->controls, dim * sizeof(float));
+        goto finish;
+    }
+    if (!c->knots || c->knot_count < n) return;
+    for (uint32_t i = 1u; i < n; ++i)
+        if (c->knots[i] < c->knots[i - 1u]) return;
+    if (t <= c->knots[0]) {
+        memcpy(result, c->controls, dim * sizeof(float));
+        goto finish;
+    }
+    if (t >= c->knots[n - 1u]) {
+        memcpy(result, c->controls + (size_t)(n - 1u) * dim, dim * sizeof(float));
+        goto finish;
+    }
+    if (c->degree == 0u) {
+        uint32_t k = 0u;
+        while (k + 1u < n && c->knots[k + 1u] <= t) ++k;
+        memcpy(result, c->controls + (size_t)k * dim, dim * sizeof(float));
+        goto finish;
+    }
+    uint32_t d = c->degree;
+    if (d >= n) d = n - 1u;
+    if (d > 8u) d = 8u;
+    uint32_t k;
+    for (k = 1u; k < n - 1u; ++k) if (t <= c->knots[k]) break;
+    float b[10] = {0};
+    b[0] = 1.0f;
+    for (uint32_t p = 1u; p <= d; ++p) {
+        float next[10] = {0};
+        for (uint32_t j = 0u; j < p; ++j) {
+            int left_i = (int)k - (int)p + (int)j;
+            int right_i = left_i + (int)p;
+            float t_lo = c->knots[left_i < 0 ? 0 : (left_i >= (int)n ? (int)n - 1 : left_i)];
+            float t_hi = c->knots[right_i < 0 ? 0 : (right_i >= (int)n ? (int)n - 1 : right_i)];
+            float denom = t_hi - t_lo;
+            float alpha = denom > 1e-7f ? (t - t_lo) / denom : 0.0f;
+            if (alpha < 0.0f) alpha = 0.0f;
+            if (alpha > 1.0f) alpha = 1.0f;
+            next[j] += (1.0f - alpha) * b[j];
+            next[j + 1u] += alpha * b[j];
+        }
+        memcpy(b, next, sizeof(next));
+    }
+    float ref_q[4] = {0};
+    bool have_ref = false;
+    for (uint32_t j = 0u; j <= d; ++j) {
+        int ci = (int)k - (int)d + (int)j;
+        if (ci < 0) ci = 0;
+        if (ci >= (int)n) ci = (int)n - 1;
+        const float *ctrl = c->controls + (size_t)ci * dim;
+        float sign = 1.0f;
+        if (dim == 4u) {
+            if (!have_ref) { memcpy(ref_q, ctrl, 4u * sizeof(float)); have_ref = true; }
+            else {
+                float dot = ref_q[0]*ctrl[0] + ref_q[1]*ctrl[1] + ref_q[2]*ctrl[2] + ref_q[3]*ctrl[3];
+                if (dot < 0.0f) sign = -1.0f;
+            }
+        }
+        for (unsigned m = 0u; m < dim; ++m) result[m] += b[j] * sign * ctrl[m];
+    }
+finish:
+    if (dim == 4u) {
+        float len = sqrtf(result[0]*result[0] + result[1]*result[1] + result[2]*result[2] + result[3]*result[3]);
+        if (len > 0.0f) for (unsigned m = 0u; m < 4u; ++m) result[m] /= len;
+        else return;
+    }
+    memcpy(out, result, dim * sizeof(float));
+}
+static div_bd_mat4_t local_matrix(const float p[3], const float q[4], const float s[9])
+{
+    float x=q[0], y=q[1], z=q[2], w=q[3], len=sqrtf(x*x+y*y+z*z+w*w);
+    if (len>0) { x/=len; y/=len; z/=len; w/=len; } else { x=y=z=0; w=1; }
+    float rot[9]={1-2*(y*y+z*z),2*(x*y+z*w),2*(x*z-y*w),
+                  2*(x*y-z*w),1-2*(x*x+z*z),2*(y*z+x*w),
+                  2*(x*z+y*w),2*(y*z-x*w),1-2*(x*x+y*y)};
+    div_bd_mat4_t m={{0}};
+    for (unsigned col=0;col<3;col++) for (unsigned row=0;row<3;row++)
+        for (unsigned k=0;k<3;k++) m.m[col*4+row]+=rot[k*3+row]*s[col*3+k];
+    m.m[12]=p[0]; m.m[13]=p[1]; m.m[14]=p[2]; m.m[15]=1; return m;
+}
+static div_bd_mat4_t matrix_mul(const div_bd_mat4_t *a, const div_bd_mat4_t *b)
+{
+    div_bd_mat4_t result={{0}};
+    for (unsigned c=0;c<4;c++) for (unsigned row=0;row<4;row++)
+        for (unsigned k=0;k<4;k++) result.m[c*4+row]+=a->m[k*4+row]*b->m[c*4+k];
+    return result;
+}
+div_status_t div_bd_gr2_eval_anim(const div_bd_gr2_skeleton_t *skel, const div_bd_gr2_anim_t *anim,
+                                  float time_sec, div_bd_mat4_t *world, div_bd_mat4_t *skin)
+{
+    if (!skel || !anim || !world || !skin || !skel->bone_count || !skel->bones ||
+        (anim->track_count && !anim->tracks) || !isfinite(time_sec) || !isfinite(anim->duration)) return DIV_ERR_INVALID;
+    size_t n=skel->bone_count;
+    if (n>SIZE_MAX/sizeof(div_bd_mat4_t) || n>SIZE_MAX/sizeof(uint32_t)) return DIV_ERR_BOUNDS;
+    div_bd_mat4_t *local=malloc(n*sizeof *local); uint8_t *state=calloc(n,1); uint32_t *stack=malloc(n*sizeof *stack);
+    if (!local || !state || !stack) { free(local); free(state); free(stack); return DIV_ERR_INTERNAL; }
+    float t=anim->duration>0 ? fmodf(time_sec,anim->duration) : 0;
+    if (t<0) t+=anim->duration;
+    for (uint32_t i=0;i<skel->bone_count;i++) {
+        const div_bd_gr2_bone_t *b=&skel->bones[i]; float p[3],q[4],s[9];
+        memcpy(p,b->pos,sizeof p); memcpy(q,b->ori,sizeof q); memcpy(s,b->scale_shear,sizeof s);
+        for (uint32_t j=0;j<anim->track_count;j++) if (same_name(b->name,anim->tracks[j].name)) {
+            curve_eval(&anim->tracks[j].pos,3,t,p); curve_eval(&anim->tracks[j].ori,4,t,q);
+            curve_eval(&anim->tracks[j].scale_shear,9,t,s); break;
+        }
+        local[i]=local_matrix(p,q,s);
+    }
+    div_status_t status=DIV_OK;
+    for (uint32_t i=0;i<skel->bone_count && status==DIV_OK;i++) {
+        size_t used=0; int32_t cur=(int32_t)i;
+        while (cur>=0 && (uint32_t)cur<skel->bone_count && state[cur]==0) {
+            state[cur]=1; stack[used++]=(uint32_t)cur; cur=skel->bones[cur].parent_index;
+        }
+        if (cur < -1 || (cur>=0 && ((uint32_t)cur>=skel->bone_count || state[cur]==1))) { status=DIV_ERR_INVALID; break; }
+        while (used) {
+            uint32_t j=stack[--used]; int32_t parent=skel->bones[j].parent_index;
+            world[j]=parent<0 ? local[j] : matrix_mul(&world[parent],&local[j]);
+            skin[j]=matrix_mul(&world[j],&skel->bones[j].inv_world); state[j]=2;
+        }
+    }
+    free(stack); free(state); free(local); return status;
+}
+static div_bd_vec3_t transform_vec(const div_bd_mat4_t *m, div_bd_vec3_t v, float w)
+{
+    return (div_bd_vec3_t){m->m[0]*v.x+m->m[4]*v.y+m->m[8]*v.z+m->m[12]*w,
+                           m->m[1]*v.x+m->m[5]*v.y+m->m[9]*v.z+m->m[13]*w,
+                           m->m[2]*v.x+m->m[6]*v.y+m->m[10]*v.z+m->m[14]*w};
+}
+div_status_t div_bd_gr2_skin_mesh(const div_bd_mesh_t *src, const div_bd_gr2_skeleton_t *skel,
+                                  const div_bd_mat4_t *world, const div_bd_mat4_t *skin, div_bd_mesh_t *out)
+{
+    if (!src || !skel || !world || !skin || !out || src==out || !skel->bones || !skel->bone_count ||
+        (src->vertex_count && !src->vertices) || (src->index_count && !src->indices) ||
+        (src->bone_binding_count && !src->bone_binding_names)) return DIV_ERR_INVALID;
+    *out=(div_bd_mesh_t){0};
+    if ((uint64_t)src->vertex_count*sizeof *out->vertices>SIZE_MAX || (uint64_t)src->index_count*sizeof *out->indices>SIZE_MAX ||
+        (uint64_t)src->bone_binding_count*sizeof(int32_t)>SIZE_MAX) return DIV_ERR_BOUNDS;
+    int32_t *map=src->bone_binding_count ? malloc((size_t)src->bone_binding_count*sizeof *map) : NULL;
+    out->vertices=src->vertex_count ? malloc((size_t)src->vertex_count*sizeof *out->vertices) : NULL;
+    out->indices=src->index_count ? malloc((size_t)src->index_count*sizeof *out->indices) : NULL;
+    out->bone_binding_names=src->bone_binding_count ? malloc((size_t)src->bone_binding_count*sizeof *out->bone_binding_names) : NULL;
+    if ((src->bone_binding_count && (!map || !out->bone_binding_names)) || (src->vertex_count && !out->vertices) || (src->index_count && !out->indices)) {
+        free(map); div_bd_gr2_free_mesh(out); return DIV_ERR_INTERNAL;
+    }
+    memcpy(out->name,src->name,sizeof out->name); out->vertex_count=src->vertex_count; out->index_count=src->index_count;
+    out->bone_binding_count=src->bone_binding_count;
+    if (src->vertex_count) memcpy(out->vertices,src->vertices,(size_t)src->vertex_count*sizeof *out->vertices);
+    if (src->index_count) memcpy(out->indices,src->indices,(size_t)src->index_count*sizeof *out->indices);
+    if (src->bone_binding_count) memcpy(out->bone_binding_names,src->bone_binding_names,(size_t)src->bone_binding_count*sizeof *out->bone_binding_names);
+    for (uint32_t i=0;i<src->bone_binding_count;i++) {
+        map[i]=-1; for (uint32_t j=0;j<skel->bone_count;j++) if (same_name(src->bone_binding_names[i],skel->bones[j].name)) { map[i]=(int32_t)j; break; }
+    }
+    div_bd_mat4_t identity={{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}};
+    for (uint32_t i=0;i<src->vertex_count;i++) {
+        div_bd_vertex_t *v=&out->vertices[i]; div_bd_vec3_t p={0}, norm={0};
+        if (src->bone_binding_count==1 && map[0]>=0) {
+            const div_bd_mat4_t *m=src->bounds_max.z<60 ? &world[map[0]] : &skin[map[0]];
+            p=transform_vec(m,v->pos,1); norm=transform_vec(m,v->normal,0);
+        } else if (src->bone_binding_count>1) {
+            for (unsigned k=0;k<4;k++) {
+                uint32_t b=v->bone_indices[k]; const div_bd_mat4_t *m=b<src->bone_binding_count && map[b]>=0 ? &skin[map[b]] : &identity;
+                div_bd_vec3_t a=transform_vec(m,v->pos,1), n=transform_vec(m,v->normal,0); float w=v->bone_weights[k];
+                p.x+=w*a.x; p.y+=w*a.y; p.z+=w*a.z; norm.x+=w*n.x; norm.y+=w*n.y; norm.z+=w*n.z;
+            }
+        } else { p=v->pos; norm=v->normal; }
+        float len=hypotf(hypotf(norm.x,norm.y),norm.z); if (len>0) { norm.x/=len; norm.y/=len; norm.z/=len; }
+        v->pos=p; v->normal=norm;
+        if (!i) out->bounds_min=out->bounds_max=p;
+        out->bounds_min.x=fminf(out->bounds_min.x,p.x); out->bounds_min.y=fminf(out->bounds_min.y,p.y); out->bounds_min.z=fminf(out->bounds_min.z,p.z);
+        out->bounds_max.x=fmaxf(out->bounds_max.x,p.x); out->bounds_max.y=fmaxf(out->bounds_max.y,p.y); out->bounds_max.z=fmaxf(out->bounds_max.z,p.z);
+        out->radius=fmaxf(out->radius,hypotf(hypotf(p.x,p.y),p.z));
+    }
+    out->foot_y_min=out->bounds_min.z; free(map); return DIV_OK;
 }

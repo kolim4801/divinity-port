@@ -18,6 +18,7 @@
 #include "divinity/render.h"
 #include "divinity/setup.h"
 #include "divinity/ui.h"
+#include "div_play_loop.h"
 #include "../setup/div_sha256.h"
 
 #include <errno.h>
@@ -49,10 +50,12 @@ typedef struct {
     const char *verify_extras, *editor_out;
     const char *replay_file;
     const char *save_dir;
+    const char *save_file, *cutscene_in, *cutscene_out;
     const uint8_t *replay_data;
     int32_t cam_tx, cam_ty;
     bool has_cam;
     uint32_t width, height, soak_ticks;
+    uint32_t max_frames;
     div_aspect_mode_t aspect;
     div_border_mode_t borders;
     uint32_t pan_speed_pct;
@@ -72,7 +75,8 @@ static void usage(void)
          "  --editor --editor-out DIR [--data-dir GAME_DIR]\n"
          "  --campaign dd1|bd|lmk|rift  --vanilla-rules | --modern-balance\n"
          "  --randomizer SEED  --data-dir PATH  --headless\n"
-         "  --save-dir DIR  --camera TX,TY\n"
+         "  --save-dir DIR  --save-file PATH  --camera TX,TY\n"
+         "  --decode-cutscene IN OUT\n"
          "  --nightmare  --pan-speed PCT\n"
          "  --widescreen  --aspect widescreen|4:3  --borders touch|controller|art|off\n"
          "  --replay [FILE]  Run DD1 replay (FILE: DIVR1 followed by 1200 records\n"
@@ -80,7 +84,38 @@ static void usage(void)
          "  --screenshot-internal FILE\n"
          "  --hd2d  --width W  --height H\n"
          "  --soak-dd1 | --soak-bd [--soak-ticks N]\n"
+         "  --max-frames N   Auto-exit interactive mode after N frames\n"
          "  --editor");
+}
+
+static int decode_cutscene(const char *in_path, const char *out_path)
+{
+    const size_t limit = 8u * 1024u * 1024u;
+    div_mpeg1_video_frame_t frame = {0};
+    uint8_t *buf = NULL;
+    FILE *file = fopen(in_path, "rb");
+    int result = 1;
+    if (file == NULL) goto done;
+    buf = malloc(limit);
+    if (buf == NULL) goto done;
+    size_t read_len = fread(buf, 1, limit, file);
+    if (ferror(file)) goto done;
+    if (div_mpeg1_video_decode_preview_iframe(buf, read_len, &frame) != DIV_OK) goto done;
+    div_framebuffer_t fb = {
+        .width = frame.width, .height = frame.height,
+        .stride_bytes = (size_t)frame.width * 4, .rgba = frame.rgba,
+        .capacity_bytes = frame.rgba_size
+    };
+    if (div_render_write_png_file(&fb, out_path) != DIV_OK) goto done;
+    printf("cutscene=%s %" PRIu32 "x%" PRIu32 " type=%" PRIu32 " frame=%" PRIu32 " fnv1a=%016" PRIx64 "\n",
+           in_path, frame.width, frame.height, frame.picture_type, frame.frame_index,
+           div_render_hash_fnv1a64(frame.rgba, frame.rgba_size));
+    result = 0;
+done:
+    if (file != NULL) fclose(file);
+    div_mpeg1_video_frame_free(&frame);
+    free(buf);
+    return result;
 }
 
 static int probe(const config_t *cfg)
@@ -685,28 +720,6 @@ static div_status_t start_aleroth(const config_t *cfg, div_renderer_t *renderer,
     return status;
 }
 
-static void screenshot_dd1_hero(div_world_scene_t *scene, div_framebuffer_t *fb)
-{
-    const div_sprite_rgba_t *sp = div_world_scene_sprite(scene, 12, 43);
-    if (!sp || !sp->rgba || !sp->height ||
-        (size_t)sp->width > sp->rgba_size / 4u / sp->height) return;
-    int64_t left = (int64_t)fb->width / 2 - sp->width / 2;
-    int64_t top = (int64_t)fb->height / 2 + 44 - sp->height;
-    div_bd_draw_actor_ground_fx(fb->rgba, fb->width, fb->height, fb->stride_bytes,
-                                (float)(fb->width / 2), (float)(fb->height / 2 + 44),
-                                19.0f, 0x3048e8u);
-    for (uint32_t y = 0; y < sp->height; ++y) for (uint32_t x = 0; x < sp->width; ++x) {
-        int64_t dx = left + x, dy = top + y;
-        if (dx < 0 || dy < 0 || dx >= fb->width || dy >= fb->height) continue;
-        const uint8_t *src = sp->rgba + ((size_t)y * sp->width + x) * 4u;
-        uint8_t *dst = fb->rgba + (size_t)dy * fb->stride_bytes + (size_t)dx * 4u;
-        unsigned a = src[3];
-        for (size_t k = 0; k < 3; ++k)
-            dst[k] = (uint8_t)((src[k] * a + dst[k] * (255u - a) + 127u) / 255u);
-        dst[3] = 255;
-    }
-}
-
 static int screenshot(const config_t *cfg, const div_render_snapshot_t *replay_snapshot)
 {
     if (cfg->campaign != DIV_CAMPAIGN_DD1 && cfg->campaign != DIV_CAMPAIGN_BD) {
@@ -740,15 +753,37 @@ static int screenshot(const config_t *cfg, const div_render_snapshot_t *replay_s
             }
             if (status == DIV_OK)
                 status = div_fb_init(&fb, (uint32_t)layout.game.w, (uint32_t)layout.game.h);
-            if (status == DIV_OK)
-                status = div_world_scene_render(&scene, fb.rgba, fb.width, fb.height,
-                                                fb.stride_bytes, cam_tx, cam_ty, cfg->hd2d,
-                                                false, cfg->campaign == DIV_CAMPAIGN_BD);
+            if (status == DIV_OK) {
+                int64_t cam_x = (int64_t)cam_tx * 64 - (int64_t)fb.width / 2;
+                int64_t cam_y = (int64_t)cam_ty * 64 - (int64_t)fb.height / 2;
+                if (cfg->campaign == DIV_CAMPAIGN_DD1) {
+                    div_world_actor_overlay_t actors[4];
+                    int64_t hero_x = (int64_t)cam_tx * 64 + 16;
+                    int64_t hero_y = (int64_t)cam_ty * 64 + 32;
+                    if (cam_tx >= 114 && cam_tx <= 126 && cam_ty >= 300 && cam_ty <= 310) {
+                        hero_x = 118 * 64 + 32;
+                        hero_y = 304 * 64 + 16;
+                    }
+                    size_t actor_count = div_play_dd1_showcase_actors(
+                        hero_x, hero_y, actors, 4);
+                    status = div_world_scene_render_px(&scene, fb.rgba, fb.width, fb.height,
+                        fb.stride_bytes, cam_x, cam_y, cfg->hd2d, false, false, actors, actor_count);
+                } else {
+                    if (!cfg->has_cam) {
+                        if (cam_ty > 300) {
+                            cam_x = 172 * 64 + 64 - (int64_t)fb.width / 2;
+                            cam_y = 585 * 64 + 64 - (int64_t)fb.height / 2;
+                        } else {
+                            cam_y = ((int64_t)cam_ty + 1) * 64 - (int64_t)fb.height / 2;
+                        }
+                    }
+                    status = div_world_scene_render_px(&scene, fb.rgba, fb.width, fb.height,
+                        fb.stride_bytes, cam_x, cam_y, cfg->hd2d, false, true, NULL, 0);
+                }
+            }
             if (status == DIV_OK && cfg->campaign == DIV_CAMPAIGN_BD)
                 status = div_bd_composite_real_characters(cfg->data_dir, fb.rgba, fb.width,
                                                           fb.height, fb.stride_bytes, cam_ty, cfg->hd2d);
-            if (status == DIV_OK && cfg->campaign == DIV_CAMPAIGN_DD1)
-                screenshot_dd1_hero(&scene, &fb);
             if (status == DIV_OK)
                 div_world_scene_render_hud(&scene, fb.rgba, fb.width, fb.height, fb.stride_bytes,
                                            cfg->campaign == DIV_CAMPAIGN_BD, cam_ty);
@@ -1018,7 +1053,7 @@ static int run_dd1_session(const config_t *cfg, div_render_snapshot_t *out_final
     if (!start_dd1_session(cfg))
         goto done;
     if (cfg->soak) {
-        const div_platform_config_t platform_cfg = {.width = cfg->width, .height = cfg->height};
+        const div_platform_config_t platform_cfg = {.width = cfg->width, .height = cfg->height, .headless = true};
         error = "soak rendering initialization";
         if (start_aleroth(cfg, &renderer, &fb, cfg->width, cfg->height) != DIV_OK ||
             div_platform_init(&platform, &platform_cfg) != DIV_OK)
@@ -1187,15 +1222,15 @@ int main(int argc, char **argv)
             !strcmp(arg, "--manifest") || !strcmp(arg, "--verify-manifest") ||
             !strcmp(arg, "--verify-real-data") || !strcmp(arg, "--verify-extras") ||
             !strcmp(arg, "--editor-out") ||
-            !strcmp(arg, "--data-dir") || !strcmp(arg, "--save-dir") ||
+            !strcmp(arg, "--data-dir") || !strcmp(arg, "--save-dir") || !strcmp(arg, "--save-file") ||
             !strcmp(arg, "--camera") || !strcmp(arg, "--width") ||
-            !strcmp(arg, "--height") || !strcmp(arg, "--soak-ticks") ||
+            !strcmp(arg, "--height") || !strcmp(arg, "--soak-ticks") || !strcmp(arg, "--max-frames") ||
             !strcmp(arg, "--input-script") || !strcmp(arg, "--screenshot-internal") ||
             !strcmp(arg, "--join") || !strcmp(arg, "--aspect") ||
             !strcmp(arg, "--borders") || !strcmp(arg, "--pan-speed")) {
             if (i + 1 >= argc || (argv[i + 1][0] == '-' &&
                 strcmp(arg, "--width") && strcmp(arg, "--height") &&
-                strcmp(arg, "--soak-ticks") && strcmp(arg, "--pan-speed") &&
+                strcmp(arg, "--soak-ticks") && strcmp(arg, "--max-frames") && strcmp(arg, "--pan-speed") &&
                 strcmp(arg, "--camera"))) {
                 fprintf(stderr, "missing value for %s\n", arg);
                 return 1;
@@ -1206,7 +1241,16 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
-        if (!strcmp(arg, "--help")) help = true;
+        if (!strcmp(arg, "--decode-cutscene")) {
+            if (i + 2 >= argc || !*argv[i + 1] || !*argv[i + 2] ||
+                argv[i + 1][0] == '-' || argv[i + 2][0] == '-') {
+                fputs("missing values for --decode-cutscene\n", stderr);
+                return 1;
+            }
+            cfg.cutscene_in = argv[++i];
+            cfg.cutscene_out = argv[++i];
+        }
+        else if (!strcmp(arg, "--help")) help = true;
         else if (!strcmp(arg, "--version")) version = true;
         else if (!strcmp(arg, "--abi-probe")) cfg.probe = true;
         else if (!strcmp(arg, "--setup")) cfg.setup = true;
@@ -1248,17 +1292,19 @@ int main(int argc, char **argv)
         else if (!strcmp(arg, "--soak-dd1")) cfg.soak = true;
         else if (!strcmp(arg, "--soak-bd")) cfg.soak_bd = true;
         else if (!strcmp(arg, "--width") || !strcmp(arg, "--height") ||
-                 !strcmp(arg, "--soak-ticks")) {
+                 !strcmp(arg, "--soak-ticks") || !strcmp(arg, "--max-frames")) {
             intmax_t number;
             errno = 0;
             if (!parse_cli_number(value, &number) || errno == ERANGE ||
-                number <= 0 || (uintmax_t)number > UINT32_MAX) {
+                number < 0 || (number == 0 && strcmp(arg, "--max-frames")) ||
+                (uintmax_t)number > UINT32_MAX) {
                 fprintf(stderr, "invalid value for %s: %s\n", arg, value);
                 return 1;
             }
             if (!strcmp(arg, "--width")) cfg.width = (uint32_t)number;
             else if (!strcmp(arg, "--height")) cfg.height = (uint32_t)number;
-            else cfg.soak_ticks = (uint32_t)number;
+            else if (!strcmp(arg, "--soak-ticks")) cfg.soak_ticks = (uint32_t)number;
+            else cfg.max_frames = (uint32_t)number;
         }
         else if (!strcmp(arg, "--host")) {
             fputs("--host is not implemented\n", stderr);
@@ -1313,6 +1359,7 @@ int main(int argc, char **argv)
         else if (!strcmp(arg, "--editor-out")) cfg.editor_out = value;
         else if (!strcmp(arg, "--data-dir")) cfg.data_dir = value;
         else if (!strcmp(arg, "--save-dir")) cfg.save_dir = value;
+        else if (!strcmp(arg, "--save-file")) cfg.save_file = value;
         else if (!strcmp(arg, "--camera")) {
             const char *digits = (*value == '-' || *value == '+') ? value + 1 : value;
             char *end;
@@ -1361,7 +1408,7 @@ int main(int argc, char **argv)
         }
     }
     if (help) { usage(); return 0; }
-    if (version) { puts("divinity-port 1.0.0 (abi=1)"); return 0; }
+    if (version) { puts("divinity-port 1.2.0 (abi=1)"); return 0; }
     if (cfg.replay && cfg.soak_bd) {
         fputs("--replay cannot be combined with --soak-bd\n", stderr);
         return 1;
@@ -1399,15 +1446,16 @@ int main(int argc, char **argv)
         (unsigned)cfg.verify + (unsigned)(cfg.real_data != NULL) +
         (unsigned)(cfg.verify_extras != NULL) + (unsigned)cfg.editor +
         (unsigned)(cfg.replay && (!cfg.soak || !cfg.replay_file)) +
-        (unsigned)cfg.soak + (unsigned)cfg.soak_bd +
+        (unsigned)cfg.soak + (unsigned)cfg.soak_bd + (unsigned)(cfg.cutscene_in != NULL) +
         (unsigned)(cfg.screenshot != NULL && !cfg.replay && !cfg.soak && !cfg.soak_bd);
     if (primary_modes > 1) {
         fputs("conflicting primary modes: choose only one of --abi-probe, --setup, "
               "--verify-manifest, --verify-real-data, --verify-extras, --editor, "
-              "--replay, --soak-dd1, --soak-bd or standalone --screenshot-internal\n",
+              "--replay, --soak-dd1, --soak-bd, --decode-cutscene or standalone --screenshot-internal\n",
               stderr);
         return 1;
     }
+    if (cfg.cutscene_in) return decode_cutscene(cfg.cutscene_in, cfg.cutscene_out);
     if (cfg.probe) return probe(&cfg);
     if (cfg.replay && cfg.campaign_explicit && cfg.campaign != DIV_CAMPAIGN_DD1) {
         fputs("--replay supports only --campaign dd1\n", stderr);
@@ -1454,6 +1502,17 @@ int main(int argc, char **argv)
     if (result != 0) return result;
     if (cfg.screenshot) return screenshot(&cfg, final_snapshot.tick ? &final_snapshot : NULL);
     if (cfg.soak || cfg.soak_bd || cfg.replay) return 0;
+    if (cfg.data_dir != NULL && (cfg.campaign == DIV_CAMPAIGN_DD1 || cfg.campaign == DIV_CAMPAIGN_BD)) {
+        const div_play_config_t pcfg = {
+            .campaign = cfg.campaign, .data_dir = cfg.data_dir, .save_dir = cfg.save_dir,
+            .save_file = cfg.save_file,
+            .width = cfg.width, .height = cfg.height, .rules = cfg.rules,
+            .pan_speed_pct = cfg.pan_speed_pct, .max_frames = cfg.max_frames,
+            .start_cam_tx = cfg.cam_tx, .start_cam_ty = cfg.cam_ty, .has_cam = cfg.has_cam,
+            .hd2d = cfg.hd2d, .headless = cfg.headless, .aspect = cfg.aspect, .borders = cfg.borders
+        };
+        return div_play_run_interactive(&pcfg);
+    }
     printf("L0 shell: campaign=%s rules=%s randomizer=%s seed=%" PRIu64
            " data-dir=%s headless=%d replay=%s input-script=%s screenshot=%s"
            " host=%d join=%s editor=%d pan_speed=%" PRIu32 "\n", cfg.campaign_name,

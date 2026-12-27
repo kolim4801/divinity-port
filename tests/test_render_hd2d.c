@@ -34,7 +34,7 @@ static void send_event(div_platform_t *p, div_platform_event_t e)
 static void test_platform(void)
 {
     div_platform_t p;
-    div_platform_config_t cfg = {.width = 640, .height = 360};
+    div_platform_config_t cfg = {.width = 640, .height = 360, .headless = true};
     OK(div_platform_init(&p, &cfg));
     CHECK(p.backend == DIV_PLATFORM_HEADLESS);
     div_platform_set_dpi_scale(&p, .1f); CHECK(p.dpi_scale == 1.f);

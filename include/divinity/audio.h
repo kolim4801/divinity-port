@@ -188,6 +188,38 @@ typedef struct {
     div_openal_status_t status;
 } div_openal_bridge_t;
 
+#define DIV_LIVE_AUDIO_MAX_SFX 8u
+typedef struct {
+    div_eax_dsp_t dsp;
+    div_openal_bridge_t oal;
+    float *music_pcm;
+    uint32_t music_frames;
+    float *ambient_pcm;
+    uint32_t ambient_frames;
+    float *sfx_pcm[DIV_LIVE_AUDIO_MAX_SFX];
+    uint32_t sfx_frames[DIV_LIVE_AUDIO_MAX_SFX];
+    uint32_t oal_source;
+    uint32_t oal_buffers[4];
+    bool oal_streaming;
+    bool music_loaded;
+    bool sfx_loaded;
+    bool muted;
+    bool initialized;
+    uint64_t frames_mixed;
+    double rms_accum;
+    uint64_t rms_samples;
+    double peak_rms;
+} div_live_audio_t;
+
+div_status_t div_live_audio_decode_wav(const uint8_t *data, size_t len, float **out_mono_48k, uint32_t *out_frames);
+div_status_t div_live_audio_decode_ogg(const uint8_t *data, size_t len, float **out_mono_48k, uint32_t *out_frames);
+div_status_t div_live_audio_init(div_live_audio_t *audio, const char *data_dir, bool is_bd, bool headless);
+void div_live_audio_play_sfx(div_live_audio_t *audio, uint32_t sfx_slot, float gain);
+void div_live_audio_tick(div_live_audio_t *audio, uint32_t frames);
+void div_live_audio_set_muted(div_live_audio_t *audio, bool muted);
+void div_live_audio_shutdown(div_live_audio_t *audio);
+
+
 typedef enum {
     DIV_MUSIC_MASTER_CLASSIC = 0,
     DIV_MUSIC_MASTER_REMASTERED = 1
