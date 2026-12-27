@@ -14,7 +14,7 @@ extern "C" {
 #define DIV_AUDIO_MAX_VOICES 32u
 #define DIV_EAX_FDN_LINES 4u
 #define DIV_EAX_MAX_DELAY_SAMPLES 8192u
-#define DIV_EAX_EARLY_BUF_SAMPLES 2048u
+#define DIV_EAX_EARLY_BUF_SAMPLES 8192u
 
 typedef enum {
     DIV_EAX_CATACOMBS,
@@ -77,6 +77,15 @@ typedef struct {
     float occlusion_wet_send_target;
     float lpf_state;
     uint64_t last_ray_tick;
+    double aa_ic1[6];
+    double aa_ic2[6];
+    double aa_prev_sample;
+    double aa_curr_sample;
+    size_t aa_index;
+    uint32_t aa_tail_frames;
+    bool aa_primed;
+    double aa_blend;
+    bool aa_tail_active;
 } div_audio_voice_t;
 
 typedef struct {
@@ -87,6 +96,8 @@ typedef struct {
     div_eax_params_t crossfade_start_params;
     size_t crossfade_total_frames;
     size_t crossfade_pos_frames;
+    float preset_weights[DIV_EAX_PRESET_COUNT];
+    float preset_start_weights[DIV_EAX_PRESET_COUNT];
     float fdn_delay[DIV_EAX_FDN_LINES][DIV_EAX_MAX_DELAY_SAMPLES];
     float early_buffer[DIV_EAX_EARLY_BUF_SAMPLES];
     size_t fdn_write_indices[DIV_EAX_FDN_LINES];
@@ -121,6 +132,7 @@ typedef struct {
     uint32_t door_open_mask;
     uint32_t cache_version;
     uint32_t max_rays_per_tick;
+    uint64_t instance_id;
 } div_occlusion_map_t;
 
 typedef struct {
@@ -139,13 +151,22 @@ typedef struct {
     uint32_t listener_tile[2];
     uint32_t voice_tile[2];
     div_occlusion_result_t result;
+    float listener_pos[2];
+    float voice_pos[2];
 } div_occlusion_cache_entry_t;
 
 typedef struct {
     div_occlusion_cache_entry_t entries[DIV_AUDIO_MAX_VOICES];
+    const div_occlusion_map_t *map_ptr;
+    uint64_t map_instance_id;
+    const div_occlusion_tile_t *tiles_ptr;
+    uint32_t map_width;
+    uint32_t map_height;
+    float map_tile_size;
     uint32_t door_mask_stamp;
     uint64_t last_tick;
     uint32_t rays_used_last_tick;
+    bool has_tick;
 } div_occlusion_cache_t;
 
 typedef struct {
@@ -231,6 +252,12 @@ typedef struct {
     float eq_low_state[2];
     float eq_high_state[2];
     div_vorbis_hook_t vorbis_hook;
+    div_vorbis_hook_t mp3_hook;
+    float current_fade_start_weight;
+    div_music_slot_t retiring[4];
+    size_t retiring_pos[4];
+    size_t retiring_total[4];
+    float retiring_start_gain[4];
 } div_soundtrack_mixer_t;
 
 div_status_t div_eax_get_preset_params(div_eax_preset_t preset,
@@ -289,6 +316,8 @@ void div_soundtrack_set_mastering(div_soundtrack_mixer_t *mixer,
                                   div_music_mastering_mode_t mastering);
 void div_soundtrack_set_vorbis_hook(div_soundtrack_mixer_t *mixer,
                                     div_vorbis_hook_t hook);
+void div_soundtrack_set_mp3_hook(div_soundtrack_mixer_t *mixer,
+                                 div_vorbis_hook_t hook);
 /* Decode a WAV or hooked Vorbis cue at the mixer rate into caller-owned PCM.
  * The buffer must remain available until its slot stops playing. */
 div_status_t div_soundtrack_start_cue(div_soundtrack_mixer_t *mixer, uint16_t cue_id,
