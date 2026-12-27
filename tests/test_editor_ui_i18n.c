@@ -167,6 +167,13 @@ static void test_i18n(void)
     CHECK(strcmp(div_i18n_get(&table, "cmp_7"), "Hello") == 0);
     CHECK(div_i18n_load_gsm_buf(&table, DIV_LANG_EN, csv, strlen(csv), "gsm_", &loaded) == DIV_OK && loaded == 2);
     CHECK(strcmp(div_i18n_get(&table, "gsm_1_42"), "First") == 0);
+    /* UTF-8 German localization round-trip and EN fallback guard. */
+    const char de_json[] = "{\"umlaut\":\"Uebung \xC3\xA4\xC3\xB6\xC3\xBC\"}";
+    CHECK(div_i18n_load_json_str(&table, DIV_LANG_DE, de_json, strlen(de_json), &loaded) == DIV_OK && loaded == 1);
+    div_i18n_set_lang(&table, DIV_LANG_DE);
+    CHECK(strcmp(div_i18n_get(&table, "umlaut"), "Uebung \xC3\xA4\xC3\xB6\xC3\xBC") == 0);
+    div_i18n_set_lang(&table, DIV_LANG_EN);
+    CHECK(strcmp(div_i18n_get(&table, "umlaut"), "umlaut") == 0);
 }
 
 static void test_jukebox(void)
@@ -332,7 +339,12 @@ static void test_files(void)
     CHECK(museum.apackedb.count == 1 && museum.apackedi.count == 1 && museum.tga.count == 1 && museum.wav.count == 1);
     CHECK(museum.data000.count == 1 && museum.dia.count == 1 && museum.fnt.count == 1 && museum.wav.invalid == 1);
     CHECK(div_lmk_museum_format_report(&museum, report_text, sizeof report_text) == DIV_OK);
-    CHECK(strstr(report_text, "APACKEDB") != NULL);
+    CHECK(strstr(report_text, "APACKEDB") != NULL && strstr(report_text, "APACKEDI") != NULL);
+    CHECK(strstr(report_text, "TGA") != NULL && strstr(report_text, "WAV") != NULL);
+    CHECK(strstr(report_text, "000") != NULL && strstr(report_text, "DIA") != NULL && strstr(report_text, "FNT") != NULL);
+    CHECK(strstr(report_text, "dirs=") != NULL && strstr(report_text, "files=") != NULL && strstr(report_text, "pair=") != NULL);
+    char tiny_buf[8];
+    CHECK(div_lmk_museum_format_report(&museum, tiny_buf, sizeof tiny_buf) != DIV_OK);
     for (size_t i = 0; i < 7; ++i) remove_file(base, museum_files[i]);
     for (size_t i = 0; i < 4; ++i) remove_file(mod, tracks[i]);
     remove_file(base, "sample.pdf"); remove_file(base, "shared.dat"); remove_file(mod, "shared.dat");
