@@ -465,14 +465,25 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
                     }
                 }
             } else {
-                div_osiris_compiled_story_t cs = {0};
-                if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
-                    rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
-                    rt->osiris_string_count = cs.info.section_word1;
-                    for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i)
-                        (void)div_ada_osiris_assert_fact(1000u + i, cs.funcs[i].arity, cs.funcs[i].tail_count);
-                    div_story000_compiled_free(&cs);
-                } else if (div_story000_parse(buf, len, &info, NULL, 0) == DIV_OK) rt->osiris_string_count = info.section_word1;
+                div_osiris_story_db_t db = {0};
+                if (div_story000_parse_full(buf, len, &db) == DIV_OK) {
+                    rt->story_db = db;
+                    rt->has_story_db = true;
+                    rt->compiled_func_count = db.func_count;
+                    rt->compiled_rete_count = db.rete_node_count;
+                    rt->osiris_string_count = db.info.section_word1;
+                    for (uint32_t i = 0; i < db.func_count && i < 256u; ++i)
+                        (void)div_ada_osiris_assert_fact(1000u + i, 0u, 0u);
+                } else {
+                    div_osiris_compiled_story_t cs = {0};
+                    if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
+                        rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
+                        rt->osiris_string_count = cs.info.section_word1;
+                        for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i)
+                            (void)div_ada_osiris_assert_fact(1000u + i, cs.funcs[i].arity, cs.funcs[i].tail_count);
+                        div_story000_compiled_free(&cs);
+                    } else if (div_story000_parse(buf, len, &info, NULL, 0) == DIV_OK) rt->osiris_string_count = info.section_word1;
+                }
             }
             free(buf);
         }
@@ -512,12 +523,22 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
         else {
             buf = load(data_dir, "savegames/BD_ACT1_START/story.000", &len);
             if (buf) {
-                div_osiris_compiled_story_t cs = {0};
-                if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
-                    rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
-                    for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i)
-                        (void)div_ada_osiris_assert_fact(1000u + i, cs.funcs[i].arity, cs.funcs[i].tail_count);
-                    div_story000_compiled_free(&cs);
+                div_osiris_story_db_t db = {0};
+                if (div_story000_parse_full(buf, len, &db) == DIV_OK) {
+                    rt->story_db = db;
+                    rt->has_story_db = true;
+                    rt->compiled_func_count = db.func_count;
+                    rt->compiled_rete_count = db.rete_node_count;
+                    for (uint32_t i = 0; i < db.func_count && i < 256u; ++i)
+                        (void)div_ada_osiris_assert_fact(1000u + i, 0u, 0u);
+                } else {
+                    div_osiris_compiled_story_t cs = {0};
+                    if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
+                        rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
+                        for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i)
+                            (void)div_ada_osiris_assert_fact(1000u + i, cs.funcs[i].arity, cs.funcs[i].tail_count);
+                        div_story000_compiled_free(&cs);
+                    }
                 }
                 free(buf);
             }
@@ -887,9 +908,119 @@ uint32_t div_story_runtime_completed_count(const div_story_runtime_t *rt)
     if (rt) for (uint32_t i = 0; i < rt->quest_count; ++i) if (rt->quests[i].state == DIV_QUEST_COMPLETED) ++n;
     return n;
 }
+
+static bool ci_eq(const char *a, const char *b)
+{
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        ++a; ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+const div_osiris_npc_dialog_bind_t *div_story_runtime_find_npc_dialog(const div_story_runtime_t *rt, const char *npc_name)
+{
+    if (!rt || !rt->has_story_db || !npc_name || !npc_name[0]) return NULL;
+    for (uint32_t i = 0; i < rt->story_db.npc_dialog_count; ++i) {
+        if (ci_eq(rt->story_db.npc_dialogs[i].npc_name, npc_name))
+            return &rt->story_db.npc_dialogs[i];
+    }
+    return NULL;
+}
+
+const div_osiris_trade_bind_t *div_story_runtime_find_trader(const div_story_runtime_t *rt, const char *npc_name)
+{
+    if (!rt || !rt->has_story_db || !npc_name || !npc_name[0]) return NULL;
+    for (uint32_t i = 0; i < rt->story_db.trader_count; ++i) {
+        if (ci_eq(rt->story_db.traders[i].npc_name, npc_name))
+            return &rt->story_db.traders[i];
+    }
+    return NULL;
+}
+
+uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div_story_callbacks_t *cbs, void *user)
+{
+    if (!rt || !rt->has_story_db) return 0u;
+    uint32_t dispatched = 0u;
+    /* Register parsed goals into Ada Osiris VM (up to arena capacity). */
+    for (uint32_t g = 0; g < rt->story_db.goal_count && g < DIV_OSIRIS_MAX_GOALS; ++g) {
+        const div_osiris_goal_record_t *gr = &rt->story_db.goals[g];
+        uint32_t parent_id = gr->parent_count ? gr->parent_ids[0] : 0u;
+        uint32_t gid = 1000u + gr->id;
+        (void)div_ada_osiris_register_goal(gid, parent_id ? 1000u + parent_id : 0u);
+        if (gr->completed) (void)div_ada_osiris_assert_fact(3000u + gr->id, gid, 1u);
+    }
+    for (uint32_t i = 0; i < rt->story_db.call_count; ++i) {
+        const div_osiris_call_t *c = &rt->story_db.calls[i];
+        if (c->is_marker || c->is_exit) continue;
+        if (strcmp(c->name, "SetHitpoints") == 0 && c->argc >= 2u && c->args[0].str_val[0]) {
+            if (cbs && cbs->on_set_hp) cbs->on_set_hp(user, c->args[0].str_val, c->args[1].int_val);
+            ++dispatched;
+        } else if (strcmp(c->name, "Resurrect") == 0 && c->argc >= 1u && c->args[0].str_val[0]) {
+            if (cbs && cbs->on_resurrect) cbs->on_resurrect(user, c->args[0].str_val);
+            ++dispatched;
+        } else if (strcmp(c->name, "SetQuestStatus") == 0 && c->argc >= 2u && c->args[0].str_val[0]) {
+            if (cbs && cbs->on_quest_update) cbs->on_quest_update(user, c->args[0].str_val, c->args[1].int_val);
+            ++dispatched;
+        } else if ((strcmp(c->name, "DefaultDialog") == 0 || strcmp(c->name, "DefaultNpcDialog") == 0) &&
+                   c->argc >= 2u && c->args[0].str_val[0]) {
+            if (cbs && cbs->on_start_dialog) cbs->on_start_dialog(user, c->args[0].str_val, c->args[1].str_val);
+            ++dispatched;
+        } else if (strcmp(c->name, "StartDialog") == 0 && c->argc >= 2u && c->args[0].str_val[0]) {
+            if (cbs && cbs->on_start_dialog) cbs->on_start_dialog(user, c->args[0].str_val, c->args[1].str_val);
+            ++dispatched;
+        } else if (strcmp(c->name, "SetAlignmentRelation") == 0 && c->argc >= 3u && c->args[2].int_val < 0) {
+            if (cbs && cbs->on_set_enemy) cbs->on_set_enemy(user, c->args[0].str_val, c->args[1].str_val);
+            ++dispatched;
+        } else if (strcmp(c->name, "Trader") == 0 || strcmp(c->name, "IsTrader") == 0) {
+            const div_osiris_trade_bind_t *tr = div_story_runtime_find_trader(rt, c->args[0].str_val);
+            if (tr && cbs && cbs->on_set_trader)
+                cbs->on_set_trader(user, tr->npc_name, tr->table_name, tr->buy_pct, tr->sell_pct, tr->gold);
+            ++dispatched;
+        }
+    }
+    step(rt);
+    rt->init_calls_dispatched += dispatched;
+    return dispatched;
+}
+
+uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine_event_t ev,
+                                      const char *subject, int32_t arg0, int32_t arg1,
+                                      const div_story_callbacks_t *cbs, void *user)
+{
+    if (!rt || ev == DIV_OSI_EV_NONE) return 0u;
+    uint32_t fired = 0u;
+    (void)div_ada_osiris_assert_fact(2000u + (uint32_t)ev, (uint32_t)arg0, (uint32_t)arg1);
+    if (rt->has_story_db && subject && subject[0]) {
+        if (ev == DIV_OSI_EV_DIALOG_STARTED || ev == DIV_OSI_EV_DIALOG_ENDED) {
+            for (uint32_t i = 0; i < rt->story_db.quest_event_count; ++i) {
+                const div_osiris_quest_event_bind_t *q = &rt->story_db.quest_events[i];
+                if (ci_eq(q->dialog_name, subject) || ci_eq(q->event_name, subject)) {
+                    if (cbs && cbs->on_quest_update) cbs->on_quest_update(user, q->quest_name, q->status);
+                    ++fired;
+                }
+            }
+        } else if (ev == DIV_OSI_EV_GLOBAL_FLAG_SET) {
+            if (cbs && cbs->on_set_flag) cbs->on_set_flag(user, subject, arg0);
+            ++fired;
+        } else if (ev == DIV_OSI_EV_TELEPORT) {
+            if (cbs && cbs->on_teleport) cbs->on_teleport(user, subject);
+            ++fired;
+        } else if (ev == DIV_OSI_EV_OBJECT_USED) {
+            if (cbs && cbs->on_open_door) cbs->on_open_door(user, subject);
+            ++fired;
+        }
+    }
+    step(rt);
+    rt->events_dispatched += fired + 1u;
+    return fired;
+}
+
 void div_story_runtime_free(div_story_runtime_t *rt)
 {
     if (rt) {
+        if (rt->has_story_db) div_story000_db_free(&rt->story_db);
         div_text_cmp_free(&rt->text_table); div_dd1_dialog_ids_free(&rt->dd1_ids);
         div_dd1_dialog_txt_free(&rt->dd1_txt); div_dd1_dialogs_div_free(&rt->dd1_div);
         free(rt->all_quests); free(rt->all_bd_dialogs); memset(rt, 0, sizeof(*rt));

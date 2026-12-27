@@ -700,6 +700,78 @@ static void set_party_active(div_world_sim_t *sim, uint32_t next)
     }
 }
 
+typedef struct {
+    play_t *p;
+    div_world_sim_t *sim;
+    div_story_runtime_t *story;
+    uint32_t callbacks_fired;
+} story_cb_ctx_t;
+
+static void cb_story_set_hp(void *user, const char *npc_name, int32_t hp)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !npc_name || hp <= 0) return;
+    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[i];
+        if (e->name[0] && strstr(npc_name, e->name) != NULL) {
+            e->max_hp = hp; e->hp = hp;
+        }
+    }
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_set_trader(void *user, const char *npc_name, const char *table_name,
+                                int32_t buy_pct, int32_t sell_pct, int32_t gold)
+{
+    story_cb_ctx_t *ctx = user;
+    (void)table_name; (void)buy_pct; (void)sell_pct; (void)gold;
+    if (!ctx || !npc_name) return;
+    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[i];
+        if (e->name[0] && strstr(npc_name, e->name) != NULL) e->is_merchant = true;
+    }
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_quest_update(void *user, const char *quest_name, int32_t status)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !quest_name || !quest_name[0]) return;
+    uint8_t st = status >= 2 ? DIV_QUEST_COMPLETED : (status == 1 ? DIV_QUEST_ACTIVE : DIV_QUEST_INACTIVE);
+    for (uint32_t i = 0; i < ctx->story->quest_count; ++i) {
+        if (ctx->story->quests[i].title[0] && strstr(quest_name, ctx->story->quests[i].title) != NULL)
+            ctx->story->quests[i].state = st;
+    }
+    for (uint32_t i = 0; i < ctx->story->all_quest_count; ++i) {
+        if (ctx->story->all_quests[i].title[0] && strstr(quest_name, ctx->story->all_quests[i].title) != NULL)
+            ctx->story->all_quests[i].state = st;
+    }
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_add_xp(void *user, int32_t xp)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || xp <= 0 || xp > 100000) return;
+    if (ctx->sim->hero.xp <= 100000000 - xp) ctx->sim->hero.xp += xp;
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_noop_dialog(void *user, const char *a, const char *b) { (void)a; (void)b; if (user) ++((story_cb_ctx_t *)user)->callbacks_fired; }
+static void cb_story_noop_flag(void *user, const char *a, int32_t b) { (void)a; (void)b; if (user) ++((story_cb_ctx_t *)user)->callbacks_fired; }
+
+static div_story_callbacks_t make_story_cbs(void)
+{
+    return (div_story_callbacks_t){
+        .on_set_hp = cb_story_set_hp,
+        .on_set_trader = cb_story_set_trader,
+        .on_quest_update = cb_story_quest_update,
+        .on_add_xp = cb_story_add_xp,
+        .on_start_dialog = cb_story_noop_dialog,
+        .on_set_flag = cb_story_noop_flag
+    };
+}
+
 static void sync_paused(play_t *p, div_world_sim_t *sim)
 {
     p->paused=sim->paused;
@@ -714,6 +786,12 @@ static void choose_dialog(play_t *p, div_world_sim_t *sim, div_story_runtime_t *
     uint8_t effect=ch->effect; char msg[128]={0};
     uint32_t before_done = div_story_runtime_completed_count(story);
     if (div_story_runtime_choose(story,ch,msg,sizeof msg)!=DIV_OK) return;
+    {
+        story_cb_ctx_t sctx = {p, sim, story, 0};
+        div_story_callbacks_t cbs = make_story_cbs();
+        if (effect == DIV_DLG_EFF_CLOSE)
+            (void)div_story_runtime_fire_event(story, DIV_OSI_EV_DIALOG_ENDED, dlg->speaker, (int32_t)npc, 0, &cbs, &sctx);
+    }
     if (msg[0]) set_toast(p,msg);
     switch (effect) {
     case DIV_DLG_EFF_HEAL: sim->hero.hp=sim->hero.max_hp; sim->hero.mp=sim->hero.max_mp; break;
@@ -752,7 +830,18 @@ static void interact(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story
     if (div_world_sim_interact_entity(sim,story,id,&dialog,npc,msg,sizeof msg)) {
         if (msg[0]) set_toast(p,msg);
         div_live_audio_play_sfx(&p->audio,1,0.4f);
-        if (dialog) { *stage=0; div_story_runtime_build_dialog(story,bd,*npc,*stage,dlg); open_modal(p,5); }
+        if (dialog) {
+            *stage=0;
+            div_story_runtime_build_dialog(story,bd,*npc,*stage,dlg);
+            story_cb_ctx_t sctx = {p, sim, story, 0};
+            div_story_callbacks_t cbs = make_story_cbs();
+            (void)div_story_runtime_fire_event(story, DIV_OSI_EV_DIALOG_STARTED, dlg->speaker, (int32_t)*npc, 0, &cbs, &sctx);
+            open_modal(p,5);
+        } else {
+            story_cb_ctx_t sctx = {p, sim, story, 0};
+            div_story_callbacks_t cbs = make_story_cbs();
+            (void)div_story_runtime_fire_event(story, DIV_OSI_EV_OBJECT_USED, "object", (int32_t)id, 0, &cbs, &sctx);
+        }
     }
 }
 static void save_game(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story, const char *path)
@@ -1095,6 +1184,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
     }
     (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
+    {
+        story_cb_ctx_t sctx = {&p, &sim, &story, 0};
+        div_story_callbacks_t cbs = make_story_cbs();
+        (void)div_story_runtime_execute_init_goals(&story, &cbs, &sctx);
+    }
     double stream_x=sim.x, stream_y=sim.y;
     const div_platform_config_t pc={.width=cfg->width,.height=cfg->height,.title=bd?"Beyond Divinity - Clean-Room Port":"Divine Divinity - Clean-Room Port",.gl_profile=DIV_GL_NONE,.headless=cfg->headless};
     if (div_platform_init(&p.platform,&pc)!=DIV_OK) goto done;
@@ -1503,8 +1597,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
     }
     result=(resize_failed || present_failed || coop.diverged)?1:0;
-    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
-           frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,p.hd2d?"hd2d":"classic",p.audio.frames_mixed,p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0,p.opened,sim.saves_done,p.border,sim.current_map_or_act,sim.entity_count,
+    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u story_goals=%u story_init_calls=%u story_events=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
+           frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,story.has_story_db?story.story_db.goal_count:0u,story.init_calls_dispatched,story.events_dispatched,p.hd2d?"hd2d":"classic",p.audio.frames_mixed,p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0,p.opened,sim.saves_done,p.border,sim.current_map_or_act,sim.entity_count,
            cfg->coop_host?"host":(cfg->coop_join?"join":"off"),coop.ticks,coop.checkpoints_ok,coop.diverged?1:0,script.executed);
 done:
     coop_stop(&coop);

@@ -397,3 +397,348 @@ div_status_t div_osinames000_to_ir(const uint8_t *buf, size_t len, div_osiris_ir
     }
     return status;
 }
+
+static bool read_xstr_bounded(const uint8_t *b, size_t len, size_t *pos,
+                              char *out, size_t cap)
+{
+    if (*pos >= len) return false;
+    const uint8_t *end = memchr(b + *pos, DIV_OSIRIS_XOR_KEY, len - *pos);
+    if (!end) return false;
+    const size_t n = (size_t)(end - (b + *pos));
+    if (n > 1024u) return false;
+    if (out && cap > 0u) {
+        const size_t copy_n = n < cap - 1u ? n : cap - 1u;
+        for (size_t i = 0; i < copy_n; ++i) {
+            const uint8_t ch = b[*pos + i] ^ DIV_OSIRIS_XOR_KEY;
+            out[i] = (ch >= 0x20u && ch <= 0x7eu) ? (char)ch : ' ';
+        }
+        out[copy_n] = '\0';
+    }
+    *pos = (size_t)(end - b) + 1u;
+    return true;
+}
+
+static bool parse_goal_call_list(const uint8_t *b, size_t len, size_t *pos,
+                                 uint32_t goal_id, bool is_exit,
+                                 div_osiris_call_t **out_calls,
+                                 uint32_t *out_count, uint32_t *out_cap,
+                                 uint32_t *out_added)
+{
+    if (*pos + 4u > len) return false;
+    const uint32_t n = read_le32(b + *pos);
+    *pos += 4u;
+    if (n > 5000u) return false;
+    uint32_t added = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        div_osiris_call_t call = {0};
+        call.goal_id = goal_id;
+        call.is_exit = is_exit ? 1u : 0u;
+        if (!read_xstr_bounded(b, len, pos, call.name, sizeof(call.name))) return false;
+        if (call.name[0] == '\0' && *pos + 4u <= len &&
+            read_le32(b + *pos) == 0xFFFFFFFFu) {
+            *pos += 4u;
+            call.is_marker = 1u;
+        } else {
+            if (*pos + 3u > len) return false;
+            call.flag = b[*pos];
+            call.argc = b[*pos + 1u];
+            call.neg = b[*pos + 2u];
+            *pos += 3u;
+            if (call.argc > 32u) return false;
+            for (uint32_t a = 0; a < call.argc; ++a) {
+                if (*pos >= len) return false;
+                const uint8_t tag = b[(*pos)++];
+                if (tag != 0x30u || *pos + 4u > len) return false;
+                const uint32_t ty = read_le32(b + *pos);
+                *pos += 4u;
+                div_osiris_call_arg_t *dst = (a < DIV_OSIRIS_CALL_MAX_ARGS) ? &call.args[a] : NULL;
+                if (dst) { dst->tag = tag; dst->type_id = ty; }
+                if (ty == 1u) {
+                    if (*pos + 4u > len) return false;
+                    const int32_t iv = (int32_t)read_le32(b + *pos);
+                    *pos += 4u;
+                    if (dst) dst->int_val = iv;
+                } else if (ty == 2u) {
+                    if (*pos + 4u > len) return false;
+                    float fv = 0.0f;
+                    memcpy(&fv, b + *pos, 4u);
+                    *pos += 4u;
+                    if (dst) dst->float_val = fv;
+                } else if (ty == 3u) {
+                    if (*pos >= len) return false;
+                    const uint8_t sub = b[(*pos)++];
+                    if (dst) dst->str_sub = sub;
+                    if (!read_xstr_bounded(b, len, pos,
+                                           dst ? dst->str_val : NULL,
+                                           dst ? sizeof(dst->str_val) : 0u)) return false;
+                } else if (ty >= 4u && ty <= 64u) {
+                    if (!read_xstr_bounded(b, len, pos,
+                                           dst ? dst->str_val : NULL,
+                                           dst ? sizeof(dst->str_val) : 0u)) return false;
+                } else {
+                    return false;
+                }
+                if (*pos + 4u > len) return false;
+                const uint32_t arg_tr = read_le32(b + *pos);
+                *pos += 4u;
+                if ((arg_tr & ~0x01000001u) != 0u) return false;
+            }
+            if (*pos + 4u > len) return false;
+            const uint32_t end_mark = read_le32(b + *pos);
+            *pos += 4u;
+            if (end_mark > 1u) return false;
+        }
+        if (out_calls) {
+            if (*out_count == *out_cap) {
+                const uint32_t next_cap = *out_cap ? (*out_cap * 2u) : 256u;
+                if (next_cap < *out_cap || next_cap > (1u << 20)) return false;
+                div_osiris_call_t *np = realloc(*out_calls, (size_t)next_cap * sizeof(**out_calls));
+                if (!np) return false;
+                *out_calls = np;
+                *out_cap = next_cap;
+            }
+            (*out_calls)[(*out_count)++] = call;
+        }
+        ++added;
+    }
+    if (out_added) *out_added = added;
+    return true;
+}
+
+static bool try_parse_goals_at(const uint8_t *b, size_t len, size_t start,
+                               bool commit, div_osiris_story_db_t *db)
+{
+    if (start + 4u > len) return false;
+    size_t pos = start;
+    const uint32_t gc = read_le32(b + pos);
+    pos += 4u;
+    if (gc == 0u || gc > 4096u) return false;
+
+    div_osiris_goal_record_t *goals = NULL;
+    div_osiris_call_t *calls = NULL;
+    uint32_t call_count = 0u, call_cap = 0u;
+    if (commit) {
+        goals = calloc(gc, sizeof(*goals));
+        if (!goals) return false;
+    }
+    for (uint32_t g = 0; g < gc; ++g) {
+        if (pos + 4u > len) goto fail;
+        const uint32_t gid = read_le32(b + pos);
+        pos += 4u;
+        char name[96] = {0};
+        if (!read_xstr_bounded(b, len, &pos, name, sizeof(name))) goto fail;
+        if (pos + 1u + 4u > len) goto fail;
+        const uint8_t completed = b[pos++];
+        const uint32_t pc = read_le32(b + pos);
+        pos += 4u;
+        if (pc > 64u || pos + (size_t)pc * 4u + 4u > len) goto fail;
+        if (commit) {
+            goals[g].id = gid;
+            memcpy(goals[g].name, name, sizeof(name));
+            goals[g].completed = completed;
+            goals[g].parent_count = (uint8_t)(pc < DIV_OSIRIS_GOAL_MAX_LINKS ? pc : DIV_OSIRIS_GOAL_MAX_LINKS);
+        }
+        for (uint32_t i = 0; i < pc; ++i) {
+            const uint32_t pid = read_le32(b + pos);
+            pos += 4u;
+            if (commit && i < DIV_OSIRIS_GOAL_MAX_LINKS) goals[g].parent_ids[i] = pid;
+        }
+        const uint32_t sc = read_le32(b + pos);
+        pos += 4u;
+        if (sc > 64u || pos + (size_t)sc * 4u + 1u > len) goto fail;
+        if (commit) {
+            goals[g].subgoal_count = (uint8_t)(sc < DIV_OSIRIS_GOAL_MAX_LINKS ? sc : DIV_OSIRIS_GOAL_MAX_LINKS);
+        }
+        for (uint32_t i = 0; i < sc; ++i) {
+            const uint32_t sid = read_le32(b + pos);
+            pos += 4u;
+            if (commit && i < DIV_OSIRIS_GOAL_MAX_LINKS) goals[g].subgoal_ids[i] = sid;
+        }
+        const uint8_t state = b[pos++];
+        if (commit) {
+            goals[g].state = state;
+            goals[g].init_offset = call_count;
+        }
+        uint32_t ni = 0u, ne = 0u;
+        if (!parse_goal_call_list(b, len, &pos, gid, false,
+                                  commit ? &calls : NULL, &call_count, &call_cap, &ni)) goto fail;
+        if (commit) {
+            goals[g].init_count = ni;
+            goals[g].exit_offset = call_count;
+        }
+        if (!parse_goal_call_list(b, len, &pos, gid, true,
+                                  commit ? &calls : NULL, &call_count, &call_cap, &ne)) goto fail;
+        if (commit) goals[g].exit_count = ne;
+    }
+    if (pos != len && pos + 4u != len) goto fail;
+    if (commit) {
+        db->goals_start_offset = start;
+        db->goals_end_offset = pos;
+        db->goal_count = gc;
+        db->goals = goals;
+        db->call_count = call_count;
+        db->calls = calls;
+    }
+    return true;
+fail:
+    free(goals);
+    free(calls);
+    return false;
+}
+
+static void copy_cstr(char *dst, size_t cap, const char *src)
+{
+    if (!cap) return;
+    size_t i = 0u;
+    if (src) while (src[i] && i + 1u < cap) { dst[i] = src[i]; ++i; }
+    dst[i] = '\0';
+}
+
+static void build_story_indices(div_osiris_story_db_t *db)
+{
+    uint32_t nd_cap = 0u, tr_cap = 0u, at_cap = 0u, qe_cap = 0u;
+    for (uint32_t i = 0; i < db->call_count; ++i) {
+        const div_osiris_call_t *c = &db->calls[i];
+        if (c->is_marker || c->is_exit) continue;
+        if ((strcmp(c->name, "DefaultDialog") == 0 || strcmp(c->name, "DefaultNpcDialog") == 0) &&
+            c->argc >= 2u && c->args[0].str_val[0]) {
+            if (db->npc_dialog_count == nd_cap) {
+                uint32_t nc = nd_cap ? nd_cap * 2u : 128u;
+                div_osiris_npc_dialog_bind_t *p = realloc(db->npc_dialogs, (size_t)nc * sizeof(*p));
+                if (!p) continue;
+                db->npc_dialogs = p; nd_cap = nc;
+            }
+            div_osiris_npc_dialog_bind_t *b = &db->npc_dialogs[db->npc_dialog_count++];
+            copy_cstr(b->npc_name, sizeof(b->npc_name), c->args[0].str_val);
+            copy_cstr(b->dialog_name, sizeof(b->dialog_name), c->args[1].str_val);
+            copy_cstr(b->quest_name, sizeof(b->quest_name), c->argc >= 3u ? c->args[2].str_val : "");
+        } else if ((strcmp(c->name, "Trader") == 0 || strcmp(c->name, "IsTrader") == 0 ||
+                    strcmp(c->name, "SetTradeStats") == 0) && c->argc >= 1u && c->args[0].str_val[0]) {
+            uint32_t idx = UINT32_MAX;
+            for (uint32_t k = 0; k < db->trader_count; ++k) {
+                if (strcmp(db->traders[k].npc_name, c->args[0].str_val) == 0) { idx = k; break; }
+            }
+            if (idx == UINT32_MAX) {
+                if (db->trader_count == tr_cap) {
+                    uint32_t nc = tr_cap ? tr_cap * 2u : 128u;
+                    div_osiris_trade_bind_t *p = realloc(db->traders, (size_t)nc * sizeof(*p));
+                    if (!p) continue;
+                    db->traders = p; tr_cap = nc;
+                }
+                idx = db->trader_count++;
+                memset(&db->traders[idx], 0, sizeof(db->traders[idx]));
+                copy_cstr(db->traders[idx].npc_name, sizeof(db->traders[idx].npc_name), c->args[0].str_val);
+                db->traders[idx].buy_pct = 120;
+                db->traders[idx].sell_pct = 40;
+                db->traders[idx].gold = 500;
+            }
+            db->traders[idx].is_trader = 1u;
+            if (strcmp(c->name, "Trader") == 0 && c->argc >= 2u && c->args[1].str_val[0])
+                copy_cstr(db->traders[idx].table_name, sizeof(db->traders[idx].table_name), c->args[1].str_val);
+            else if (strcmp(c->name, "SetTradeStats") == 0 && c->argc >= 4u) {
+                if (c->args[1].type_id == 1u && c->args[1].int_val > 0) db->traders[idx].gold = c->args[1].int_val;
+                if (c->args[2].type_id == 1u && c->args[2].int_val > 0) db->traders[idx].buy_pct = c->args[2].int_val;
+                if (c->args[3].type_id == 1u && c->args[3].int_val > 0) db->traders[idx].sell_pct = c->args[3].int_val;
+            }
+        } else if (strcmp(c->name, "DialogEvent_QuestData") == 0 && c->argc >= 3u) {
+            if (db->quest_event_count == qe_cap) {
+                uint32_t nc = qe_cap ? qe_cap * 2u : 128u;
+                div_osiris_quest_event_bind_t *p = realloc(db->quest_events, (size_t)nc * sizeof(*p));
+                if (!p) continue;
+                db->quest_events = p; qe_cap = nc;
+            }
+            div_osiris_quest_event_bind_t *q = &db->quest_events[db->quest_event_count++];
+            copy_cstr(q->dialog_name, sizeof(q->dialog_name), c->args[0].str_val);
+            copy_cstr(q->event_name, sizeof(q->event_name), c->args[1].str_val);
+            copy_cstr(q->quest_name, sizeof(q->quest_name), c->args[2].str_val);
+            q->status = (c->argc >= 4u && c->args[3].type_id == 1u) ? c->args[3].int_val : 1;
+        } else if ((strcmp(c->name, "GuardTypeNpc") == 0 ||
+                    strcmp(c->name, "NpcFollowsAlignment") == 0 ||
+                    strcmp(c->name, "SetAlignmentRelation") == 0 ||
+                    strcmp(c->name, "SetHitpoints") == 0) && c->argc >= 2u && c->args[0].str_val[0]) {
+            if (db->npc_attr_count == at_cap) {
+                uint32_t nc = at_cap ? at_cap * 2u : 128u;
+                div_osiris_npc_attr_bind_t *p = realloc(db->npc_attrs, (size_t)nc * sizeof(*p));
+                if (!p) continue;
+                db->npc_attrs = p; at_cap = nc;
+            }
+            div_osiris_npc_attr_bind_t *a = &db->npc_attrs[db->npc_attr_count++];
+            memset(a, 0, sizeof(*a));
+            copy_cstr(a->subject, sizeof(a->subject), c->args[0].str_val);
+            if (strcmp(c->name, "GuardTypeNpc") == 0) {
+                a->kind = 0u;
+                copy_cstr(a->target, sizeof(a->target), c->args[1].str_val);
+            } else if (strcmp(c->name, "NpcFollowsAlignment") == 0) {
+                a->kind = 1u;
+                copy_cstr(a->target, sizeof(a->target), c->args[1].str_val);
+            } else if (strcmp(c->name, "SetAlignmentRelation") == 0 && c->argc >= 3u) {
+                a->kind = 2u;
+                copy_cstr(a->target, sizeof(a->target), c->args[1].str_val);
+                a->value = c->args[2].int_val;
+            } else {
+                a->kind = 3u;
+                a->value = c->args[1].int_val;
+            }
+        } else if (strcmp(c->name, "ExpForLevel") == 0 && c->argc >= 2u &&
+                   c->args[0].type_id == 1u && c->args[1].type_id == 1u) {
+            int32_t lv = c->args[0].int_val;
+            if (lv >= 1 && lv < 64 && c->args[1].int_val > 0) {
+                db->xp_table[lv] = (uint32_t)c->args[1].int_val;
+                if ((uint32_t)lv >= db->xp_table_count) db->xp_table_count = (uint32_t)lv + 1u;
+            }
+        }
+    }
+}
+
+void div_story000_db_free(div_osiris_story_db_t *db)
+{
+    if (!db) return;
+    free(db->goals);
+    free(db->calls);
+    free(db->npc_dialogs);
+    free(db->traders);
+    free(db->npc_attrs);
+    free(db->quest_events);
+    memset(db, 0, sizeof(*db));
+}
+
+div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
+                                     div_osiris_story_db_t *out_db)
+{
+    if (!out_db) return DIV_ERR_INVALID;
+    memset(out_db, 0, sizeof(*out_db));
+    div_osiris_compiled_story_t cs = {0};
+    div_status_t st = div_story000_parse_compiled(buf, len, &cs);
+    if (st != DIV_OK) return st;
+    out_db->info = cs.info;
+    out_db->func_count = cs.func_count;
+    out_db->rete_node_count = cs.rete_node_count;
+    out_db->funcs_end_offset = cs.funcs_end_offset;
+    div_story000_compiled_free(&cs);
+
+    /* Locate the exact goal table boundary between funcs_end_offset and EOF. */
+    size_t scan_start = out_db->funcs_end_offset;
+    if (scan_start + 12u > len) return DIV_ERR_BOUNDS;
+    bool found = false;
+    for (size_t pos = scan_start; pos + 12u <= len; ++pos) {
+        const uint32_t gc = read_le32(buf + pos);
+        if (gc == 0u || gc > 4096u) continue;
+        if (read_le32(buf + pos + 4u) != 1u) continue;
+        const uint8_t ch = buf[pos + 8u] ^ DIV_OSIRIS_XOR_KEY;
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_')) continue;
+        if (try_parse_goals_at(buf, len, pos, false, NULL)) {
+            if (try_parse_goals_at(buf, len, pos, true, out_db)) {
+                found = true;
+                break;
+            }
+            div_story000_db_free(out_db);
+            return DIV_ERR_INTERNAL;
+        }
+    }
+    if (!found) {
+        div_story000_db_free(out_db);
+        return DIV_ERR_INVALID;
+    }
+    build_story_indices(out_db);
+    return DIV_OK;
+}

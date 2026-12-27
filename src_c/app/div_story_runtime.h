@@ -25,7 +25,25 @@ typedef struct {
     uint32_t hero_choice_count;
 } div_story_bd_dialog_t;
 typedef struct {
+    void (*on_set_hp)(void *user, const char *npc_name, int32_t hp);
+    void (*on_resurrect)(void *user, const char *npc_name);
+    void (*on_set_trader)(void *user, const char *npc_name, const char *table_name, int32_t buy_pct, int32_t sell_pct, int32_t gold);
+    void (*on_quest_update)(void *user, const char *quest_name, int32_t status);
+    void (*on_add_xp)(void *user, int32_t xp);
+    void (*on_teleport)(void *user, const char *target_name);
+    void (*on_start_dialog)(void *user, const char *npc_name, const char *dialog_name);
+    void (*on_set_enemy)(void *user, const char *npc_name, const char *alignment);
+    void (*on_play_movie)(void *user, const char *movie_name);
+    void (*on_open_door)(void *user, const char *obj_name);
+    void (*on_set_flag)(void *user, const char *flag_name, int32_t val);
+} div_story_callbacks_t;
+
+typedef struct {
     uint32_t compiled_func_count, compiled_rete_count;
+    bool has_story_db;
+    div_osiris_story_db_t story_db;
+    uint32_t init_calls_dispatched;
+    uint32_t events_dispatched;
     bool has_dd1_dialogs;
     bool current_dd1_open;
     uint32_t current_dd1_dialog_id, current_dd1_node_gidx, dd1_choice_page;
@@ -64,6 +82,12 @@ bool div_story_runtime_get_dd1_flag(const div_story_runtime_t *rt, uint32_t flag
 void div_story_runtime_build_dialog(div_story_runtime_t *rt, bool is_bd, uint32_t npc_index, uint32_t stage, div_story_dialog_t *out_dlg);
 div_status_t div_story_runtime_choose(div_story_runtime_t *rt, const div_story_dialog_choice_t *choice, char *out_msg, size_t msg_cap);
 void div_story_runtime_on_enemy_killed(div_story_runtime_t *rt, uint32_t enemy_kind);
+uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div_story_callbacks_t *cbs, void *user);
+uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine_event_t ev,
+                                      const char *subject, int32_t arg0, int32_t arg1,
+                                      const div_story_callbacks_t *cbs, void *user);
+const div_osiris_npc_dialog_bind_t *div_story_runtime_find_npc_dialog(const div_story_runtime_t *rt, const char *npc_name);
+const div_osiris_trade_bind_t *div_story_runtime_find_trader(const div_story_runtime_t *rt, const char *npc_name);
 uint32_t div_story_runtime_completed_count(const div_story_runtime_t *rt);
 void div_story_runtime_free(div_story_runtime_t *rt);
 #endif

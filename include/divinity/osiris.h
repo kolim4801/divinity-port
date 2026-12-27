@@ -113,6 +113,111 @@ typedef struct {
     size_t funcs_end_offset;
 } div_osiris_compiled_story_t;
 
+#define DIV_OSIRIS_CALL_MAX_ARGS 8u
+#define DIV_OSIRIS_GOAL_MAX_LINKS 8u
+
+typedef struct {
+    uint8_t tag;
+    uint8_t str_sub;
+    uint8_t reserved[2];
+    uint32_t type_id;
+    int32_t int_val;
+    float float_val;
+    char str_val[DIV_OSIRIS_MAX_STRING_LEN];
+} div_osiris_call_arg_t;
+
+typedef struct {
+    char name[64];
+    uint8_t flag;
+    uint8_t argc;
+    uint8_t neg;
+    uint8_t is_marker;
+    uint32_t goal_id;
+    uint8_t is_exit;
+    uint8_t reserved[3];
+    div_osiris_call_arg_t args[DIV_OSIRIS_CALL_MAX_ARGS];
+} div_osiris_call_t;
+
+typedef struct {
+    uint32_t id;
+    char name[96];
+    uint8_t completed;
+    uint8_t state;
+    uint8_t parent_count;
+    uint8_t subgoal_count;
+    uint32_t parent_ids[DIV_OSIRIS_GOAL_MAX_LINKS];
+    uint32_t subgoal_ids[DIV_OSIRIS_GOAL_MAX_LINKS];
+    uint32_t init_offset;
+    uint32_t init_count;
+    uint32_t exit_offset;
+    uint32_t exit_count;
+} div_osiris_goal_record_t;
+
+typedef struct {
+    char npc_name[64];
+    char dialog_name[64];
+    char quest_name[64];
+} div_osiris_npc_dialog_bind_t;
+
+typedef struct {
+    char npc_name[64];
+    char table_name[64];
+    int32_t buy_pct;
+    int32_t sell_pct;
+    int32_t gold;
+    uint8_t is_trader;
+    uint8_t reserved[3];
+} div_osiris_trade_bind_t;
+
+typedef struct {
+    char subject[64];
+    char target[64];
+    int32_t value;
+    uint32_t kind; /* 0=guard, 1=alignment, 2=relation, 3=hitpoints */
+} div_osiris_npc_attr_bind_t;
+
+typedef struct {
+    char dialog_name[64];
+    char quest_name[64];
+    char event_name[64];
+    int32_t status;
+} div_osiris_quest_event_bind_t;
+
+typedef struct {
+    div_osiris_story_info_t info;
+    uint32_t func_count;
+    uint32_t rete_node_count;
+    size_t funcs_end_offset;
+    size_t goals_start_offset;
+    size_t goals_end_offset;
+    uint32_t goal_count;
+    div_osiris_goal_record_t *goals;
+    uint32_t call_count;
+    div_osiris_call_t *calls;
+    uint32_t npc_dialog_count;
+    div_osiris_npc_dialog_bind_t *npc_dialogs;
+    uint32_t trader_count;
+    div_osiris_trade_bind_t *traders;
+    uint32_t npc_attr_count;
+    div_osiris_npc_attr_bind_t *npc_attrs;
+    uint32_t quest_event_count;
+    div_osiris_quest_event_bind_t *quest_events;
+    uint32_t xp_table[64];
+    uint32_t xp_table_count;
+} div_osiris_story_db_t;
+
+typedef enum {
+    DIV_OSI_EV_NONE = 0,
+    DIV_OSI_EV_CHAR_DIED = 1,
+    DIV_OSI_EV_DIALOG_STARTED = 2,
+    DIV_OSI_EV_DIALOG_ENDED = 3,
+    DIV_OSI_EV_ITEM_PICKED_UP = 4,
+    DIV_OSI_EV_REGION_ENTERED = 5,
+    DIV_OSI_EV_GLOBAL_FLAG_SET = 6,
+    DIV_OSI_EV_OBJECT_USED = 7,
+    DIV_OSI_EV_TELEPORT = 8
+} div_osiris_engine_event_t;
+
 typedef struct {
     div_osiris_ir_header_t header;
     div_osiris_story_info_t story_info;
@@ -139,6 +244,12 @@ void div_osiris_ir_init(div_osiris_ir_t *ir);
 div_status_t div_story000_parse_compiled(const uint8_t *buf, size_t len,
                                          div_osiris_compiled_story_t *out_story);
 void div_story000_compiled_free(div_osiris_compiled_story_t *story);
+/* Parses story.000 header, identifiers, function descriptors, AND the complete goal/action
+ * table (DD1: 478 goals / 5882 actions, BD: 157 goals / 620 actions), populating fast lookup
+ * indices for DefaultDialog/DefaultNpcDialog, traders, quest events, alignments, and HP. */
+div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
+                                     div_osiris_story_db_t *out_db);
+void div_story000_db_free(div_osiris_story_db_t *db);
 /* Resets the Ada Osiris VM and loads up to DIV_OSIRIS_MAX_FACTS descriptors as metadata facts.
  * Sets *out_facts_loaded when non-NULL; returns DIV_ERR_BOUNDS if
  * story->stored_func_count > DIV_OSIRIS_MAX_FACTS without modifying the VM. Zero fabricated rules/goals. */
