@@ -30,6 +30,11 @@ typedef struct {
     div_ui_screen_t initial_ui_screen;
     div_aspect_mode_t aspect;
     div_border_mode_t borders;
+    bool coop_host;
+    bool coop_join;
+    char coop_ip[64];
+    uint16_t coop_port;
+    const char *input_script;
 } div_play_config_t;
 
 /* Populate a view from a temporary sim and draw the specified retail UI screen over fb. */

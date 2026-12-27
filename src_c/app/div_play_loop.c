@@ -5,8 +5,10 @@
 #include "div_world_sim.h"
 #include "divinity/audio.h"
 #include "divinity/bd3d.h"
+#include "divinity/net.h"
 #include "divinity/platform.h"
 #include "divinity/ui.h"
+#include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -50,6 +52,423 @@ typedef struct {
     char toast[96];
     char active_merchant[40];
 } play_t;
+
+enum {
+    DIV_SCRIPT_MAX_CMDS = 256,
+    DIV_SCRIPT_MAX_EV = 64,
+    DIV_COOP_TAG_HELLO = 1,
+    DIV_COOP_TAG_HELLO_ACK = 2,
+    DIV_COOP_TAG_INPUT = 3,
+    DIV_COOP_TAG_HASH_CHECK = 4,
+    DIV_COOP_CHECKPOINT_INTERVAL = 60,
+    DIV_COOP_INPUT_RING = 128
+};
+
+typedef enum {
+    SCR_WAIT = 1, SCR_KEY, SCR_KEY_DOWN, SCR_KEY_UP,
+    SCR_CLICK, SCR_MOVE, SCR_UI, SCR_SCREENSHOT, SCR_QUIT
+} script_kind_t;
+
+typedef struct {
+    script_kind_t kind;
+    int32_t a, b;
+    div_key_code_t key;
+    div_ui_screen_t ui_screen;
+    char path[256];
+} script_cmd_t;
+
+typedef struct {
+    script_cmd_t cmds[DIV_SCRIPT_MAX_CMDS];
+    uint32_t count;
+    uint32_t cursor;
+    uint32_t wait_frames;
+    uint32_t executed;
+    bool move_active;
+    double move_dx, move_dy;
+    div_platform_event_t ev_q[DIV_SCRIPT_MAX_EV];
+    uint32_t ev_head, ev_count;
+    bool pending_shot;
+    char shot_path[256];
+} input_script_t;
+
+static void script_push_ev(input_script_t *sc, const div_platform_event_t *ev)
+{
+    if (!sc || !ev || sc->ev_count >= DIV_SCRIPT_MAX_EV) return;
+    sc->ev_q[(sc->ev_head + sc->ev_count) % DIV_SCRIPT_MAX_EV] = *ev;
+    sc->ev_count++;
+}
+
+static bool script_pop_ev(input_script_t *sc, div_platform_event_t *ev)
+{
+    if (!sc || !ev || sc->ev_count == 0u) return false;
+    *ev = sc->ev_q[sc->ev_head];
+    sc->ev_head = (sc->ev_head + 1u) % DIV_SCRIPT_MAX_EV;
+    sc->ev_count--;
+    return true;
+}
+
+static div_key_code_t script_parse_key(const char *s)
+{
+    char lo[32]; size_t i = 0;
+    for (; s[i] && i + 1 < sizeof(lo); ++i) lo[i] = (char)tolower((unsigned char)s[i]);
+    lo[i] = '\0';
+    if (!strcmp(lo, "w")) return DIV_KEY_W;
+    if (!strcmp(lo, "a")) return DIV_KEY_A;
+    if (!strcmp(lo, "s")) return DIV_KEY_S;
+    if (!strcmp(lo, "d")) return DIV_KEY_D;
+    if (!strcmp(lo, "up")) return DIV_KEY_UP;
+    if (!strcmp(lo, "down")) return DIV_KEY_DOWN;
+    if (!strcmp(lo, "left")) return DIV_KEY_LEFT;
+    if (!strcmp(lo, "right")) return DIV_KEY_RIGHT;
+    if (!strcmp(lo, "i")) return DIV_KEY_I;
+    if (!strcmp(lo, "j")) return DIV_KEY_J;
+    if (!strcmp(lo, "k")) return DIV_KEY_K;
+    if (!strcmp(lo, "t")) return DIV_KEY_T;
+    if (!strcmp(lo, "p")) return DIV_KEY_P;
+    if (!strcmp(lo, "e")) return DIV_KEY_E;
+    if (!strcmp(lo, "m")) return DIV_KEY_M;
+    if (!strcmp(lo, "c")) return DIV_KEY_C;
+    if (!strcmp(lo, "tab")) return DIV_KEY_TAB;
+    if (!strcmp(lo, "space")) return DIV_KEY_SPACE;
+    if (!strcmp(lo, "enter") || !strcmp(lo, "return")) return DIV_KEY_RETURN;
+    if (!strcmp(lo, "esc") || !strcmp(lo, "escape")) return DIV_KEY_ESCAPE;
+    if (!strcmp(lo, "f5")) return DIV_KEY_F5;
+    if (!strcmp(lo, "f9")) return DIV_KEY_F9;
+    if (!strcmp(lo, "f11")) return DIV_KEY_F11;
+    if (!strcmp(lo, "f12")) return DIV_KEY_F12;
+    if (!strcmp(lo, "1")) return DIV_KEY_1;
+    if (!strcmp(lo, "2")) return DIV_KEY_2;
+    if (!strcmp(lo, "3")) return DIV_KEY_3;
+    if (!strcmp(lo, "4")) return DIV_KEY_4;
+    if (!strcmp(lo, "5")) return DIV_KEY_5;
+    if (!strcmp(lo, "6")) return DIV_KEY_6;
+    return DIV_KEY_UNKNOWN;
+}
+
+static bool script_parse_ui(const char *s, div_ui_screen_t *out)
+{
+    if (!strcmp(s, "title")) *out = DIV_UI_SCREEN_TITLE;
+    else if (!strcmp(s, "chargen")) *out = DIV_UI_SCREEN_CHARGEN;
+    else if (!strcmp(s, "load")) *out = DIV_UI_SCREEN_LOAD;
+    else if (!strcmp(s, "options")) *out = DIV_UI_SCREEN_OPTIONS;
+    else if (!strcmp(s, "inventory")) *out = DIV_UI_SCREEN_INVENTORY;
+    else if (!strcmp(s, "skills")) *out = DIV_UI_SCREEN_SKILLS;
+    else if (!strcmp(s, "trade")) *out = DIV_UI_SCREEN_TRADE;
+    else if (!strcmp(s, "gameplay")) *out = DIV_UI_SCREEN_GAMEPLAY;
+    else return false;
+    return true;
+}
+
+static bool script_load(input_script_t *sc, const char *path)
+{
+    memset(sc, 0, sizeof(*sc));
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[512];
+    while (fgets(line, (int)sizeof(line), f) && sc->count < DIV_SCRIPT_MAX_CMDS) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (*p == '\0' || *p == '#') continue;
+        char *end = p + strlen(p);
+        while (end > p && isspace((unsigned char)end[-1])) *--end = '\0';
+        char cmd[32] = {0}, arg1[256] = {0}, arg2[64] = {0};
+        int n = sscanf(p, "%31s %255s %63s", cmd, arg1, arg2);
+        if (n < 1) continue;
+        script_cmd_t c = {0};
+        if (!strcmp(cmd, "wait") && n >= 2) {
+            c.kind = SCR_WAIT;
+            c.a = atoi(arg1);
+            if (c.a < 0) c.a = 0;
+        } else if ((!strcmp(cmd, "key") || !strcmp(cmd, "keydown") || !strcmp(cmd, "keyup")) && n >= 2) {
+            c.key = script_parse_key(arg1);
+            if (c.key == DIV_KEY_UNKNOWN) continue;
+            c.kind = !strcmp(cmd, "key") ? SCR_KEY : (!strcmp(cmd, "keydown") ? SCR_KEY_DOWN : SCR_KEY_UP);
+        } else if (!strcmp(cmd, "click") && n >= 3) {
+            c.kind = SCR_CLICK;
+            c.a = atoi(arg1);
+            c.b = atoi(arg2);
+        } else if (!strcmp(cmd, "move") && n >= 3) {
+            c.kind = SCR_MOVE;
+            c.a = atoi(arg1);
+            c.b = atoi(arg2);
+        } else if (!strcmp(cmd, "ui") && n >= 2) {
+            if (!script_parse_ui(arg1, &c.ui_screen)) continue;
+            c.kind = SCR_UI;
+        } else if (!strcmp(cmd, "screenshot") && n >= 2) {
+            c.kind = SCR_SCREENSHOT;
+            snprintf(c.path, sizeof(c.path), "%s", arg1);
+        } else if (!strcmp(cmd, "quit")) {
+            c.kind = SCR_QUIT;
+        } else {
+            continue;
+        }
+        sc->cmds[sc->count++] = c;
+    }
+    fclose(f);
+    return true;
+}
+
+static void script_step_frame(input_script_t *sc, play_t *p)
+{
+    if (sc->wait_frames > 0u) {
+        sc->wait_frames--;
+        return;
+    }
+    while (sc->cursor < sc->count) {
+        const script_cmd_t *c = &sc->cmds[sc->cursor++];
+        sc->executed++;
+        switch (c->kind) {
+        case SCR_WAIT:
+            sc->wait_frames = c->a > 0 ? (uint32_t)(c->a - 1) : 0u;
+            return;
+        case SCR_KEY: {
+            div_platform_event_t dn = { .kind = DIV_EVENT_KEY_DOWN, .key = c->key };
+            div_platform_event_t up = { .kind = DIV_EVENT_KEY_UP, .key = c->key };
+            script_push_ev(sc, &dn);
+            script_push_ev(sc, &up);
+            return;
+        }
+        case SCR_KEY_DOWN: {
+            div_platform_event_t dn = { .kind = DIV_EVENT_KEY_DOWN, .key = c->key };
+            script_push_ev(sc, &dn);
+            break;
+        }
+        case SCR_KEY_UP: {
+            div_platform_event_t up = { .kind = DIV_EVENT_KEY_UP, .key = c->key };
+            script_push_ev(sc, &up);
+            break;
+        }
+        case SCR_CLICK: {
+            div_platform_event_t dn = { .kind = DIV_EVENT_MOUSE_BUTTON_DOWN, .mouse_button = 1u, .mouse_x = (float)c->a, .mouse_y = (float)c->b };
+            div_platform_event_t up = { .kind = DIV_EVENT_MOUSE_BUTTON_UP, .mouse_button = 1u, .mouse_x = (float)c->a, .mouse_y = (float)c->b };
+            script_push_ev(sc, &dn);
+            script_push_ev(sc, &up);
+            return;
+        }
+        case SCR_MOVE:
+            sc->move_active = (c->a != 0 || c->b != 0);
+            sc->move_dx = (double)(c->a < -1 ? -1 : (c->a > 1 ? 1 : c->a));
+            sc->move_dy = (double)(c->b < -1 ? -1 : (c->b > 1 ? 1 : c->b));
+            break;
+        case SCR_UI:
+            div_retail_ui_set_screen(&p->retail_ui, c->ui_screen);
+            if (c->ui_screen != DIV_UI_SCREEN_GAMEPLAY) ++p->opened;
+            break;
+        case SCR_SCREENSHOT:
+            sc->pending_shot = true;
+            snprintf(sc->shot_path, sizeof(sc->shot_path), "%s", c->path);
+            return;
+        case SCR_QUIT:
+            p->platform.should_quit = true;
+            return;
+        }
+    }
+}
+
+typedef struct {
+    bool active;
+    bool is_host;
+    bool net_inited;
+    bool peer_ready;
+    div_net_socket_t sock;
+    char peer_ip[64];
+    uint16_t peer_port;
+    uint8_t local_slot;
+    uint8_t remote_slot;
+    div_net_lockstep_t lockstep;
+    uint32_t seq;
+    uint32_t ticks;
+    uint32_t checkpoints_ok;
+    bool diverged;
+    bool has_remote_in[DIV_COOP_INPUT_RING];
+    uint64_t remote_in_tick[DIV_COOP_INPUT_RING];
+    div_input_frame_t remote_in[DIV_COOP_INPUT_RING];
+    bool has_remote_hash[16];
+    uint64_t remote_hash_tick[16];
+    div_sha256_t remote_hash[16];
+} coop_state_t;
+
+static void coop_put_u64_le(uint8_t *b, uint64_t v)
+{
+    for (int i = 0; i < 8; ++i) b[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+}
+
+static uint64_t coop_get_u64_le(const uint8_t *b)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= ((uint64_t)b[i] << (i * 8));
+    return v;
+}
+
+static void coop_send_hash(coop_state_t *co, uint64_t tick, const div_sha256_t *digest)
+{
+    uint8_t pkt[1 + 8 + 32];
+    pkt[0] = DIV_COOP_TAG_HASH_CHECK;
+    coop_put_u64_le(pkt + 1, tick);
+    memcpy(pkt + 9, digest->bytes, 32);
+    (void)div_net_udp_send_to(&co->sock, co->peer_ip, co->peer_port, pkt, sizeof(pkt));
+}
+
+static void coop_poll_rx(coop_state_t *co)
+{
+    uint8_t buf[128];
+    for (int iter = 0; iter < 32; ++iter) {
+        size_t len = 0; char ip[64] = {0}; uint16_t port = 0;
+        if (div_net_udp_recv_from(&co->sock, buf, sizeof(buf), &len, ip, sizeof(ip), &port) != DIV_NET_OK || len < 1)
+            break;
+        if (buf[0] == DIV_COOP_TAG_INPUT && len == 1 + DIV_NET_INPUT_BYTES) {
+            div_net_input_pkt_t ipkt = {0};
+            if (div_net_input_decode(buf + 1, DIV_NET_INPUT_BYTES, &ipkt) == DIV_NET_OK &&
+                ipkt.player_slot == co->remote_slot) {
+                uint32_t s = (uint32_t)(ipkt.tick % DIV_COOP_INPUT_RING);
+                co->has_remote_in[s] = true;
+                co->remote_in_tick[s] = ipkt.tick;
+                co->remote_in[s] = ipkt.frame;
+            }
+        } else if (buf[0] == DIV_COOP_TAG_HASH_CHECK && len == 1 + 8 + 32) {
+            uint64_t htick = coop_get_u64_le(buf + 1);
+            div_sha256_t hd = {0};
+            memcpy(hd.bytes, buf + 9, 32);
+            bool matched = false;
+            div_net_status_t st = div_net_lockstep_compare(&co->lockstep, htick, &hd, &matched);
+            if (st == DIV_NET_OK && matched) {
+                co->checkpoints_ok++;
+            } else if (st == DIV_NET_ERR_DIVERGED) {
+                co->diverged = true;
+            } else if (st == DIV_NET_ERR_EMPTY) {
+                uint32_t hs = (uint32_t)((htick / DIV_COOP_CHECKPOINT_INTERVAL) % 16u);
+                co->has_remote_hash[hs] = true;
+                co->remote_hash_tick[hs] = htick;
+                co->remote_hash[hs] = hd;
+            }
+        }
+    }
+}
+
+static bool coop_start(coop_state_t *co, const div_play_config_t *cfg)
+{
+    memset(co, 0, sizeof(*co));
+    if (!cfg->coop_host && !cfg->coop_join) return true;
+    if (div_net_platform_init() != DIV_NET_OK) return false;
+    co->net_inited = true;
+    co->is_host = cfg->coop_host;
+    co->local_slot = cfg->coop_host ? 0u : 1u;
+    co->remote_slot = cfg->coop_host ? 1u : 0u;
+    uint16_t bind_port = cfg->coop_host ? cfg->coop_port : 0u;
+    if (div_net_udp_open(&co->sock, NULL, bind_port, true) != DIV_NET_OK) return false;
+    (void)div_net_lockstep_init(&co->lockstep, DIV_COOP_CHECKPOINT_INTERVAL);
+
+    div_sha256_t vfs_digest = {0};
+    const char *tag = "divinity-port-coop-v1";
+    (void)div_net_sha256((const uint8_t *)tag, strlen(tag), &vfs_digest);
+    div_net_handshake_t local_hs = {0};
+    (void)div_net_handshake_init(&local_hs, DIV_ABI_VERSION, cfg->campaign,
+                                 &vfs_digest, cfg->rules, UINT64_C(0xD171417400000001), 1u);
+    uint8_t hs_pkt[1 + DIV_NET_HANDSHAKE_BYTES];
+    hs_pkt[0] = cfg->coop_host ? DIV_COOP_TAG_HELLO_ACK : DIV_COOP_TAG_HELLO;
+    if (div_net_handshake_encode(&local_hs, hs_pkt + 1, DIV_NET_HANDSHAKE_BYTES) != DIV_NET_OK) return false;
+
+    if (cfg->coop_join) {
+        snprintf(co->peer_ip, sizeof(co->peer_ip), "%s", cfg->coop_ip);
+        co->peer_port = cfg->coop_port;
+    }
+
+    uint64_t deadline = div_platform_ticks_ms() + 5000u;
+    uint64_t last_tx = 0u;
+    while (div_platform_ticks_ms() < deadline) {
+        uint64_t now = div_platform_ticks_ms();
+        if (cfg->coop_join && now >= last_tx + 50u) {
+            (void)div_net_udp_send_to(&co->sock, co->peer_ip, co->peer_port, hs_pkt, sizeof(hs_pkt));
+            last_tx = now;
+        }
+        uint8_t rx[128]; size_t rlen = 0; char rip[64] = {0}; uint16_t rport = 0;
+        if (div_net_udp_recv_from(&co->sock, rx, sizeof(rx), &rlen, rip, sizeof(rip), &rport) == DIV_NET_OK &&
+            rlen == 1 + DIV_NET_HANDSHAKE_BYTES) {
+            div_net_handshake_t remote_hs = {0};
+            if (cfg->coop_host && rx[0] == DIV_COOP_TAG_HELLO &&
+                div_net_handshake_decode(rx + 1, DIV_NET_HANDSHAKE_BYTES, &remote_hs) == DIV_NET_OK &&
+                div_net_handshake_validate(&local_hs, &remote_hs) == DIV_NET_OK) {
+                snprintf(co->peer_ip, sizeof(co->peer_ip), "%s", rip);
+                co->peer_port = rport;
+                (void)div_net_udp_send_to(&co->sock, co->peer_ip, co->peer_port, hs_pkt, sizeof(hs_pkt));
+                co->peer_ready = true;
+                co->active = true;
+                return true;
+            }
+            if (cfg->coop_join && rx[0] == DIV_COOP_TAG_HELLO_ACK &&
+                div_net_handshake_decode(rx + 1, DIV_NET_HANDSHAKE_BYTES, &remote_hs) == DIV_NET_OK &&
+                div_net_handshake_validate(&local_hs, &remote_hs) == DIV_NET_OK) {
+                co->peer_ready = true;
+                co->active = true;
+                return true;
+            }
+        }
+        div_platform_sleep_ms(5u);
+    }
+    fprintf(stderr, "coop handshake timeout\n");
+    return false;
+}
+
+static bool coop_step_lockstep(coop_state_t *co, uint64_t tick, const div_input_frame_t *local_in)
+{
+    uint8_t tx[1 + DIV_NET_INPUT_BYTES];
+    tx[0] = DIV_COOP_TAG_INPUT;
+    div_net_input_pkt_t ipkt = {
+        .seq = ++co->seq, .tick = tick, .player_slot = co->local_slot, .frame = *local_in
+    };
+    (void)div_net_input_encode(&ipkt, tx + 1, DIV_NET_INPUT_BYTES);
+    (void)div_net_udp_send_to(&co->sock, co->peer_ip, co->peer_port, tx, sizeof(tx));
+
+    uint32_t slot = (uint32_t)(tick % DIV_COOP_INPUT_RING);
+    uint64_t deadline = div_platform_ticks_ms() + 1000u;
+    uint64_t last_tx = div_platform_ticks_ms();
+    while (!(co->has_remote_in[slot] && co->remote_in_tick[slot] == tick)) {
+        coop_poll_rx(co);
+        if (co->has_remote_in[slot] && co->remote_in_tick[slot] == tick) break;
+        uint64_t now = div_platform_ticks_ms();
+        if (now >= deadline) return false;
+        if (now >= last_tx + 20u) {
+            (void)div_net_udp_send_to(&co->sock, co->peer_ip, co->peer_port, tx, sizeof(tx));
+            last_tx = now;
+        }
+        div_platform_sleep_ms(1u);
+    }
+
+    div_tick_input_batch_t batch = { .tick = tick, .active_mask = 0x3u };
+    batch.players[co->local_slot] = *local_in;
+    batch.players[co->remote_slot] = co->remote_in[slot];
+    co->has_remote_in[slot] = false;
+
+    div_render_snapshot_t snap = {0};
+    div_audio_event_batch_t abatch = {0};
+    if (div_ada_step_tick(&batch, &snap, &abatch) != DIV_OK) return false;
+    co->ticks++;
+
+    if (tick % DIV_COOP_CHECKPOINT_INTERVAL == 0u) {
+        div_sha256_t digest = {0};
+        if (div_ada_state_sha256(&digest) == DIV_OK) {
+            (void)div_net_lockstep_record(&co->lockstep, tick, &digest);
+            coop_send_hash(co, tick, &digest);
+            uint32_t hs = (uint32_t)((tick / DIV_COOP_CHECKPOINT_INTERVAL) % 16u);
+            if (co->has_remote_hash[hs] && co->remote_hash_tick[hs] == tick) {
+                bool matched = false;
+                div_net_status_t st = div_net_lockstep_compare(&co->lockstep, tick, &co->remote_hash[hs], &matched);
+                if (st == DIV_NET_OK && matched) co->checkpoints_ok++;
+                else if (st == DIV_NET_ERR_DIVERGED) co->diverged = true;
+                co->has_remote_hash[hs] = false;
+            }
+        }
+    }
+    coop_poll_rx(co);
+    return !co->diverged;
+}
+
+static void coop_stop(coop_state_t *co)
+{
+    if (co->sock.open) div_net_socket_close(&co->sock);
+    if (co->net_inited) div_net_platform_cleanup();
+    co->active = false;
+}
 
 static void fill_ui_view(const div_world_sim_t *sim, const char *hero_name,
                          const char *merchant_name, const char *status_line,
@@ -597,7 +1016,16 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     bool keys[DIV_KEY_E+1]={false};
     play_t p={0}; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
     uint32_t dialog_npc=0, dialog_stage=0, frame=0, last_voiced_cue=0; div_story_dialog_t active_dlg={0};
+    input_script_t script={0}; bool script_active=false;
+    coop_state_t coop={0};
     int result=1; int64_t sx=0,sy=0,camx=0,camy=0;
+    if (cfg->input_script && cfg->input_script[0]) {
+        if (!script_load(&script, cfg->input_script)) {
+            fprintf(stderr, "failed to load input script: %s\n", cfg->input_script);
+            return 1;
+        }
+        script_active = true;
+    }
     div_world_retail_save_info_t save_info={0};
     const char *effective_save_dir=cfg->save_dir;
     const char *save_path=(cfg->save_file && cfg->save_file[0])?cfg->save_file:(bd?"divinity_bd_quicksave.divs1":"divinity_dd1_quicksave.divs1");
@@ -671,10 +1099,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     const div_platform_config_t pc={.width=cfg->width,.height=cfg->height,.title=bd?"Beyond Divinity - Clean-Room Port":"Divine Divinity - Clean-Room Port",.gl_profile=DIV_GL_NONE,.headless=cfg->headless};
     if (div_platform_init(&p.platform,&pc)!=DIV_OK) goto done;
     bool effective_headless = cfg->headless || p.platform.backend == DIV_PLATFORM_HEADLESS;
-    if (effective_headless && cfg->max_frames == 0) {
+    if (effective_headless && cfg->max_frames == 0 && !script_active) {
         fprintf(stderr, "headless interactive mode requires --max-frames N\n");
         goto done;
     }
+    if ((cfg->coop_host || cfg->coop_join) && !coop_start(&coop, cfg)) goto done;
     if (!resize_play(&p,cfg->width,cfg->height)) goto done;
     double cam_fx=(double)sx-p.game.width*0.5, cam_fy=(double)sy-p.game.height*0.5;
     uint32_t pan_pct = cfg->pan_speed_pct ? cfg->pan_speed_pct : 100u;
@@ -692,8 +1121,9 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             while (accum_s>=fixed_dt && steps<8u) { accum_s-=fixed_dt; ++steps; }
         }
         last_ms=frame_start_ms;
+        if (script_active) script_step_frame(&script, &p);
         div_platform_event_t e;
-        while (div_platform_poll_event(&p.platform,&e)) {
+        while ((script_active && script_pop_ev(&script, &e)) || div_platform_poll_event(&p.platform,&e)) {
             if (e.kind==DIV_EVENT_QUIT) p.platform.should_quit=true;
             if (e.kind==DIV_EVENT_WINDOW_RESIZED && e.width && e.height && !resize_play(&p,e.width,e.height)) { p.platform.should_quit=true; resize_failed=true; }
             if (p.platform.should_quit) break;
@@ -833,7 +1263,19 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             }
         }
         if (p.platform.should_quit) break;
-        double dx=0,dy=0; if (!p.modal && p.retail_ui.screen==DIV_UI_SCREEN_GAMEPLAY) { dx=(keys[DIV_KEY_D]||keys[DIV_KEY_RIGHT])-(keys[DIV_KEY_A]||keys[DIV_KEY_LEFT])+p.sb.stick_nx; dy=(keys[DIV_KEY_S]||keys[DIV_KEY_DOWN])-(keys[DIV_KEY_W]||keys[DIV_KEY_UP])+p.sb.stick_ny; }
+        double dx=0,dy=0; if (!p.modal && p.retail_ui.screen==DIV_UI_SCREEN_GAMEPLAY) { dx=(keys[DIV_KEY_D]||keys[DIV_KEY_RIGHT])-(keys[DIV_KEY_A]||keys[DIV_KEY_LEFT])+p.sb.stick_nx; dy=(keys[DIV_KEY_S]||keys[DIV_KEY_DOWN])-(keys[DIV_KEY_W]||keys[DIV_KEY_UP])+p.sb.stick_ny; if (script_active && script.move_active) { dx+=script.move_dx; dy+=script.move_dy; } }
+        if (coop.active) {
+            div_input_frame_t lin = {
+                .move_x = (int16_t)(dx * 100.0),
+                .move_y = (int16_t)(dy * 100.0),
+                .active = 1u
+            };
+            if (!coop_step_lockstep(&coop, (uint64_t)(frame + 1u), &lin)) {
+                fprintf(stderr, "coop lockstep failed or diverged at frame %u\n", frame + 1u);
+                resize_failed = true;
+                break;
+            }
+        }
         bool footstep=false,hit_sfx=false;
         double ax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x,ay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y;
         for (unsigned step=0;step<steps;++step) {
@@ -1048,14 +1490,24 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         (void)div_side_borders_update(&p.sb,&p.layout,(p.modal || p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY)?DIV_BORDER_CTX_MODAL:DIV_BORDER_CTX_GAMEPLAY);
         (void)div_side_borders_compose(&p.sb,&p.full,&p.game,&p.layout);
         if (p.screenshot) { (void)div_render_write_png_file(&p.full,"divinity_shot.png"); p.screenshot=false; }
+        if (script_active && script.pending_shot) { (void)div_render_write_png_file(&p.full, script.shot_path); script.pending_shot=false; }
         if (div_platform_present_rgba(&p.platform,p.full.rgba,p.full.width,p.full.height,p.full.stride_bytes) != DIV_OK) { present_failed=true; break; }
         ++frame;
         if (!effective_headless) { uint64_t spent_ms=div_platform_ticks_ms()-frame_start_ms; if (spent_ms<16u) div_platform_sleep_ms((uint32_t)(16u-spent_ms)); }
     }
-    result=(resize_failed || present_failed)?1:0;
-    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u\n",
-           frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,p.hd2d?"hd2d":"classic",p.audio.frames_mixed,p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0,p.opened,sim.saves_done,p.border,sim.current_map_or_act,sim.entity_count);
+    if (coop.active && coop.checkpoints_ok == 0u && coop.ticks >= DIV_COOP_CHECKPOINT_INTERVAL) {
+        uint64_t wait_end = div_platform_ticks_ms() + 300u;
+        while (coop.checkpoints_ok == 0u && !coop.diverged && div_platform_ticks_ms() < wait_end) {
+            coop_poll_rx(&coop);
+            div_platform_sleep_ms(2u);
+        }
+    }
+    result=(resize_failed || present_failed || coop.diverged)?1:0;
+    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
+           frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,p.hd2d?"hd2d":"classic",p.audio.frames_mixed,p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0,p.opened,sim.saves_done,p.border,sim.current_map_or_act,sim.entity_count,
+           cfg->coop_host?"host":(cfg->coop_join?"join":"off"),coop.ticks,coop.checkpoints_ok,coop.diverged?1:0,script.executed);
 done:
+    coop_stop(&coop);
     div_world_sim_free(&sim);
     if (story_ready) div_story_runtime_free(&story);
     div_fb_free(&p.game); div_fb_free(&p.full);

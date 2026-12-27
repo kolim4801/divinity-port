@@ -14,6 +14,7 @@
 #include "divinity/formats.h"
 #include "divinity/media.h"
 #include "divinity/museum.h"
+#include "divinity/net.h"
 #include "divinity/osiris.h"
 #include "divinity/platform.h"
 #include "divinity/render.h"
@@ -68,6 +69,8 @@ typedef struct {
     bool probe, setup, verify, repair, headless, host, editor;
     bool hd2d, soak, soak_bd, replay, borders_explicit, campaign_explicit;
     bool start_menu;
+    char join_ip[64];
+    uint16_t coop_port;
     div_ui_screen_t ui_screen;
 } config_t;
 
@@ -108,6 +111,9 @@ static void usage(void)
          "  --hd2d  --width W  --height H\n"
          "  --soak-dd1 | --soak-bd [--soak-ticks N]\n"
          "  --max-frames N   Auto-exit interactive mode after N frames\n"
+         "  --host [PORT]    Host 2-player UDP lockstep co-op (default port 27770)\n"
+         "  --join IP[:PORT] Join 2-player UDP lockstep co-op\n"
+         "  --input-script F Run scripted inputs (wait/key/click/move/ui/screenshot/quit)\n"
          "  --start-menu     Open on the retail title menu\n"
          "  --ui-screen S    title|chargen|load|options|inventory|skills|trade\n"
          "  --editor");
@@ -1560,8 +1566,19 @@ int main(int argc, char **argv)
             else cfg.max_frames = (uint32_t)number;
         }
         else if (!strcmp(arg, "--host")) {
-            fputs("--host is not implemented\n", stderr);
-            return 1;
+            cfg.host = true;
+            cfg.coop_port = (uint16_t)DIV_NET_DEFAULT_PORT;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') {
+                intmax_t port = 0;
+                errno = 0;
+                if (!parse_cli_number(argv[i + 1], &port) || errno == ERANGE ||
+                    port < 1 || port > 65535) {
+                    fprintf(stderr, "invalid port for --host: %s\n", argv[i + 1]);
+                    return 1;
+                }
+                cfg.coop_port = (uint16_t)port;
+                ++i;
+            }
         }
         else if (!strcmp(arg, "--editor")) cfg.editor = true;
         else if (!strcmp(arg, "--vanilla-rules")) cfg.rules &= ~DIV_RULE_MODERN_BALANCE;
@@ -1657,13 +1674,36 @@ int main(int argc, char **argv)
             }
         }
         else if (!strcmp(arg, "--input-script")) {
-            fputs("--input-script is not implemented\n", stderr);
-            return 1;
+            cfg.input_script = value;
         }
         else if (!strcmp(arg, "--screenshot-internal")) cfg.screenshot = value;
         else if (!strcmp(arg, "--join")) {
-            fputs("--join is not implemented\n", stderr);
-            return 1;
+            cfg.join = value;
+            const char *colon = strchr(cfg.join, ':');
+            if (colon) {
+                size_t iplen = (size_t)(colon - cfg.join);
+                if (iplen == 0 || iplen >= sizeof(cfg.join_ip)) {
+                    fprintf(stderr, "invalid IP for --join: %s\n", cfg.join);
+                    return 1;
+                }
+                memcpy(cfg.join_ip, cfg.join, iplen);
+                cfg.join_ip[iplen] = '\0';
+                intmax_t port = 0;
+                errno = 0;
+                if (!parse_cli_number(colon + 1, &port) || errno == ERANGE ||
+                    port < 1 || port > 65535) {
+                    fprintf(stderr, "invalid port for --join: %s\n", cfg.join);
+                    return 1;
+                }
+                cfg.coop_port = (uint16_t)port;
+            } else {
+                if (strlen(cfg.join) >= sizeof(cfg.join_ip)) {
+                    fprintf(stderr, "invalid IP for --join: %s\n", cfg.join);
+                    return 1;
+                }
+                snprintf(cfg.join_ip, sizeof(cfg.join_ip), "%s", cfg.join);
+                cfg.coop_port = (uint16_t)DIV_NET_DEFAULT_PORT;
+            }
         }
         else {
             fprintf(stderr, "unknown option: %s\n", arg);
@@ -1775,8 +1815,12 @@ int main(int argc, char **argv)
     if (result != 0) return result;
     if (cfg.screenshot) return screenshot(&cfg, final_snapshot.tick ? &final_snapshot : NULL);
     if (cfg.soak || cfg.soak_bd || cfg.replay) return 0;
+    if (cfg.host && cfg.join) {
+        fputs("--host cannot be combined with --join\n", stderr);
+        return 1;
+    }
     if (cfg.data_dir != NULL && (cfg.campaign == DIV_CAMPAIGN_DD1 || cfg.campaign == DIV_CAMPAIGN_BD)) {
-        const div_play_config_t pcfg = {
+        div_play_config_t pcfg = {
             .campaign = cfg.campaign, .data_dir = cfg.data_dir, .save_dir = cfg.save_dir,
             .save_file = cfg.save_file,
             .import_retail_save = cfg.import_retail_save, .start_map_or_act = cfg.start_map_or_act,
@@ -1785,8 +1829,12 @@ int main(int argc, char **argv)
             .start_cam_tx = cfg.cam_tx, .start_cam_ty = cfg.cam_ty, .has_cam = cfg.has_cam,
             .hd2d = cfg.hd2d, .headless = cfg.headless,
             .start_menu = cfg.start_menu, .initial_ui_screen = cfg.ui_screen,
-            .aspect = cfg.aspect, .borders = cfg.borders
+            .aspect = cfg.aspect, .borders = cfg.borders,
+            .coop_host = cfg.host, .coop_join = (cfg.join != NULL),
+            .coop_port = cfg.coop_port ? cfg.coop_port : (uint16_t)DIV_NET_DEFAULT_PORT,
+            .input_script = cfg.input_script
         };
+        if (cfg.join) snprintf(pcfg.coop_ip, sizeof(pcfg.coop_ip), "%s", cfg.join_ip);
         return div_play_run_interactive(&pcfg);
     }
     printf("L0 shell: campaign=%s rules=%s randomizer=%s seed=%" PRIu64
