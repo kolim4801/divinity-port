@@ -1083,6 +1083,12 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
     case DIV_UI_ACT_SKILL_CATEGORY:
         if (idx >= 0 && idx < (bd ? 4 : 3)) p->retail_ui.skill_category = (uint8_t)idx;
         break;
+    case DIV_UI_ACT_SKILL_USE:
+        if (idx >= 0 && (uint32_t)idx < DIV_SIM_MAX_SKILLS) {
+            sfx = div_world_sim_use_skill(sim, (uint32_t)idx, story, msg, sizeof msg);
+            if (sfx) div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+        }
+        break;
     case DIV_UI_ACT_SKILL_LEARN:
         if (idx >= 0 && (uint32_t)idx < p->retail_ui.skills.count) {
             uint8_t lv = p->retail_ui.skill_levels[idx];

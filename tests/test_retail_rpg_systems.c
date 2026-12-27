@@ -25,10 +25,13 @@ static void test_skills_and_passives(void)
     CHECK(sim.warcry_timer > 0.0f && sim.hero.atk == atk0 + 6);
     CHECK(div_world_sim_use_skill(&sim, 32u, NULL, msg, sizeof msg));
     CHECK(sim.skill_cds[32u] > 0.0f);
+    CHECK(!div_world_sim_use_skill(&sim, 32u, NULL, msg, sizeof msg)); /* cooldown blocks recast */
     CHECK(div_world_sim_use_skill(&sim, 65u, NULL, msg, sizeof msg));
     CHECK(sim.haste_timer > 0.0f);
     div_world_sim_tick(&sim, NULL, NULL, 1.0f, 0.0, 0.0, NULL, NULL);
     CHECK(sim.skill_cds[32u] < 2.0f);
+    div_world_sim_tick(&sim, NULL, NULL, 2.0f, 0.0, 0.0, NULL, NULL);
+    CHECK(sim.skill_cds[32u] == 0.0f);
     div_world_sim_free(&sim);
 }
 

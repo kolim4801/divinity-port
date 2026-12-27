@@ -264,7 +264,8 @@ typedef enum {
     DIV_UI_ACT_TRADE_SELL = 28,
     DIV_UI_ACT_TRADE_REPAIR = 29,
     DIV_UI_ACT_ALCHEMY = 30,
-    DIV_UI_ACT_ENCHANT = 31
+    DIV_UI_ACT_ENCHANT = 31,
+    DIV_UI_ACT_SKILL_USE = 32
 } div_retail_ui_action_t;
 
 typedef struct {

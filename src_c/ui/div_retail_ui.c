@@ -722,6 +722,7 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
                     (void)div_ui_draw_text(fb, layout, l + 24, ry + 19, desc_clip, 0xbaa47cffu, 1);
                 }
                 int32_t req_cost = cost > 0 ? cost : 1;
+                if (lv > 0u) draw_btn(fb, layout, l + w - 166, ry + 5, 58, 22, "CAST", true);
                 draw_btn(fb, layout, l + w - 102, ry + 5, 76, 22, lv < 5u ? "LEARN" : "MAX", ui->skill_points >= req_cost && lv < 5u);
                 ++shown;
             }
@@ -842,6 +843,10 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
             for (uint32_t i = 0; i < ui->skills.count && shown < 10u; ++i) {
                 if (ui->skills.skills[i].category != ui->skill_category) continue;
                 int32_t ry = t + 74 + (int32_t)shown * 36;
+                if (ui->skill_levels[i] > 0u && hit(px, py, l + w - 166, ry + 5, 58, 22)) {
+                    if (out_index) *out_index = (int32_t)i;
+                    return DIV_UI_ACT_SKILL_USE;
+                }
                 if (hit(px, py, l + w - 102, ry + 5, 76, 22)) {
                     if (out_index) *out_index = (int32_t)i;
                     return DIV_UI_ACT_SKILL_LEARN;
