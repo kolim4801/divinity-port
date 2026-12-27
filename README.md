@@ -1,42 +1,56 @@
-# Divinity Port v2.0.0
+# Divinity Port v3.0.0
 
-Divinity Port v2.0.0 reaches full L3 clean-room retail parity for
-*Divine Divinity* (DD1 v2.0.0.21) and *Beyond Divinity* (BD v1.4.9), plus an
-isolated Museum Mode for *The Lady, The Mage, and The Knight* (LMK).
+Divinity Port v3.0.0 completes full L3 clean-room retail parity plus a
+20-round forensic audit-and-close verification sweep for *Divine Divinity*
+(DD1 v2.0.0.21) and *Beyond Divinity* (BD v1.4.9), plus an isolated Museum Mode
+for *The Lady, The Mage, and The Knight* (LMK).
 
 [Website](https://goodoldgames.dev/en/page/divinity) ·
 [Public Source Code](https://github.com/kolim4801/divinity-port) ·
-[Releases (v2.0.0)](https://github.com/kolim4801/divinity-port/releases/tag/v2.0.0)
+[Releases (v3.0.0)](https://github.com/kolim4801/divinity-port/releases/tag/v3.0.0)
 
-## v2.0.0
+## v3.0.0
 
-Highlights of the v2.0.0 L3 retail-parity release:
+Highlights of the v3.0.0 release (Phase A retail parity `A1`–`A6` + 20 forensic
+audit-and-close rounds `R01`–`R20`):
 
-- **World & 3D Creatures:** Multi-map world streaming (`--map`), retail save
-  import (`--import-retail-save`), DDA line-of-sight, DD1 8-directional
-  character animation, and BD LRU 3D `.GR2` creature rendering.
-- **Osiris Story VM & Dialogs:** Exact structural `story.000` parser and live
-  Osiris VM, all 490 DD1 dialog trees (`dialogids.dat`, `dialogtxt.dat`,
-  `dialogs.div`) with `4 + "More options..."` pagination, and recursive BD
-  Act 1–5 quests.
-- **Retail UI & RPG Systems:** Full retail Title / Chargen / Load / Options /
-  Inventory (10 slots) / Skills / Trade screens (`--start-menu`, `--ui-screen`),
-  crafting/alchemy/enchanting, pickpocketing/barter, Poison/Freeze/Stun/Burn
-  status FX, BD Summoning Doll, and `DIVS1` v1/v2→v3 save migration.
-- **Zero-FFmpeg Cutscenes & Retail Audio:** Clean-room ISO/IEC 11172-2 MPEG-1
-  I/P/B video + MP2 audio decoder, clean-room Bink 1 (`BIKi`/`BIKf`) video +
-  both RDFT (`0xE000`) and DCT (`0x7000`) audio decoders, `--decode-cutscene`
-  (with `--frame N`), live `--play-cutscene` player, and retail `music.dat`
-  crossfading, `reverbs.dat`/`reverbregions.dat` EAX presets, and streaming
-  `voice.cmp` NPC voice playback.
-- **Live Co-op, Scripting & Portable Linux:** 2-player non-blocking UDP
-  lockstep co-op (`--host [PORT]` / `--join IP[:PORT]`) with 60-tick SHA-256
-  checkpoint verification, deterministic `--input-script FILE` automation, and
-  portable Linux `DIV_PORTABLE_LINUX_DLOPEN` builds (`dlopen` for SDL2, X11
-  software fallback, and ALSA PCM with zero extra `DT_NEEDED`).
-- **4-Way Deterministic Parity:** Exact `--abi-probe` and `--replay` SHA-256
-  parity across `linux-x86_64`, `linux-aarch64` (VIM1S), `win64` (Wine/SDL3),
-  and `macos-arm64`, verified across 20 synthetic CTests (release + ASan/UBSan).
+- **Full Osiris & World Data:** Complete `story.000` goal/action parser
+  (`478/478` DD1 goals, `5,882` calls, `598` NPC dialogs, `324` traders, `390`
+  quest events, `60` `ExpForLevel` XP levels; `157/157` BD goals) plus
+  clean-room `props`, `telpstates`, `quest_log`, `locations`, `regions`,
+  `traps`, `itemgen`, `books`, and `osiobjects` loaders with portal unsealing
+  and merchant affix seeding.
+- **Retail Dialogs, Portraits & Journal:** Uncapped dynamic BD `.dlg`/`.gsm`
+  parser covering all 1,055 retail files with pagination and `BLOCK_*` hops,
+  DD1 `DefaultDialog` & Aleroth NPC alias bindings, scrollable multi-act Quest
+  Journal, beveled bronze dialog portrait badge with retail `ML_FONT_01`
+  speaker header, transcript preview, and pixel-fitted choice bars.
+- **Complete RPG, Battlefields & Secret Switches:** 96 skills with clickable
+  `[CAST]` buttons & cooldown locks, 4-recipe alchemy, charm socketing,
+  carry-weight encumbrance, item tooltip durability colors & Trade barter
+  summary, BD independent Death Knight Soul-Forge vitals & shared death/respawn,
+  customizable Summoning Doll classes, Battlefield rift floors with
+  auto-spawned `Next Floor Rift` portal, `Cell Escape Key` drop, `Collide.8`
+  hit helper, and `DIV_ENT_SWITCH` secret wall switches revealing hidden stashes.
+- **Authentic Retail Graphics, Lighting & Shroud:** Clean-room `ML_FONT_01`
+  bitmap font rasterizer (`fontn1.fnt`), `roofs.dat`/`roofs.000` (137 roofs),
+  `automap_*_1024.lzi`/`.lzb` strip index, uniform square `4×4` circular
+  fog-of-war shroud (`128×256`, explored count persisted in `DIVS1 v5`), smooth
+  quadratic radial torchlight glow, day/night tint, weather particles, and 15%
+  radial deadzone normalization for 4:3 touch/controller side borders.
+- **Streaming Audio, MPEG-1 Cutscene Cursor & Live Co-op:** Streaming
+  `sound.cmp` directory reader, live `music_vol`/`sfx_vol` scaling,
+  `region.000` zone EAX lookup, stop-before-free `div_live_audio_select_track()`
+  & BD `Acts/Act1..5/Voice` cue scan, stateful sequential MPEG-1 PS stream
+  cursor (`div_mpeg1_stream_*`), `DIVS1 v5` save persistence (`v1`–`v4`
+  backward-compatible), `--save-dir` quicksave support, and live 2-player UDP
+  lockstep co-op with animated P2 walk state, BD P2 actor render, and emerald
+  overhead `"P2"` nameplate.
+- **5-Host Parity & VIM1S Memory Headroom:** 24/24 CTests passing on both
+  `linux-x86_64-release` and `linux-x86_64-san` (ASan/UBSan/LSan clean),
+  live peak RSS `60.62 MB` (DD1) / `152.15 MB` (BD) well within VIM1S 2 GB RAM,
+  and exact `--abi-probe` / `--replay` SHA-256 parity across `linux-x86_64`,
+  `linux-aarch64` (VIM1S), `win64` (Wine/SDL3), `macos-arm64`, and `claw`.
 
 ## Features
 
