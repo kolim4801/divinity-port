@@ -9,6 +9,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+static void wait_brief(void) { Sleep(1); }
+#else
+#include <time.h>
+static void wait_brief(void) { struct timespec ts = {0, 1000000L}; (void)nanosleep(&ts, NULL); }
+#endif
 
 static int g_failures = 0;
 
@@ -43,8 +50,9 @@ static void test_loopback_udp_coop(void)
 
     uint8_t rx[128]; size_t rlen = 0; char rip[64] = {0}; uint16_t rport = 0;
     div_net_status_t st = DIV_NET_ERR_WOULD_BLOCK;
-    for (int i = 0; i < 20 && st == DIV_NET_ERR_WOULD_BLOCK; ++i) {
+    for (int i = 0; i < 500 && st == DIV_NET_ERR_WOULD_BLOCK; ++i) {
         st = div_net_udp_recv_from(&s_host, rx, sizeof(rx), &rlen, rip, sizeof(rip), &rport);
+        if (st == DIV_NET_ERR_WOULD_BLOCK) wait_brief();
     }
     CHECK(st == DIV_NET_OK && rlen == DIV_NET_HANDSHAKE_BYTES && rport == join_port, "udp recv hs");
     CHECK(div_net_handshake_decode(rx, rlen, &hs_rx) == DIV_NET_OK, "hs decode");
@@ -59,8 +67,9 @@ static void test_loopback_udp_coop(void)
     CHECK(div_net_input_encode(&ipkt, raw_in, sizeof(raw_in)) == DIV_NET_OK, "input encode");
     CHECK(div_net_udp_send_to(&s_join, "127.0.0.1", host_port, raw_in, sizeof(raw_in)) == DIV_NET_OK, "udp send input");
     st = DIV_NET_ERR_WOULD_BLOCK;
-    for (int i = 0; i < 20 && st == DIV_NET_ERR_WOULD_BLOCK; ++i) {
+    for (int i = 0; i < 500 && st == DIV_NET_ERR_WOULD_BLOCK; ++i) {
         st = div_net_udp_recv_from(&s_host, rx, sizeof(rx), &rlen, rip, sizeof(rip), &rport);
+        if (st == DIV_NET_ERR_WOULD_BLOCK) wait_brief();
     }
     div_net_input_pkt_t in_rx = {0};
     CHECK(st == DIV_NET_OK && rlen == DIV_NET_INPUT_BYTES, "udp recv input");
