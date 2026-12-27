@@ -13,6 +13,8 @@ typedef struct {
     const char *data_dir;
     const char *save_dir;
     const char *save_file;
+    const char *import_retail_save;
+    uint32_t start_map_or_act;
     uint32_t width;
     uint32_t height;
     uint32_t rules;

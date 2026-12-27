@@ -50,12 +50,13 @@ typedef struct {
     const char *verify_extras, *editor_out;
     const char *replay_file;
     const char *save_dir;
+    const char *import_retail_save;
     const char *save_file, *cutscene_in, *cutscene_out;
     const uint8_t *replay_data;
     int32_t cam_tx, cam_ty;
     bool has_cam;
     uint32_t width, height, soak_ticks;
-    uint32_t max_frames;
+    uint32_t max_frames, start_map_or_act;
     div_aspect_mode_t aspect;
     div_border_mode_t borders;
     uint32_t pan_speed_pct;
@@ -76,6 +77,7 @@ static void usage(void)
          "  --campaign dd1|bd|lmk|rift  --vanilla-rules | --modern-balance\n"
          "  --randomizer SEED  --data-dir PATH  --headless\n"
          "  --save-dir DIR  --save-file PATH  --camera TX,TY\n"
+         "  --map N (0..5)  --import-retail-save DIR\n"
          "  --decode-cutscene IN OUT\n"
          "  --nightmare  --pan-speed PCT\n"
          "  --widescreen  --aspect widescreen|4:3  --borders touch|controller|art|off\n"
@@ -732,16 +734,32 @@ static int screenshot(const config_t *cfg, const div_render_snapshot_t *replay_s
     div_framebuffer_t *output = &fb;
     div_display_layout_t layout;
     int32_t cam_tx = 0, cam_ty = 0;
+    div_world_retail_save_info_t save_info = {0};
+    const char *effective_save_dir = cfg->save_dir;
     div_status_t status = div_display_layout_compute(cfg->width, cfg->height,
                                                       cfg->aspect, cfg->borders, &layout);
+    if (status == DIV_OK && cfg->import_retail_save && cfg->import_retail_save[0]) {
+        status = div_world_retail_save_load(cfg->import_retail_save, cfg->campaign == DIV_CAMPAIGN_BD, &save_info);
+        if (status != DIV_OK) {
+            fprintf(stderr, "failed to import retail save: %s\n", cfg->import_retail_save);
+            goto cleanup;
+        }
+        effective_save_dir = cfg->import_retail_save;
+    }
     if (status == DIV_OK && cfg->data_dir != NULL) {
         div_world_scene_t scene = {0};
-        status = div_world_scene_open(&scene, cfg->data_dir,
-                                      cfg->campaign == DIV_CAMPAIGN_BD, cfg->save_dir);
+        status = div_world_scene_open_map(&scene, cfg->data_dir,
+                                      cfg->campaign == DIV_CAMPAIGN_BD, cfg->start_map_or_act, effective_save_dir);
         if (status == DIV_OK) {
             if (cfg->has_cam) {
                 cam_tx = cfg->cam_tx;
                 cam_ty = cfg->cam_ty;
+            } else if (save_info.has_shroud_center &&
+                       ((cfg->campaign == DIV_CAMPAIGN_BD) ?
+                        (cfg->start_map_or_act == 0u || cfg->start_map_or_act == 1u) :
+                        cfg->start_map_or_act == 0u)) {
+                cam_tx = save_info.shroud_tx;
+                cam_ty = save_info.shroud_ty;
             } else if (!div_world_scene_find_shroud_center(&scene, &cam_tx, &cam_ty)) {
                 uint32_t sx, sy, count;
                 if (div_world_scene_find_densest_sector(&scene, &sx, &sy, &count)) {
@@ -837,6 +855,7 @@ static int screenshot(const config_t *cfg, const div_render_snapshot_t *replay_s
         fprintf(stderr, "screenshot failed for %s (status %" PRId32 ")\n",
                 cfg->screenshot, status);
     }
+cleanup:
     div_fb_free(&fb);
     div_fb_free(&full_fb);
     div_renderer_shutdown(&renderer);
@@ -1223,7 +1242,7 @@ int main(int argc, char **argv)
             !strcmp(arg, "--verify-real-data") || !strcmp(arg, "--verify-extras") ||
             !strcmp(arg, "--editor-out") ||
             !strcmp(arg, "--data-dir") || !strcmp(arg, "--save-dir") || !strcmp(arg, "--save-file") ||
-            !strcmp(arg, "--camera") || !strcmp(arg, "--width") ||
+            !strcmp(arg, "--camera") || !strcmp(arg, "--map") || !strcmp(arg, "--import-retail-save") || !strcmp(arg, "--width") ||
             !strcmp(arg, "--height") || !strcmp(arg, "--soak-ticks") || !strcmp(arg, "--max-frames") ||
             !strcmp(arg, "--input-script") || !strcmp(arg, "--screenshot-internal") ||
             !strcmp(arg, "--join") || !strcmp(arg, "--aspect") ||
@@ -1360,6 +1379,16 @@ int main(int argc, char **argv)
         else if (!strcmp(arg, "--data-dir")) cfg.data_dir = value;
         else if (!strcmp(arg, "--save-dir")) cfg.save_dir = value;
         else if (!strcmp(arg, "--save-file")) cfg.save_file = value;
+        else if (!strcmp(arg, "--import-retail-save")) cfg.import_retail_save = value;
+        else if (!strcmp(arg, "--map")) {
+            intmax_t number;
+            errno = 0;
+            if (!parse_cli_number(value, &number) || errno == ERANGE || number < 0 || (uintmax_t)number > UINT32_MAX) {
+                fprintf(stderr, "invalid value for %s: %s\n", arg, value);
+                return 1;
+            }
+            cfg.start_map_or_act = (uint32_t)number;
+        }
         else if (!strcmp(arg, "--camera")) {
             const char *digits = (*value == '-' || *value == '+') ? value + 1 : value;
             char *end;
@@ -1437,6 +1466,14 @@ int main(int argc, char **argv)
         cfg.campaign = DIV_CAMPAIGN_BD;
         cfg.campaign_name = "bd";
     }
+    if (cfg.campaign == DIV_CAMPAIGN_DD1 && cfg.start_map_or_act > 4u) {
+        fputs("invalid --map for dd1 (expected 0..4)\n", stderr);
+        return 1;
+    }
+    if (cfg.campaign == DIV_CAMPAIGN_BD && cfg.start_map_or_act > 5u) {
+        fputs("invalid --map for bd (expected 1..5)\n", stderr);
+        return 1;
+    }
     if (cfg.editor && !cfg.editor_out) {
         fputs("--editor requires --editor-out\n", stderr);
         usage();
@@ -1506,6 +1543,7 @@ int main(int argc, char **argv)
         const div_play_config_t pcfg = {
             .campaign = cfg.campaign, .data_dir = cfg.data_dir, .save_dir = cfg.save_dir,
             .save_file = cfg.save_file,
+            .import_retail_save = cfg.import_retail_save, .start_map_or_act = cfg.start_map_or_act,
             .width = cfg.width, .height = cfg.height, .rules = cfg.rules,
             .pan_speed_pct = cfg.pan_speed_pct, .max_frames = cfg.max_frames,
             .start_cam_tx = cfg.cam_tx, .start_cam_ty = cfg.cam_ty, .has_cam = cfg.has_cam,
