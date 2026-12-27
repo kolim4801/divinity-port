@@ -79,7 +79,8 @@ div_net_status_t div_net_frame_decode(const uint8_t *data, size_t len,
 
 enum {
     DIV_NET_PKT_RETRANSMIT = 1, DIV_NET_PKT_NACK = 2,
-    DIV_NET_PKT_ACK_VALID = 4
+    DIV_NET_PKT_ACK_VALID = 4, DIV_NET_PKT_RECONNECT_START = 8,
+    DIV_NET_PKT_EPOCH_SHIFT = 4, DIV_NET_PKT_EPOCH_MASK = 0xF0
 };
 
 typedef struct {
@@ -114,6 +115,13 @@ typedef struct {
     uint32_t retry_cursor, retries_used;
     uint64_t now_ms, retry_ms;
     bool have_recv, have_ack;
+    bool send_reconnect_start, awaiting_reconnect_sync;
+    bool have_pre_reconnect;
+    uint32_t pre_reconnect_max_seq;
+    bool have_reconnect_start;
+    uint32_t last_reconnect_start_seq;
+    uint8_t send_reconnect_epoch, recv_reconnect_epoch;
+    bool has_recv_reconnect_epoch;
 } div_net_udp_channel_t;
 
 /* Sequence numbers start at 1. ACK bit i covers ack_seq - 1 - i.
@@ -125,6 +133,8 @@ div_net_status_t div_net_udp_queue_send(div_net_udp_channel_t *ch, uint64_t tick
 div_net_status_t div_net_udp_build_retransmit(div_net_udp_channel_t *ch,
     uint64_t now_ms, uint64_t rto_ms, div_net_input_pkt_t *out_pkts,
     size_t max_out, size_t *out_count);
+/* Same-epoch reconnect retries update ACK state before returning duplicate.
+   Older reconnect epochs are ignored for ACK and receive-state updates. */
 div_net_status_t div_net_udp_receive(div_net_udp_channel_t *ch,
     const div_net_input_pkt_t *pkt, uint64_t now_ms, uint32_t *out_nack_seq,
     bool *out_has_nack);
@@ -132,7 +142,8 @@ div_net_status_t div_net_udp_pop_ordered(div_net_udp_channel_t *ch,
     uint64_t *out_tick, uint8_t *out_slot, div_input_frame_t *out_frame);
 div_net_status_t div_net_udp_handle_nack(div_net_udp_channel_t *ch,
     uint32_t missing_seq, div_net_input_pkt_t *out_pkt);
-/* After reset, set expected_recv_seq to the peer's negotiated next_send_seq
+/* Local reset advances the send epoch and preserves the last peer epoch.
+   After reset, set expected_recv_seq to the peer's negotiated next_send_seq
    if reconnect discarded any input that was still in flight. */
 void div_net_udp_reset_for_reconnect(div_net_udp_channel_t *ch);
 
@@ -211,6 +222,8 @@ typedef struct {
 
 typedef struct {
     uint64_t interval_ticks, first_divergent_tick;
+    bool has_min_valid_tick;
+    uint64_t min_valid_tick;
     bool diverged, paused;
     div_sha256_t local_digest, peer_digest;
     size_t oldest, count;
