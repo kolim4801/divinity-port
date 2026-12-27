@@ -46,11 +46,12 @@ audit-and-close rounds `R01`–`R20`):
   backward-compatible), `--save-dir` quicksave support, and live 2-player UDP
   lockstep co-op with animated P2 walk state, BD P2 actor render, and emerald
   overhead `"P2"` nameplate.
-- **5-Host Parity & VIM1S Memory Headroom:** 24/24 CTests passing on both
-  `linux-x86_64-release` and `linux-x86_64-san` (ASan/UBSan/LSan clean),
+- **5-Preset / 4-Host Parity & VIM1S Memory Headroom:** 24/24 CTests passing on
+  both `linux-x86_64-release` and `linux-x86_64-san` (ASan/UBSan/LSan clean),
   live peak RSS `60.62 MB` (DD1) / `152.15 MB` (BD) well within VIM1S 2 GB RAM,
   and exact `--abi-probe` / `--replay` SHA-256 parity across `linux-x86_64`,
-  `linux-aarch64` (VIM1S), `win64` (Wine/SDL3), `macos-arm64`, and `claw`.
+  `linux-aarch64` (VIM1S), `win64` (Wine/SDL3), and `macos-arm64` (portable
+  `DIV_PORTABLE_LINUX_DLOPEN` `linux-x86_64` package ready for handhelds).
 
 ## Features
 

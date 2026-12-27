@@ -30,11 +30,11 @@ static void test_loopback_udp_coop(void)
 {
     CHECK(div_net_platform_init() == DIV_NET_OK, "net platform init");
 
-    div_net_socket_t s_host = {0}, s_join = {0};
+    div_net_socket_t sock_host = {0}, sock_join = {0};
     uint16_t host_port = 29341u;
     uint16_t join_port = 29342u;
-    CHECK(div_net_udp_open(&s_host, "127.0.0.1", host_port, true) == DIV_NET_OK, "open host UDP");
-    CHECK(div_net_udp_open(&s_join, "127.0.0.1", join_port, true) == DIV_NET_OK, "open join UDP");
+    CHECK(div_net_udp_open(&sock_host, "127.0.0.1", host_port, true) == DIV_NET_OK, "open host UDP");
+    CHECK(div_net_udp_open(&sock_join, "127.0.0.1", join_port, true) == DIV_NET_OK, "open join UDP");
 
     div_sha256_t vfs = {0};
     const char *tag = "synthetic-coop-test";
@@ -46,12 +46,12 @@ static void test_loopback_udp_coop(void)
 
     uint8_t raw_hs[DIV_NET_HANDSHAKE_BYTES];
     CHECK(div_net_handshake_encode(&hs_a, raw_hs, sizeof(raw_hs)) == DIV_NET_OK, "hs encode");
-    CHECK(div_net_udp_send_to(&s_join, "127.0.0.1", host_port, raw_hs, sizeof(raw_hs)) == DIV_NET_OK, "udp send hs");
+    CHECK(div_net_udp_send_to(&sock_join, "127.0.0.1", host_port, raw_hs, sizeof(raw_hs)) == DIV_NET_OK, "udp send hs");
 
     uint8_t rx[128]; size_t rlen = 0; char rip[64] = {0}; uint16_t rport = 0;
     div_net_status_t st = DIV_NET_ERR_WOULD_BLOCK;
     for (int i = 0; i < 500 && st == DIV_NET_ERR_WOULD_BLOCK; ++i) {
-        st = div_net_udp_recv_from(&s_host, rx, sizeof(rx), &rlen, rip, sizeof(rip), &rport);
+        st = div_net_udp_recv_from(&sock_host, rx, sizeof(rx), &rlen, rip, sizeof(rip), &rport);
         if (st == DIV_NET_ERR_WOULD_BLOCK) wait_brief();
     }
     CHECK(st == DIV_NET_OK && rlen == DIV_NET_HANDSHAKE_BYTES && rport == join_port, "udp recv hs");
@@ -65,10 +65,10 @@ static void test_loopback_udp_coop(void)
     };
     uint8_t raw_in[DIV_NET_INPUT_BYTES];
     CHECK(div_net_input_encode(&ipkt, raw_in, sizeof(raw_in)) == DIV_NET_OK, "input encode");
-    CHECK(div_net_udp_send_to(&s_join, "127.0.0.1", host_port, raw_in, sizeof(raw_in)) == DIV_NET_OK, "udp send input");
+    CHECK(div_net_udp_send_to(&sock_join, "127.0.0.1", host_port, raw_in, sizeof(raw_in)) == DIV_NET_OK, "udp send input");
     st = DIV_NET_ERR_WOULD_BLOCK;
     for (int i = 0; i < 500 && st == DIV_NET_ERR_WOULD_BLOCK; ++i) {
-        st = div_net_udp_recv_from(&s_host, rx, sizeof(rx), &rlen, rip, sizeof(rip), &rport);
+        st = div_net_udp_recv_from(&sock_host, rx, sizeof(rx), &rlen, rip, sizeof(rip), &rport);
         if (st == DIV_NET_ERR_WOULD_BLOCK) wait_brief();
     }
     div_net_input_pkt_t in_rx = {0};
@@ -90,8 +90,8 @@ static void test_loopback_udp_coop(void)
     CHECK(div_net_lockstep_compare(&ls, 120u, &d2, &matched) == DIV_NET_ERR_DIVERGED && !matched && ls.diverged,
           "lockstep detects divergence at 120");
 
-    div_net_socket_close(&s_join);
-    div_net_socket_close(&s_host);
+    div_net_socket_close(&sock_join);
+    div_net_socket_close(&sock_host);
     div_net_platform_cleanup();
 }
 
