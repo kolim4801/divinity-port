@@ -15,8 +15,10 @@
 #define DIV_SIM_MAX_POPUPS 16
 #define DIV_SIM_MAX_FX 32u
 #define DIV_SIM_MAX_MERCHANT_ITEMS 8u
+#define DIV_SIM_MAX_SKILLS 96u
 enum { DIV_ITEM_POTION_HP=1, DIV_ITEM_POTION_MP, DIV_ITEM_WEAPON, DIV_ITEM_ARMOR, DIV_ITEM_PYRAMID, DIV_ITEM_KEY, DIV_ITEM_FOOD, DIV_ITEM_MISC };
-enum { DIV_ENT_NPC=1, DIV_ENT_ENEMY, DIV_ENT_CHEST, DIV_ENT_BARREL, DIV_ENT_DOOR, DIV_ENT_LOOT, DIV_ENT_PORTAL=7 };
+enum { DIV_ENT_NPC=1, DIV_ENT_ENEMY, DIV_ENT_CHEST, DIV_ENT_BARREL, DIV_ENT_DOOR, DIV_ENT_LOOT, DIV_ENT_PORTAL=7, DIV_ENT_TRAP=8, DIV_ENT_LEVER=9 };
+enum { DIV_DOLL_WARRIOR=0, DIV_DOLL_MAGE=1, DIV_DOLL_RANGER=2, DIV_DOLL_ROGUE=3 };
 enum { DIV_ANIM_IDLE=0, DIV_ANIM_WALK=1, DIV_ANIM_ATTACK=2, DIV_ANIM_DIE=3 };
 enum { DIV_AI_MELEE=0, DIV_AI_RANGED=1, DIV_AI_CASTER=2, DIV_AI_GUARD=3, DIV_AI_BOSS=4 };
 enum { DIV_STATUS_POISON=1u, DIV_STATUS_FREEZE=2u, DIV_STATUS_STUN=4u, DIV_STATUS_BURN=8u };
@@ -54,6 +56,19 @@ typedef struct {
  bool doll_active; double doll_x, doll_y; int32_t doll_hp, doll_max_hp; float doll_attack_cd;
  div_sim_fx_t fx[DIV_SIM_MAX_FX]; uint32_t fx_head;
  div_sim_item_t merchant_items[DIV_SIM_MAX_MERCHANT_ITEMS]; uint32_t merchant_item_count;
+ /* v4 RPG systems extension */
+ uint8_t skill_levels[DIV_SIM_MAX_SKILLS];
+ float skill_cds[DIV_SIM_MAX_SKILLS];
+ uint32_t skill_hotbar[6];
+ int32_t skill_points;
+ div_sim_hero_t dk_hero;
+ uint8_t doll_class;
+ bool in_battlefield;
+ uint32_t bf_floor, bf_return_map;
+ double bf_return_x, bf_return_y;
+ bool game_over;
+ uint32_t active_book_idx;
+ float haste_timer, warcry_timer;
 } div_world_sim_t;
 uint8_t div_world_sim_dir8_from_vec(double, double);
 size_t div_world_sim_stream_dynamic_entities(div_world_sim_t *, div_world_scene_t *, double);
@@ -72,7 +87,17 @@ bool div_world_sim_unequip_slot(div_world_sim_t *, uint8_t slot, char *, size_t)
 int32_t div_world_sim_repair_all_cost(const div_world_sim_t *);
 bool div_world_sim_repair_all(div_world_sim_t *, char *, size_t);
 bool div_world_sim_alchemy(div_world_sim_t *, char *, size_t);
+bool div_world_sim_alchemy_recipe(div_world_sim_t *, uint32_t recipe_idx, char *, size_t);
 bool div_world_sim_enchant(div_world_sim_t *, char *, size_t);
+bool div_world_sim_socket_charm(div_world_sim_t *, uint32_t gear_idx, uint32_t charm_idx, char *, size_t);
+int32_t div_world_sim_carry_weight(const div_world_sim_t *);
+int32_t div_world_sim_max_carry_weight(const div_world_sim_t *);
+bool div_world_sim_learn_skill(div_world_sim_t *, uint32_t skill_id, char *, size_t);
+bool div_world_sim_use_skill(div_world_sim_t *, uint32_t skill_id, div_story_runtime_t *, char *, size_t);
+bool div_world_sim_set_doll_class(div_world_sim_t *, uint8_t doll_class, char *, size_t);
+bool div_world_sim_enter_battlefield(div_world_sim_t *, char *, size_t);
+bool div_world_sim_exit_battlefield(div_world_sim_t *, char *, size_t);
+void div_world_sim_respawn(div_world_sim_t *);
 bool div_world_sim_lockpick(div_world_sim_t *, uint32_t entity_id, char *, size_t);
 bool div_world_sim_pickpocket(div_world_sim_t *, uint32_t entity_id, char *, size_t);
 int32_t div_world_sim_barter_buy_pct(const div_world_sim_t *);

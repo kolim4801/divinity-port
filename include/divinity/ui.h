@@ -309,9 +309,9 @@ typedef struct {
 typedef struct {
     char name[32];
     uint32_t kind;
-    int32_t qty, value, durability, max_durability, power;
+    int32_t qty, value, durability, max_durability, power, weight;
     bool equipped;
-    uint8_t slot;
+    uint8_t slot, charm_bonus;
 } div_retail_ui_item_t;
 
 typedef struct {
@@ -321,7 +321,9 @@ typedef struct {
     int32_t weight, max_weight;
     int32_t barter_buy_pct, barter_sell_pct, repair_all_cost;
     bool doll_active;
+    uint8_t doll_class;
     int32_t doll_hp, doll_max_hp;
+    uint32_t book_count, active_book_id;
     char equip_names[DIV_RETAIL_EQUIP_SLOTS][32];
     int32_t equip_dur[DIV_RETAIL_EQUIP_SLOTS];
     int32_t equip_max_dur[DIV_RETAIL_EQUIP_SLOTS];

@@ -649,6 +649,18 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
             snprintf(line, sizeof line, "%s x%d %s (%dg)", it->name, it->qty, it->equipped ? "[E]" : "", it->value);
             draw_btn(fb, layout, l + 324, iy, w - 340, 20, line, it->equipped);
         }
+        if (view->item_count > 0u) {
+            const div_retail_ui_item_t *tip = &view->items[0];
+            for (uint32_t i = 0; i < view->item_count; ++i)
+                if (view->items[i].equipped) { tip = &view->items[i]; break; }
+            snprintf(line, sizeof line, "GEAR: %s | PWR %d (+%u charm) | DUR %d/%d | WT %d | VAL %dg",
+                     tip->name, tip->power, (unsigned)tip->charm_bonus, tip->durability, tip->max_durability, tip->weight, tip->value);
+            (void)div_ui_draw_text(fb, layout, l + 16, t + h - 40, line, 0xd8c898ffu, 1);
+        }
+        if (view->book_count > 0u) {
+            snprintf(line, sizeof line, "LORE BOOKS: %u loaded (active #%u)", view->book_count, view->active_book_id);
+            (void)div_ui_draw_text(fb, layout, l + 324, t + h - 24, line, 0xc8b8e8ffu, 1);
+        }
         if (view->status_line[0])
             (void)div_ui_draw_text(fb, layout, l + 16, t + h - 24, view->status_line, 0xfff0a0ffu, 1);
     } else if (ui->screen == DIV_UI_SCREEN_SKILLS) {
@@ -661,8 +673,10 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
             draw_box(fb, l + 20, t + 78, w - 40, 150, 0x241a10u, 0xc8a056u, 245);
             (void)div_ui_draw_text(fb, layout, l + 34, t + 94, "SUMMONING DOLL (BEYOND DIVINITY)", 0xffd888ffu, 1);
             if (view) {
-                snprintf(line, sizeof line, "STATUS: %s  HP %d/%d", view->doll_active ? "ACTIVE" : "DISMISSED",
-                         view->doll_hp, view->doll_max_hp);
+                static const char *const k_doll_cls[4] = {"Warrior", "Mage", "Ranger", "Rogue"};
+                const char *dc = view->doll_class < 4u ? k_doll_cls[view->doll_class] : "Warrior";
+                snprintf(line, sizeof line, "STATUS: %s  CLASS: %s  HP %d/%d",
+                         view->doll_active ? "ACTIVE" : "DISMISSED", dc, view->doll_hp, view->doll_max_hp);
                 (void)div_ui_draw_text(fb, layout, l + 34, t + 120, line, 0xf2e2c2ffu, 1);
             }
             draw_btn(fb, layout, l + 34, t + 160, 180, 32, view && view->doll_active ? "DISMISS DOLL" : "SUMMON DOLL", true);

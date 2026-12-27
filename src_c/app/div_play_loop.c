@@ -492,18 +492,18 @@ static void fill_ui_view(const div_world_sim_t *sim, const char *hero_name,
     out->surv = 1; out->intel = sim->hero.intel;
     out->atk = sim->hero.atk; out->def = sim->hero.def;
     out->stat_points = sim->hero.stat_points;
-    out->max_weight = 100 + sim->hero.str * 10;
+    out->max_weight = div_world_sim_max_carry_weight(sim);
     out->barter_buy_pct = div_world_sim_barter_buy_pct(sim);
     out->barter_sell_pct = div_world_sim_barter_sell_pct(sim);
     out->repair_all_cost = div_world_sim_repair_all_cost(sim);
     out->doll_active = sim->doll_active;
+    out->doll_class = sim->doll_class;
     out->doll_hp = sim->doll_hp; out->doll_max_hp = sim->doll_max_hp;
-    int64_t total_wt = 0;
+    out->active_book_id = sim->active_book_idx;
     uint32_t ic = sim->item_count <= DIV_RETAIL_MAX_ITEMS ? sim->item_count : DIV_RETAIL_MAX_ITEMS;
     out->item_count = ic;
     for (uint32_t i = 0; i < sim->item_count; ++i) {
         const div_sim_item_t *it = &sim->items[i];
-        if (it->qty > 0 && it->weight > 0) total_wt += (int64_t)it->weight * it->qty;
         if (it->equipped && it->slot < DIV_RETAIL_EQUIP_SLOTS) {
             snprintf(out->equip_names[it->slot], sizeof out->equip_names[it->slot], "%s", it->name);
             out->equip_dur[it->slot] = it->durability;
@@ -514,10 +514,11 @@ static void fill_ui_view(const div_world_sim_t *sim, const char *hero_name,
             snprintf(dst->name, sizeof dst->name, "%s", it->name);
             dst->kind = it->kind; dst->qty = it->qty; dst->value = it->value;
             dst->durability = it->durability; dst->max_durability = it->max_durability;
-            dst->power = it->power; dst->equipped = it->equipped; dst->slot = it->slot;
+            dst->power = it->power; dst->weight = it->weight; dst->charm_bonus = it->charm_bonus;
+            dst->equipped = it->equipped; dst->slot = it->slot;
         }
     }
-    out->weight = total_wt > INT32_MAX ? INT32_MAX : (int32_t)total_wt;
+    out->weight = div_world_sim_carry_weight(sim);
     snprintf(out->merchant_name, sizeof out->merchant_name, "%s",
              (merchant_name && merchant_name[0]) ? merchant_name : (sim->is_bd ? "Quartermaster" : "Elora the Barmaid"));
     uint32_t mc = sim->merchant_item_count <= DIV_RETAIL_MAX_ITEMS ? sim->merchant_item_count : DIV_RETAIL_MAX_ITEMS;
@@ -1078,6 +1079,10 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
             if (lv < 5u && p->retail_ui.skill_points >= cost) {
                 p->retail_ui.skill_points -= cost;
                 p->retail_ui.skill_levels[idx] = (uint8_t)(lv + 1u);
+                if ((uint32_t)idx < DIV_SIM_MAX_SKILLS) {
+                    sim->skill_levels[idx] = (uint8_t)(lv + 1u);
+                    div_world_sim_recalc_stats(sim);
+                }
                 const char *sn = p->retail_ui.skills.skills[idx].name;
                 if (strstr(sn, "Trader") && sim->hero.trade_skill < 5u) ++sim->hero.trade_skill;
                 else if (strstr(sn, "Lockpick") && sim->hero.lockpick_skill < 5u) ++sim->hero.lockpick_skill;
@@ -1112,7 +1117,7 @@ static void interact_nearest(play_t *p, div_world_sim_t *sim, div_story_runtime_
     uint32_t id=0;
     for (uint32_t i=0;i<sim->entity_count;i++) {
         div_sim_entity_t *v=&sim->entities[i];
-        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
+        if (!(v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_LEVER || (v->kind==DIV_ENT_TRAP && v->alive) || ((v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LOOT) && !v->looted))) continue;
         double d=hypot(v->x-ax,v->y-ay);
         if (d<best) { best=d; id=v->id; }
     }
@@ -1335,6 +1340,10 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         choose_dialog(&p,&sim,&story,bd,dialog_npc,&dialog_stage,&active_dlg,e.key-DIV_KEY_1);
                     else if (p.modal==3 && e.key>=DIV_KEY_1 && e.key<=DIV_KEY_4 && sim.hero.stat_points>0)
                         (void)div_world_sim_allocate_stat(&sim,e.key-DIV_KEY_1);
+                    else if (sim.game_over && (e.key==DIV_KEY_RETURN || e.key==DIV_KEY_SPACE)) {
+                        div_world_sim_respawn(&sim);
+                        set_toast(&p, "RESPAWNED");
+                    }
                     else if (!p.modal) {
                         char msg[128]={0}; bool used=false;
                         switch (e.key) {
@@ -1402,7 +1411,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     int mw=gw<500?gw-16:500,mh=gh<320?gh-16:320,left=(gw-mw)/2,top=(gh-mh)/2;
                     if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
                         div_retail_ui_view_t view; int32_t hit_idx=-1;
-                        fill_ui_view(&sim,p.retail_ui.char_name,p.active_merchant,p.toast_frames?p.toast:"",&view);
+                        fill_ui_view(&sim,p.retail_ui.char_name,p.active_merchant,p.toast_frames?p.toast:"",&view); view.book_count = p.retail_data.books.count;
                         div_retail_ui_action_t uact=div_retail_ui_hit_test(&p.retail_ui,&view,(uint32_t)gw,(uint32_t)gh,gx,gy,&hit_idx);
                         handle_retail_ui_action(&p,&sim,&scene,&story,cfg->data_dir,effective_save_dir,save_path,bd,&stream_x,&stream_y,&cam_fx,&cam_fy,uact,hit_idx);
                         continue;
@@ -1520,6 +1529,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
         for (uint32_t i=0;i<sim.entity_count;i++) { div_sim_entity_t *v=&sim.entities[i]; double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p.game.width+128 || py< -64 || py>=(double)p.game.height+192) continue; int x=(int)px,y=(int)py;
             if (v->kind==DIV_ENT_DOOR) { if (!v->open) draw_box(&p.game,x-14,y-4,28,8,0x6b4423u,0xc8a050u); else { fill(&p.game,x-14,y-6,4,12,0xc8a050u,255); fill(&p.game,x+10,y-6,4,12,0xc8a050u,255); } }
+            if (v->kind==DIV_ENT_LEVER) { draw_box(&p.game,x-5,y-3,10,6,0x4a4030u,0xd0a850u); fill(&p.game,x+(v->open?3:-3),y-10,3,10,0xd0b060u,255); }
+            if (v->kind==DIV_ENT_TRAP && v->alive) { fill(&p.game,x-7,y-2,14,4,0x802020u,210); fill(&p.game,x-2,y-7,4,14,0xd04040u,220); }
             if (v->kind==DIV_ENT_PORTAL) {
                 for (int dy=-14;dy<=14;dy++) { int w=14-abs(dy); fill(&p.game,x-w,y+dy,w*2+1,1,0x2878d8u,180); }
                 draw_box(&p.game,x-5,y-5,10,10,0x2050a0u,0x80e8ffu);
@@ -1645,7 +1656,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 CHARACTER_LINE("Level %d  XP %d / %d",sim.hero.level,sim.hero.xp,sim.hero.xp_next);
                 CHARACTER_LINE("HP %d / %d  MP %d / %d",sim.hero.hp,sim.hero.max_hp,sim.hero.mp,sim.hero.max_mp);
                 CHARACTER_LINE("STR %d  AGI %d  INT %d  CON %d",sim.hero.str,sim.hero.agi,sim.hero.intel,sim.hero.con);
-                CHARACTER_LINE("ATK %d  DEF %d  Gold %d",sim.hero.atk,sim.hero.def,sim.hero.gold);
+                CHARACTER_LINE("ATK %d  DEF %d  Gold %d  WT %d/%d",sim.hero.atk,sim.hero.def,sim.hero.gold,div_world_sim_carry_weight(&sim),div_world_sim_max_carry_weight(&sim));
                 CHARACTER_LINE("Kills %u  Stat Points %d%s",sim.kills,sim.hero.stat_points,sim.hero.stat_points>0?" [1-4] alloc":"");
                 CHARACTER_LINE("Ruleset %u  Render %s",cfg->rules,p.hd2d?"HD-2D":"classic");
                 CHARACTER_LINE("Audio RMS %.4f",p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0);
@@ -1663,7 +1674,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 }
                 for (uint32_t i=0;i<sim.entity_count;i++) {
                     div_sim_entity_t *v=&sim.entities[i]; uint32_t color=0;
-                    if (v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST) color=0xe0b040u;
+                    if (v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LEVER) color=0xe0b040u;
+                    else if (v->kind==DIV_ENT_TRAP && v->alive) color=0xff6020u;
                     else if (v->kind==DIV_ENT_NPC) color=0x40e060u;
                     else if (v->kind==DIV_ENT_ENEMY && v->alive) color=0xe04040u;
                     int64_t x=(int64_t)floor(v->x/64.0)-ox,y=(int64_t)floor(v->y/64.0)-oy;
@@ -1687,9 +1699,15 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
         if (ui_ok && p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
             div_retail_ui_view_t view; div_ui_layout_t rui_layout;
-            fill_ui_view(&sim,p.retail_ui.char_name,p.active_merchant,p.toast_frames?p.toast:"",&view);
+            fill_ui_view(&sim,p.retail_ui.char_name,p.active_merchant,p.toast_frames?p.toast:"",&view); view.book_count = p.retail_data.books.count;
             if (div_ui_layout_init(&rui_layout,p.game.width,p.game.height,p.retail_ui.opt_ui_scale)==DIV_OK)
                 (void)div_retail_ui_draw(&p.retail_ui,&view,&p.game,&rui_layout);
+        }
+        if (ui_ok && sim.game_over) {
+            int gw=(int)p.game.width, gh=(int)p.game.height, bw=gw<360?gw-16:360, bx=(gw-bw)/2, by=(gh-88)/2;
+            draw_panel(&p.game,bx,by,bw,88,0x2a0e0eu,0xff5050u,245);
+            (void)div_ui_draw_text(&p.game,&ui,bx+24,by+20,"SOUL-FORGE SHATTERED - GAME OVER",0xffff8080u,1);
+            (void)div_ui_draw_text(&p.game,&ui,bx+24,by+46,"PRESS ENTER/SPACE TO RESPAWN OR F9",0xffffffffu,1);
         }
         if (ui_ok && p.toast_frames) {
             int w=(int)p.game.width<400?(int)p.game.width-16:400, x=((int)p.game.width-w)/2;

@@ -10,6 +10,7 @@
 
 #include "div_world_sim.h"
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,6 +99,14 @@ static void add_xp(div_world_sim_t *s,int32_t amount) {
 void div_world_sim_recalc_stats(div_world_sim_t *s) {
  if(!s) return;
  int32_t atk = s->hero.base_atk, def = s->hero.base_def;
+ /* Warrior passive skills (0..31) boost melee ATK/DEF. */
+ for(uint32_t k=0;k<16u && k<DIV_SIM_MAX_SKILLS;k++) atk += (int32_t)s->skill_levels[k];
+ for(uint32_t k=16u;k<32u && k<DIV_SIM_MAX_SKILLS;k++) def += (int32_t)s->skill_levels[k];
+ if(s->warcry_timer > 0.0f) atk += 5;
+ /* Survivor passive skills (64..71) boost utility skills. */
+ if(s->skill_levels[64] > 0) s->hero.trade_skill = (uint8_t)(1u + s->skill_levels[64]);
+ if(s->skill_levels[65] > 0) s->hero.lockpick_skill = (uint8_t)(1u + s->skill_levels[65]);
+ if(s->skill_levels[66] > 0) s->hero.pickpocket_skill = (uint8_t)(1u + s->skill_levels[66]);
  for(uint32_t i=0;i<s->item_count;i++){
   const div_sim_item_t *it=&s->items[i];
   if(!it->equipped) continue;
@@ -110,6 +119,20 @@ void div_world_sim_recalc_stats(div_world_sim_t *s) {
  if(def < 0) def = 0;
  s->hero.atk = atk > 100000 ? 100000 : atk;
  s->hero.def = def > 100000 ? 100000 : def;
+ if(s->is_bd && s->dk_joined) {
+  s->dk_hero.atk = s->dk_hero.base_atk + 4;
+  s->dk_hero.def = s->dk_hero.base_def + 2;
+ }
+}
+int32_t div_world_sim_carry_weight(const div_world_sim_t *s) {
+ if(!s) return 0;
+ int64_t wt = 0;
+ for(uint32_t i=0;i<s->item_count;i++) if(s->items[i].qty > 0) wt += (int64_t)s->items[i].weight * s->items[i].qty;
+ return wt > 1000000 ? 1000000 : (int32_t)wt;
+}
+int32_t div_world_sim_max_carry_weight(const div_world_sim_t *s) {
+ if(!s) return 100;
+ return 100 + s->hero.str * 10 + (int32_t)s->skill_levels[67] * 15;
 }
 static void add_entity(div_world_sim_t *s,uint32_t kind,const char *name,double x,double y,uint32_t sprite,int hp,int atk,int xp,int gold,uint32_t npc) {
  if(s->entity_count>=DIV_SIM_MAX_ENTITIES){return;} uint32_t id=s->next_entity_id?s->next_entity_id:1u; while(id==0u || entity(s,id)) ++id; s->next_entity_id=id+1u? id+1u:1u; div_sim_entity_t *e=&s->entities[s->entity_count]; *e=(div_sim_entity_t){.id=id,.kind=kind,.x=x,.y=y,.home_x=x,.home_y=y,.sprite_id=sprite,.hp=hp,.max_hp=hp,.atk=atk,.xp_value=xp,.gold_value=gold,.alive=true,.npc_index=npc,.dir8=2}; snprintf(e->name,sizeof e->name,"%s",name); s->entity_count++;
@@ -132,6 +155,8 @@ static void seed_default_entities(div_world_sim_t *s) {
  add_entity(s,DIV_ENT_BARREL,"Powder Barrel",119*64+16,305*64+16,0,0,0,0,0,0);
  add_entity(s,DIV_ENT_CHEST,"Supply Chest",116*64+32,301*64+32,0,0,0,0,45,0); s->entities[s->entity_count-1].lock_level=1;
  add_entity(s,DIV_ENT_DOOR,"Tavern Door",121*64+32,306*64,0,0,0,0,0,0);
+ add_entity(s,DIV_ENT_LEVER,"Tavern Lever",120*64+48,305*64+48,0,0,0,0,0,0);
+ add_entity(s,DIV_ENT_TRAP,"Spike Trap",123*64+16,307*64+16,0,0,10,0,0,0);
  add_entity(s,DIV_ENT_ENEMY,"Orc Raider",122*64+32,308*64+32,4019,45,7,85,22,0);
  add_entity(s,DIV_ENT_ENEMY,"Skeleton Marauder",124*64+32,307*64+32,27500,55,9,120,30,1); s->entities[s->entity_count-1].ai_role=DIV_AI_RANGED;
  }
@@ -155,6 +180,10 @@ void div_world_sim_free(div_world_sim_t *s) {
 void div_world_sim_init(div_world_sim_t *s,bool bd,bool joined,double x,double y) {
  if(!s){return;} memset(s,0,sizeof *s); s->next_entity_id=1u; s->is_bd=bd;s->dk_joined=joined;s->bd_started_joined=bd && joined;s->x=s->spawn_x=x;s->y=s->spawn_y=y;s->dkx=x-32;s->dky=y;s->rng_state=1;s->hero_dir8=s->dk_dir8=2;
  s->hero=(div_sim_hero_t){100,100,60,60,100,1,0,200,12,10,10,11,0,120,14,5,10,3,1,1,1,0};
+ s->dk_hero=(div_sim_hero_t){115,115,50,50,100,1,0,200,14,9,8,13,0,0,16,7,12,5,0,0,0,0};
+ s->skill_points=3;
+ s->skill_hotbar[0]=0u; s->skill_hotbar[1]=32u; s->skill_hotbar[2]=33u;
+ s->skill_hotbar[3]=34u; s->skill_hotbar[4]=64u; s->skill_hotbar[5]=1u;
  div_world_sim_add_item(s,DIV_ITEM_POTION_HP,"Health Potion",3,25);
  div_world_sim_add_item(s,DIV_ITEM_POTION_MP,"Mana Potion",2,30);
  add_item_ex(s,DIV_ITEM_WEAPON,"Short Sword",1,45,8u,4,40,6); s->items[2].equipped=true;
@@ -185,13 +214,105 @@ void div_world_sim_set_map(div_world_sim_t *s, uint32_t map_or_act) {
   if (s->entities[i].kind==DIV_ENT_PORTAL && s->entities[i].npc_index!=UINT32_MAX)
    s->entities[i].portal_target_map=s->is_bd?(map_or_act<5u?map_or_act+1u:1u):(map_or_act+1u)%5u;
 }
+#define DIV_ASTAR_SZ 96
+#define DIV_ASTAR_HALF (DIV_ASTAR_SZ / 2)
+#define DIV_ASTAR_CELLS (DIV_ASTAR_SZ * DIV_ASTAR_SZ)
 uint32_t div_world_sim_find_path(div_world_sim_t *s,div_world_scene_t *scene,double sx,double sy,double tx,double ty) {
  if(!s){return 0;} s->path_len=s->path_idx=0; if(!isfinite(sx)||!isfinite(sy)||!isfinite(tx)||!isfinite(ty)||fabs(sx)>1e12||fabs(sy)>1e12||fabs(tx)>1e12||fabs(ty)>1e12)return 0;
  if(!scene){if(!walk(s,scene,tx,ty))return 0;s->path_x[0]=tx;s->path_y[0]=ty;return s->path_len=1;}
- int64_t bx=(int64_t)floor(sx/64),by=(int64_t)floor(sy/64),gx=(int64_t)floor(tx/64)-bx+16,gy=(int64_t)floor(ty/64)-by+16; if(gx<0||gx>=33||gy<0||gy>=33)return 0;
- int g[1089],parent[1089]; bool closed[1089]={0}; for(int i=0;i<1089;i++){g[i]=INT_MAX;parent[i]=-1;} int start=16*33+16,goal=(int)gy*33+(int)gx;g[start]=0;
- for(int iter=0;iter<1089;iter++){int cur=-1,best=INT_MAX;for(int i=0;i<1089;i++)if(!closed[i]&&g[i]!=INT_MAX){int dx=abs(i%33-(int)gx),dy=abs(i/33-(int)gy);int f=g[i]+10*(dx+dy)-6*(dx<dy?dx:dy);if(f<best){best=f;cur=i;}} if(cur<0)break;if(cur==goal){int rev[1089],n=0;while(cur!=start&&cur>=0){rev[n++]=cur;cur=parent[cur];} if(n==0){if(!walk(s,scene,tx,ty))return 0;s->path_x[0]=tx;s->path_y[0]=ty;return s->path_len=1;} if(n>DIV_SIM_MAX_PATH)return 0;while(n){int v=rev[--n];s->path_x[s->path_len]=(bx+v%33-16)*64.0+32;s->path_y[s->path_len]=(by+v/33-16)*64.0+32;s->path_len++;} if(s->path_len&&walk(s,scene,tx,ty)){s->path_x[s->path_len-1]=tx;s->path_y[s->path_len-1]=ty;} return s->path_len;} closed[cur]=true; int cx=cur%33,cy=cur/33; for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){int nx=cx+dx,ny=cy+dy;if((!dx&&!dy)||nx<0||nx>=33||ny<0||ny>=33)continue;int64_t wx=(bx+nx-16)*64+32,wy=(by+ny-16)*64+32;if(!walk(s,scene,(double)wx,(double)wy))continue;if(dx&&dy&&(!walk(s,scene,(double)wx,(double)((by+cy-16)*64+32))||!walk(s,scene,(double)((bx+cx-16)*64+32),(double)wy)))continue;int ni=ny*33+nx,ng=g[cur]+(dx&&dy?14:10);if(ng<g[ni]){g[ni]=ng;parent[ni]=cur;}} }
+ int64_t bx=(int64_t)floor(sx/64),by=(int64_t)floor(sy/64),gx=(int64_t)floor(tx/64)-bx+DIV_ASTAR_HALF,gy=(int64_t)floor(ty/64)-by+DIV_ASTAR_HALF;
+ if(gx<0||gx>=DIV_ASTAR_SZ||gy<0||gy>=DIV_ASTAR_SZ)return 0;
+ uint16_t g[DIV_ASTAR_CELLS]; int16_t parent[DIV_ASTAR_CELLS]; uint8_t closed[DIV_ASTAR_CELLS]={0};
+ for(int i=0;i<DIV_ASTAR_CELLS;i++){g[i]=0xFFFFu;parent[i]=-1;}
+ int start=DIV_ASTAR_HALF*DIV_ASTAR_SZ+DIV_ASTAR_HALF, goal=(int)gy*DIV_ASTAR_SZ+(int)gx;
+ g[start]=0;
+ /* Simple open-list tracking via bounded heap-free active array. */
+ int16_t open_list[DIV_ASTAR_CELLS]; int open_n=0; open_list[open_n++]=(int16_t)start;
+ while(open_n>0){
+  int best_oi=0, cur=open_list[0];
+  int dx0=abs(cur%DIV_ASTAR_SZ-(int)gx), dy0=abs(cur/DIV_ASTAR_SZ-(int)gy);
+  int best_f=(int)g[cur]+10*(dx0+dy0)-6*(dx0<dy0?dx0:dy0);
+  for(int oi=1;oi<open_n;oi++){
+   int id=open_list[oi];
+   int dx=abs(id%DIV_ASTAR_SZ-(int)gx), dy=abs(id/DIV_ASTAR_SZ-(int)gy);
+   int f=(int)g[id]+10*(dx+dy)-6*(dx<dy?dx:dy);
+   if(f<best_f){best_f=f;best_oi=oi;cur=id;}
+  }
+  open_list[best_oi]=open_list[--open_n];
+  if(closed[cur]) continue;
+  if(cur==goal){
+   int16_t rev[DIV_ASTAR_CELLS]; int n=0;
+   while(cur!=start&&cur>=0&&n<DIV_ASTAR_CELLS){rev[n++]=(int16_t)cur;cur=parent[cur];}
+   if(n==0){if(!walk(s,scene,tx,ty))return 0;s->path_x[0]=tx;s->path_y[0]=ty;return s->path_len=1;}
+   int step_skip = (n > DIV_SIM_MAX_PATH) ? ((n + DIV_SIM_MAX_PATH - 1) / DIV_SIM_MAX_PATH) : 1;
+   for(int k=n-1;k>=0 && s->path_len<DIV_SIM_MAX_PATH;k-=step_skip){
+    int v=rev[k];
+    s->path_x[s->path_len]=(bx+v%DIV_ASTAR_SZ-DIV_ASTAR_HALF)*64.0+32;
+    s->path_y[s->path_len]=(by+v/DIV_ASTAR_SZ-DIV_ASTAR_HALF)*64.0+32;
+    s->path_len++;
+   }
+   if(s->path_len&&walk(s,scene,tx,ty)){s->path_x[s->path_len-1]=tx;s->path_y[s->path_len-1]=ty;}
+   return s->path_len;
+  }
+  closed[cur]=1; int cx=cur%DIV_ASTAR_SZ, cy=cur/DIV_ASTAR_SZ;
+  for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+   int nx=cx+dx, ny=cy+dy;
+   if((!dx&&!dy)||nx<0||nx>=DIV_ASTAR_SZ||ny<0||ny>=DIV_ASTAR_SZ)continue;
+   int ni=ny*DIV_ASTAR_SZ+nx;
+   if(closed[ni]) continue;
+   int64_t wx=(bx+nx-DIV_ASTAR_HALF)*64+32, wy=(by+ny-DIV_ASTAR_HALF)*64+32;
+   if(!walk(s,scene,(double)wx,(double)wy))continue;
+   if(dx&&dy&&(!walk(s,scene,(double)wx,(double)((by+cy-DIV_ASTAR_HALF)*64+32))||!walk(s,scene,(double)((bx+cx-DIV_ASTAR_HALF)*64+32),(double)wy)))continue;
+   uint32_t ng=(uint32_t)g[cur]+(dx&&dy?14u:10u);
+   if(ng<g[ni] && ng<0xFFFFu){
+    if(g[ni]==0xFFFFu && open_n<DIV_ASTAR_CELLS) open_list[open_n++]=(int16_t)ni;
+    g[ni]=(uint16_t)ng; parent[ni]=(int16_t)cur;
+   }
+  }
+ }
  return 0;
+}
+static bool enemy_step_around(div_world_sim_t *s, div_world_scene_t *scene, div_sim_entity_t *e, double tx, double ty, double step) {
+ /* Local wall-avoiding A* detour (17x17 window centered on enemy) when direct step is blocked. */
+ int64_t bx=(int64_t)floor(e->x/64), by=(int64_t)floor(e->y/64);
+ int gx=(int)((int64_t)floor(tx/64)-bx+8), gy=(int)((int64_t)floor(ty/64)-by+8);
+ if(gx<0) gx=0;
+ if(gx>16) gx=16;
+ if(gy<0) gy=0;
+ if(gy>16) gy=16;
+ uint16_t g[289]; int16_t parent[289]; uint8_t closed[289]={0};
+ for(int i=0;i<289;i++){g[i]=0xFFFFu;parent[i]=-1;}
+ int start=8*17+8, goal=gy*17+gx; g[start]=0; int best_node=start, best_d=INT_MAX;
+ for(int iter=0;iter<140;iter++){
+  int cur=-1, best=INT_MAX;
+  for(int i=0;i<289;i++) if(!closed[i]&&g[i]!=0xFFFFu){
+   int dx=abs(i%17-gx), dy=abs(i/17-gy), f=(int)g[i]+10*(dx+dy);
+   if(f<best){best=f;cur=i;}
+  }
+  if(cur<0) break;
+  int h=abs(cur%17-gx)+abs(cur/17-gy);
+  if(h<best_d){best_d=h;best_node=cur;}
+  if(cur==goal) break;
+  closed[cur]=1; int cx=cur%17, cy=cur/17;
+  for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++){
+   int nx=cx+dx, ny=cy+dy;
+   if((!dx&&!dy)||nx<0||nx>=17||ny<0||ny>=17) continue;
+   int64_t wx=(bx+nx-8)*64+32, wy=(by+ny-8)*64+32;
+   if(!walk(s,scene,(double)wx,(double)wy)) continue;
+   int ni=ny*17+nx; uint32_t ng=(uint32_t)g[cur]+(dx&&dy?14u:10u);
+   if(ng<g[ni]){g[ni]=(uint16_t)ng;parent[ni]=(int16_t)cur;}
+  }
+ }
+ if(best_node==start) return false;
+ int cur=best_node;
+ while(parent[cur]>=0 && parent[cur]!=start) cur=parent[cur];
+ double wx=(bx+cur%17-8)*64.0+32.0, wy=(by+cur/17-8)*64.0+32.0;
+ double d=dist(e->x,e->y,wx,wy); if(d<0.01) return false;
+ double nx=e->x+(wx-e->x)/d*step, ny=e->y+(wy-e->y)/d*step;
+ if(!walk(s,scene,nx,ny)) return false;
+ e->dir8=div_world_sim_dir8_from_vec(nx-e->x,ny-e->y);
+ e->x=nx; e->y=ny;
+ return true;
 }
 bool div_world_sim_unequip_slot(div_world_sim_t *s,uint8_t slot,char *out,size_t cap){
  if(!s || slot>=10u) return false;
@@ -222,18 +343,184 @@ bool div_world_sim_repair_all(div_world_sim_t *s,char *out,size_t cap){
  div_world_sim_spawn_fx(s,DIV_FX_SPARK,s->x,s->y,0xffe070u,0.6f);
  msg(out,cap,"Equipment repaired"); return true;
 }
-bool div_world_sim_alchemy(div_world_sim_t *s,char *out,size_t cap){
+static int find_item_named(const div_world_sim_t *s, uint32_t kind, const char *name) {
+ for(uint32_t i=0;i<s->item_count;i++)
+  if(s->items[i].kind==kind && s->items[i].qty>0 && (!name || !strcmp(s->items[i].name,name))) return (int)i;
+ return -1;
+}
+bool div_world_sim_alchemy_recipe(div_world_sim_t *s,uint32_t recipe_idx,char *out,size_t cap){
  if(!s) return false;
- for(uint32_t i=0;i<s->item_count;i++){
-  if(s->items[i].kind==DIV_ITEM_POTION_HP && !strcmp(s->items[i].name,"Health Potion") && s->items[i].qty>=2){
+ if(recipe_idx==0u){
+  int hp=find_item_named(s,DIV_ITEM_POTION_HP,"Health Potion");
+  if(hp>=0 && s->items[hp].qty>=2){
    if(!add_item_ex(s,DIV_ITEM_POTION_HP,"Super Health Potion",1,65,0,0,0,1)){ msg(out,cap,"Inventory full"); return false; }
-   s->items[i].qty-=2;
-   add_xp(s,20);
+   s->items[hp].qty-=2; add_xp(s,20);
    div_world_sim_spawn_fx(s,DIV_FX_HEAL,s->x,s->y,0x50e080u,0.8f);
    msg(out,cap,"Alchemy: brewed Super Health Potion"); return true;
   }
+  msg(out,cap,"Need 2 Health Potions"); return false;
+ } else if(recipe_idx==1u){
+  int mp=find_item_named(s,DIV_ITEM_POTION_MP,"Mana Potion");
+  if(mp>=0 && s->items[mp].qty>=2){
+   if(!add_item_ex(s,DIV_ITEM_POTION_MP,"Super Mana Potion",1,70,0,0,0,1)){ msg(out,cap,"Inventory full"); return false; }
+   s->items[mp].qty-=2; add_xp(s,20);
+   div_world_sim_spawn_fx(s,DIV_FX_SPARK,s->x,s->y,0x60a0ffu,0.8f);
+   msg(out,cap,"Alchemy: brewed Super Mana Potion"); return true;
+  }
+  msg(out,cap,"Need 2 Mana Potions"); return false;
+ } else if(recipe_idx==2u){
+  int hp=find_item_named(s,DIV_ITEM_POTION_HP,"Health Potion");
+  int mp=find_item_named(s,DIV_ITEM_POTION_MP,"Mana Potion");
+  if(hp>=0 && mp>=0){
+   if(!add_item_ex(s,DIV_ITEM_POTION_HP,"Restoration Potion",1,95,0,0,0,1)){ msg(out,cap,"Inventory full"); return false; }
+   s->items[hp].qty--; s->items[mp].qty--; add_xp(s,30);
+   div_world_sim_spawn_fx(s,DIV_FX_HEAL,s->x,s->y,0xffd860u,0.9f);
+   msg(out,cap,"Alchemy: brewed Restoration Potion"); return true;
+  }
+  msg(out,cap,"Need 1 Health + 1 Mana Potion"); return false;
+ } else if(recipe_idx==3u){
+  int br=find_item_named(s,DIV_ITEM_FOOD,"Bread");
+  int ch=find_item_named(s,DIV_ITEM_MISC,"Charm Stone");
+  if(br>=0 && ch>=0){
+   s->items[br].qty--; s->items[ch].qty--;
+   s->hero.base_atk+=1; add_xp(s,40); div_world_sim_recalc_stats(s);
+   div_world_sim_spawn_fx(s,DIV_FX_SPARK,s->x,s->y,0xff8040u,1.0f);
+   msg(out,cap,"Alchemy: drank Elixir of Power (+1 ATK)"); return true;
+  }
+  msg(out,cap,"Need Bread + Charm Stone"); return false;
  }
- msg(out,cap,"Need 2 Health Potions"); return false;
+ return false;
+}
+bool div_world_sim_alchemy(div_world_sim_t *s,char *out,size_t cap){
+ return div_world_sim_alchemy_recipe(s,0u,out,cap);
+}
+bool div_world_sim_socket_charm(div_world_sim_t *s,uint32_t gear_idx,uint32_t charm_idx,char *out,size_t cap){
+ if(!s || gear_idx>=s->item_count || charm_idx>=s->item_count) return false;
+ div_sim_item_t *g=&s->items[gear_idx], *c=&s->items[charm_idx];
+ if(g->kind!=DIV_ITEM_WEAPON && g->kind!=DIV_ITEM_ARMOR){ msg(out,cap,"Select weapon or armor"); return false; }
+ if(c->kind!=DIV_ITEM_MISC || c->qty<=0){ msg(out,cap,"Select a charm"); return false; }
+ if(g->charm_bonus>=20u){ msg(out,cap,"All charm sockets full"); return false; }
+ c->qty--; g->charm_bonus+=5u;
+ if(g->charm_bonus>20u) g->charm_bonus=20u;
+ div_world_sim_recalc_stats(s);
+ div_world_sim_spawn_fx(s,DIV_FX_SPARK,s->x,s->y,0x80e0ffu,0.8f);
+ msg(out,cap,"Charm socketed (+5 bonus)"); return true;
+}
+bool div_world_sim_learn_skill(div_world_sim_t *s,uint32_t skill_id,char *out,size_t cap){
+ if(!s || skill_id>=DIV_SIM_MAX_SKILLS){ msg(out,cap,"Invalid skill"); return false; }
+ if(s->skill_points<=0){ msg(out,cap,"No skill points"); return false; }
+ if(s->skill_levels[skill_id]>=5u){ msg(out,cap,"Skill maxed"); return false; }
+ s->skill_points--;
+ s->skill_levels[skill_id]++;
+ /* Mage passive MP boost (skills 48..63) */
+ if(skill_id>=48u && skill_id<64u){ s->hero.max_mp+=10; s->hero.mp+=10; }
+ div_world_sim_recalc_stats(s);
+ msg(out,cap,"Skill upgraded"); return true;
+}
+bool div_world_sim_use_skill(div_world_sim_t *s,uint32_t skill_id,div_story_runtime_t *story,char *out,size_t cap){
+ if(!s || skill_id>=DIV_SIM_MAX_SKILLS) return false;
+ if(s->skill_cds[skill_id]>0.0f){ msg(out,cap,"Skill on cooldown"); return false; }
+ int32_t lv = (int32_t)s->skill_levels[skill_id];
+ if(lv<=0) lv=1;
+ bool dk_ctrl = dk_controlled(s);
+ party_position_t active = party_position(s, dk_ctrl);
+ if(skill_id<32u){
+  /* Warrior path: melee burst / whirlwind / stun bash / war cry */
+  if(s->hero.mp<8){ msg(out,cap,"Not enough mana"); return false; }
+  s->hero.mp-=8; s->skill_cds[skill_id]=2.5f;
+  if(skill_id%4u==3u){
+   s->warcry_timer=8.0f; div_world_sim_recalc_stats(s);
+   div_world_sim_spawn_fx(s,DIV_FX_SPARK,*active.x,*active.y,0xffb040u,0.7f);
+   msg(out,cap,"War Cry (+5 ATK)"); return true;
+  }
+  int32_t dmg = s->hero.atk + lv * 6;
+  uint32_t hits = 0;
+  for(uint32_t i=0;i<s->entity_count;i++){
+   div_sim_entity_t *e=&s->entities[i];
+   if(e->kind==DIV_ENT_ENEMY && e->alive && dist(*active.x,*active.y,e->x,e->y)<140.0){
+    if(skill_id%4u==2u){ e->status_mask|=DIV_STATUS_STUN; e->status_timer=2.0f; }
+    div_world_sim_apply_enemy_damage(s,story,e,dmg); hits++;
+    if(skill_id%4u==0u) break;
+   }
+  }
+  div_world_sim_spawn_fx(s,DIV_FX_HIT,*active.x,*active.y,0xffe060u,0.45f);
+  msg(out,cap,hits?"Warrior skill struck!":"Swung at air"); return true;
+ } else if(skill_id<64u){
+  /* Mage path: elemental spells + heal */
+  if(skill_id%4u==3u) return div_world_sim_cast_heal(s,out,cap);
+  if(s->hero.mp<12){ msg(out,cap,"Not enough mana"); return false; }
+  s->hero.mp-=12; s->skill_cds[skill_id]=2.0f;
+  div_sim_entity_t *t=nearest(s);
+  if(!t){ msg(out,cap,"No enemy target"); return false; }
+  int32_t dmg = 18 + s->hero.intel + lv * 8;
+  uint8_t st = (skill_id%4u==0u)?DIV_STATUS_BURN:(skill_id%4u==1u)?DIV_STATUS_FREEZE:DIV_STATUS_POISON;
+  t->status_mask|=st; t->status_timer=3.5f;
+  div_world_sim_spawn_fx(s,(st==DIV_STATUS_FREEZE)?DIV_FX_ICE:(st==DIV_STATUS_POISON)?DIV_FX_POISON:DIV_FX_FIRE,t->x,t->y,(st==DIV_STATUS_FREEZE)?0x60d0ffu:(st==DIV_STATUS_POISON)?0x50d040u:0xff7020u,0.6f);
+  div_world_sim_apply_enemy_damage(s,story,t,dmg);
+  msg(out,cap,"Spell cast!"); return true;
+ } else {
+  /* Survivor path: backstab, haste escape, or utility */
+  if(skill_id%4u==1u){
+   s->haste_timer=6.0f; s->skill_cds[skill_id]=6.0f;
+   div_world_sim_spawn_fx(s,DIV_FX_SPARK,*active.x,*active.y,0x90ffd0u,0.5f);
+   msg(out,cap,"Shadow Haste active!"); return true;
+  }
+  s->skill_cds[skill_id]=2.0f;
+  div_sim_entity_t *t=nearest(s);
+  if(t && dist(*active.x,*active.y,t->x,t->y)<180.0){
+   div_world_sim_apply_enemy_damage(s,story,t,s->hero.atk*2+lv*4);
+   div_world_sim_spawn_fx(s,DIV_FX_HIT,t->x,t->y,0xd060ffu,0.4f);
+   msg(out,cap,"Backstab critical!"); return true;
+  }
+  return div_world_sim_alchemy(s,out,cap);
+ }
+}
+bool div_world_sim_set_doll_class(div_world_sim_t *s,uint8_t doll_class,char *out,size_t cap){
+ if(!s || !s->is_bd || doll_class>DIV_DOLL_ROGUE){ msg(out,cap,"Invalid doll class"); return false; }
+ static const char *const k_names[4]={"Warrior","Mage","Ranger","Rogue"};
+ s->doll_class=doll_class;
+ char b[64]; snprintf(b,sizeof b,"Summoning Doll class: %s",k_names[doll_class]);
+ msg(out,cap,b); return true;
+}
+bool div_world_sim_enter_battlefield(div_world_sim_t *s,char *out,size_t cap){
+ if(!s || !s->is_bd){ msg(out,cap,"Battlefields are BD-only"); return false; }
+ if(!s->in_battlefield){
+  s->bf_return_map=s->current_map_or_act; s->bf_return_x=s->x; s->bf_return_y=s->y;
+  s->in_battlefield=true; s->bf_floor=1u;
+ } else {
+  s->bf_floor++;
+ }
+ s->entity_count=0; memset(s->entities,0,sizeof s->entities);
+ s->x=s->spawn_x; s->y=s->spawn_y;
+ int scale=(int)s->bf_floor;
+ add_entity(s,DIV_ENT_PORTAL,"BF Exit Rift",s->x-64,s->y,0,0,0,0,0,UINT32_MAX);
+ add_entity(s,DIV_ENT_CHEST,"BF Treasure Chest",s->x+96,s->y-32,0,0,0,0,40*scale,0);
+ s->entities[s->entity_count-1].lock_level=(uint8_t)(scale<4?scale:4);
+ for(int i=0;i<2+(scale>3?3:scale);i++){
+  char ename[40]; snprintf(ename,sizeof ename,"Rift Fiend F%d #%d",scale,i+1);
+  add_entity(s,DIV_ENT_ENEMY,ename,s->x+120+i*48,s->y+48+(i%2)*48,0,35+scale*20,6+scale*3,75*scale,20*scale,30u+(uint32_t)i);
+  s->entities[s->entity_count-1].ai_role=(uint8_t)(i%3);
+ }
+ char b[64]; snprintf(b,sizeof b,"Entered Battlefield Floor %u",s->bf_floor);
+ msg(out,cap,b); return true;
+}
+bool div_world_sim_exit_battlefield(div_world_sim_t *s,char *out,size_t cap){
+ if(!s || !s->in_battlefield) return false;
+ s->in_battlefield=false; s->bf_floor=0u;
+ s->x=s->bf_return_x; s->y=s->bf_return_y;
+ uint32_t m=s->bf_return_map?s->bf_return_map:1u;
+ s->current_map_or_act=m; s->entity_count=0; memset(s->entities,0,sizeof s->entities);
+ seed_default_entities(s);
+ msg(out,cap,"Returned from Battlefield"); return true;
+}
+void div_world_sim_respawn(div_world_sim_t *s){
+ if(!s) return;
+ s->game_over=false;
+ s->hero.hp=s->hero.max_hp*3/5;
+ s->dk_hero.hp=s->dk_hero.max_hp*3/5;
+ s->x=s->spawn_x; s->y=s->spawn_y;
+ s->dkx=s->spawn_x-32; s->dky=s->spawn_y;
+ s->path_len=s->path_idx=0;
 }
 bool div_world_sim_enchant(div_world_sim_t *s,char *out,size_t cap){
  if(!s) return false;
@@ -324,7 +611,7 @@ bool div_world_sim_toggle_doll(div_world_sim_t *s,char *out,size_t cap){
  div_world_sim_spawn_fx(s,DIV_FX_SPARK,s->doll_x,s->doll_y,0xc080ffu,0.8f);
  msg(out,cap,"Summoning Doll active"); return true;
 }
-bool div_world_sim_use_item(div_world_sim_t *s,uint32_t i,char *out,size_t cap){ if(!s||i>=s->item_count)return false; div_sim_item_t *it=&s->items[i]; if(it->qty<=0)return false; if(it->kind==DIV_ITEM_PYRAMID)return div_world_sim_use_pyramid(s,out,cap); if(it->kind==DIV_ITEM_WEAPON||it->kind==DIV_ITEM_ARMOR){for(uint32_t j=0;j<s->item_count;j++)if(s->items[j].slot==it->slot)s->items[j].equipped=false;it->equipped=true;div_world_sim_recalc_stats(s);msg(out,cap,"Equipped");return true;} int32_t *v=NULL,max=0,amount=0;if(it->kind==DIV_ITEM_POTION_HP||it->kind==DIV_ITEM_FOOD){v=&s->hero.hp;max=s->hero.max_hp;amount=!strcmp(it->name,"Super Health Potion")?95:(it->kind==DIV_ITEM_FOOD?15:50);}else if(it->kind==DIV_ITEM_POTION_MP){v=&s->hero.mp;max=s->hero.max_mp;amount=40;}if(!v||*v>=max){msg(out,cap,"Cannot use item");return false;} if(amount>max-*v)*v=max;else *v+=amount;it->qty--;div_world_sim_spawn_fx(s,DIV_FX_HEAL,s->x,s->y,0x50e080u,0.5f);msg(out,cap,"Item used");return true; }
+bool div_world_sim_use_item(div_world_sim_t *s,uint32_t i,char *out,size_t cap){ if(!s||i>=s->item_count)return false; div_sim_item_t *it=&s->items[i]; if(it->qty<=0)return false; if(it->kind==DIV_ITEM_PYRAMID)return div_world_sim_use_pyramid(s,out,cap); if(it->kind==DIV_ITEM_WEAPON||it->kind==DIV_ITEM_ARMOR){for(uint32_t j=0;j<s->item_count;j++)if(s->items[j].slot==it->slot)s->items[j].equipped=false;it->equipped=true;div_world_sim_recalc_stats(s);msg(out,cap,"Equipped");return true;} if(!strcmp(it->name,"Restoration Potion")){if(s->hero.hp>=s->hero.max_hp && s->hero.mp>=s->hero.max_mp){msg(out,cap,"Cannot use item");return false;} s->hero.hp=s->hero.max_hp; s->hero.mp=s->hero.max_mp; it->qty--; div_world_sim_spawn_fx(s,DIV_FX_HEAL,s->x,s->y,0xffd860u,0.6f); msg(out,cap,"Fully restored!"); return true;} int32_t *v=NULL,max=0,amount=0;if(it->kind==DIV_ITEM_POTION_HP||it->kind==DIV_ITEM_FOOD){v=&s->hero.hp;max=s->hero.max_hp;amount=!strcmp(it->name,"Super Health Potion")?95:(it->kind==DIV_ITEM_FOOD?15:50);}else if(it->kind==DIV_ITEM_POTION_MP){v=&s->hero.mp;max=s->hero.max_mp;amount=!strcmp(it->name,"Super Mana Potion")?85:40;}if(!v||*v>=max){msg(out,cap,"Cannot use item");return false;} if(amount>max-*v)*v=max;else *v+=amount;it->qty--;div_world_sim_spawn_fx(s,DIV_FX_HEAL,s->x,s->y,0x50e080u,0.5f);msg(out,cap,"Item used");return true; }
 static bool launch(div_world_sim_t *s, uint32_t kind, int damage)
 {
     div_sim_proj_t *p = NULL;
@@ -396,7 +683,7 @@ bool div_world_sim_throw_barrel(div_world_sim_t *s, char *out, size_t cap)
     msg(out, cap, "Barrel thrown");
     return true;
 }
-bool div_world_sim_interact_entity(div_world_sim_t *s,div_story_runtime_t *story,uint32_t id,bool *dialog,uint32_t *npc,char *out,size_t cap){(void)story;if(dialog)*dialog=false;if(npc)*npc=0;if(!s)return false;div_sim_entity_t *e=entity(s,id);if(!e)return false;switch(e->kind){case DIV_ENT_PORTAL:if(e->portal_target_map==UINT32_MAX){msg(out,cap,"Sealed passage");return true;}s->map_transition_pending=true;s->pending_target_map=e->portal_target_map;s->pending_target_tx=e->portal_tx;s->pending_target_ty=e->portal_ty;return true;case DIV_ENT_NPC:if(dialog)*dialog=true;if(npc)*npc=e->npc_index;msg(out,cap,"Talk");return true;case DIV_ENT_DOOR:if(!e->open && e->lock_level>0u){if(!div_world_sim_lockpick(s,id,out,cap))return false;msg(out,cap,"Door unlocked and opened");return true;}e->open=!e->open;msg(out,cap,e->open?"Door opened":"Door closed");return true;case DIV_ENT_CHEST:if(e->looted)return false;if(e->lock_level>0u && !div_world_sim_lockpick(s,id,out,cap))return false;e->open=e->looted=true;add_gold(s,e->gold_value);div_world_sim_add_item(s,DIV_ITEM_POTION_HP,"Health Potion",1,0);msg(out,cap,"Chest opened");return true;case DIV_ENT_LOOT:if(e->looted)return false;e->looted=true;int32_t gold=e->gold_value>0?e->gold_value:10;add_gold(s,gold);div_world_sim_add_item(s,e->world_instance_id?DIV_ITEM_MISC:DIV_ITEM_POTION_HP,e->world_instance_id?"Trinket":"Health Potion",1,e->world_instance_id?5:0);msg(out,cap,"Loot collected");return true;default:return false;}}
+bool div_world_sim_interact_entity(div_world_sim_t *s,div_story_runtime_t *story,uint32_t id,bool *dialog,uint32_t *npc,char *out,size_t cap){(void)story;if(dialog)*dialog=false;if(npc)*npc=0;if(!s)return false;div_sim_entity_t *e=entity(s,id);if(!e)return false;switch(e->kind){case DIV_ENT_PORTAL:if(e->portal_target_map==UINT32_MAX){msg(out,cap,"Sealed passage");return true;}s->map_transition_pending=true;s->pending_target_map=e->portal_target_map;s->pending_target_tx=e->portal_tx;s->pending_target_ty=e->portal_ty;return true;case DIV_ENT_NPC:if(dialog)*dialog=true;if(npc)*npc=e->npc_index;msg(out,cap,"Talk");return true;case DIV_ENT_DOOR:if(!e->open && e->lock_level>0u){if(!div_world_sim_lockpick(s,id,out,cap))return false;msg(out,cap,"Door unlocked and opened");return true;}e->open=!e->open;msg(out,cap,e->open?"Door opened":"Door closed");return true;case DIV_ENT_CHEST:if(e->looted)return false;if(e->lock_level>0u && !div_world_sim_lockpick(s,id,out,cap))return false;e->open=e->looted=true;add_gold(s,e->gold_value);div_world_sim_add_item(s,DIV_ITEM_POTION_HP,"Health Potion",1,0);msg(out,cap,"Chest opened");return true;case DIV_ENT_LEVER:{e->open=!e->open;for(uint32_t li=0;li<s->entity_count;li++){if(s->entities[li].kind==DIV_ENT_DOOR){s->entities[li].open=e->open;s->entities[li].lock_level=0u;}}div_world_sim_spawn_fx(s,DIV_FX_SPARK,e->x,e->y,0xffe060u,0.5f);msg(out,cap,e->open?"Lever pulled: doors opened":"Lever reset: doors closed");return true;}case DIV_ENT_TRAP:{if(!e->alive)return false;e->alive=false;add_xp(s,15);div_world_sim_spawn_fx(s,DIV_FX_SPARK,e->x,e->y,0x90e090u,0.4f);msg(out,cap,"Trap disarmed");return true;}case DIV_ENT_LOOT:if(e->looted)return false;e->looted=true;int32_t gold=e->gold_value>0?e->gold_value:10;add_gold(s,gold);div_world_sim_add_item(s,e->world_instance_id?DIV_ITEM_MISC:DIV_ITEM_POTION_HP,e->world_instance_id?"Trinket":"Health Potion",1,e->world_instance_id?5:0);msg(out,cap,"Loot collected");return true;default:return false;}}
 bool div_world_sim_allocate_stat(div_world_sim_t *s,uint32_t i){if(!s||s->hero.stat_points<=0||i>3)return false;if(i==0){++s->hero.str;s->hero.base_atk+=2;}else if(i==1){++s->hero.agi;s->hero.base_def+=1;}else if(i==2){++s->hero.intel;s->hero.max_mp+=8;s->hero.mp+=8;}else{++s->hero.con;s->hero.max_hp+=12;s->hero.hp+=12;}--s->hero.stat_points;div_world_sim_recalc_stats(s);return true;}
 void div_world_sim_queue_cmd(div_world_sim_t *s,uint32_t cmd,uint32_t id,double x,double y){
  if(!s)return;
@@ -428,7 +715,10 @@ void div_world_sim_tick(div_world_sim_t *s,div_world_scene_t *scene,div_story_ru
  if(foot){*foot=false;}if(hit){*hit=false;}if(!s||!isfinite(dt)||dt<=0)return;
  for(unsigned i=0;i<DIV_SIM_MAX_POPUPS;i++)if(s->popups[i].active){s->popups[i].ttl-=dt;s->popups[i].y-=20*dt;if(s->popups[i].ttl<=0)s->popups[i].active=false;}
  for(unsigned i=0;i<DIV_SIM_MAX_FX;i++)if(s->fx[i].active){s->fx[i].age+=dt;if(s->fx[i].age>=s->fx[i].max_age)s->fx[i].active=false;}
- if(s->paused)return;
+ if(s->paused || s->game_over)return;
+ for(uint32_t sk=0;sk<DIV_SIM_MAX_SKILLS;sk++) if(s->skill_cds[sk]>0.0f) s->skill_cds[sk]=fmaxf(0.0f,s->skill_cds[sk]-dt);
+ if(s->haste_timer>0.0f) s->haste_timer=fmaxf(0.0f,s->haste_timer-dt);
+ if(s->warcry_timer>0.0f){ s->warcry_timer=fmaxf(0.0f,s->warcry_timer-dt); if(s->warcry_timer<=0.0f) div_world_sim_recalc_stats(s); }
  s->status_tick_accum += dt;
  bool do_dot = false;
  if(s->status_tick_accum >= 1.0f){ s->status_tick_accum -= 1.0f; do_dot = true; }
@@ -442,6 +732,8 @@ void div_world_sim_tick(div_world_sim_t *s,div_world_scene_t *scene,div_story_ru
   if(s->hero_status_timer <= 0.0f) s->hero_status_mask = 0u;
  }
  double speed_mul = (s->hero_status_mask & DIV_STATUS_FREEZE) ? 0.5 : 1.0;
+ if(s->haste_timer > 0.0f) speed_mul *= 1.35;
+ if(div_world_sim_carry_weight(s) > div_world_sim_max_carry_weight(s)) speed_mul *= 0.65;
  bool hero_stunned = (s->hero_status_mask & DIV_STATUS_STUN) != 0u;
  double old_x=s->x, old_y=s->y, old_dkx=s->dkx, old_dky=s->dky;
  if (s->attack_cd - dt <= 0.20f || s->hero_anim_state != DIV_ANIM_ATTACK) s->hero_anim_state=DIV_ANIM_IDLE;
@@ -557,10 +849,13 @@ void div_world_sim_tick(div_world_sim_t *s,div_world_scene_t *scene,div_story_ru
      s->doll_attack_cd -= dt;
      if (s->doll_attack_cd <= 0.0f) {
          div_sim_entity_t *dtgt = nearest(s);
-         if (dtgt && dist(s->doll_x, s->doll_y, dtgt->x, dtgt->y) < 120.0) {
-             div_world_sim_apply_enemy_damage(s, story, dtgt, 6 + s->hero.level * 2);
-             div_world_sim_spawn_fx(s, DIV_FX_SPARK, dtgt->x, dtgt->y, 0xc080ffu, 0.3f);
-             s->doll_attack_cd = 1.1f;
+         double range = (s->doll_class==DIV_DOLL_MAGE || s->doll_class==DIV_DOLL_RANGER) ? 240.0 : 120.0;
+         if (dtgt && dist(s->doll_x, s->doll_y, dtgt->x, dtgt->y) < range) {
+             int32_t d_dmg = 6 + s->hero.level * 2 + (s->doll_class==DIV_DOLL_ROGUE ? 5 : 0);
+             div_world_sim_apply_enemy_damage(s, story, dtgt, d_dmg);
+             uint32_t fx_rgb = s->doll_class==DIV_DOLL_MAGE ? 0xff7020u : (s->doll_class==DIV_DOLL_RANGER ? 0x80e060u : (s->doll_class==DIV_DOLL_ROGUE ? 0xd060ffu : 0xc080ffu));
+             div_world_sim_spawn_fx(s, s->doll_class==DIV_DOLL_MAGE ? DIV_FX_FIRE : DIV_FX_SPARK, dtgt->x, dtgt->y, fx_rgb, 0.3f);
+             s->doll_attack_cd = (s->doll_class==DIV_DOLL_ROGUE) ? 0.7f : 1.1f;
          }
      }
  }
@@ -594,6 +889,13 @@ void div_world_sim_tick(div_world_sim_t *s,div_world_scene_t *scene,div_story_ru
      if (e->anim_timer > 0) e->anim_timer = fmaxf(0.0f, e->anim_timer - dt);
      if (!e->alive && e->kind==DIV_ENT_ENEMY) e->anim_state=DIV_ANIM_DIE;
      else if (e->anim_timer <= 0) e->anim_state=DIV_ANIM_IDLE;
+     if (e->kind == DIV_ENT_TRAP && e->alive && dist(*ax, *ay, e->x, e->y) < 30.0) {
+         e->alive = false;
+         int tdmg = e->atk > 0 ? e->atk : 10;
+         s->hero.hp = s->hero.hp > tdmg ? s->hero.hp - tdmg : 1;
+         div_world_sim_add_popup(s, *ax, *ay - 24, 0xff4040u, "TRAP!");
+         div_world_sim_spawn_fx(s, DIV_FX_HIT, e->x, e->y, 0xff4040u, 0.5f);
+     }
      if (e->kind != DIV_ENT_ENEMY || !e->alive) continue;
      if (e->status_timer > 0.0f) {
          e->status_timer = fmaxf(0.0f, e->status_timer - dt);
@@ -638,9 +940,12 @@ void div_world_sim_tick(div_world_sim_t *s,div_world_scene_t *scene,div_story_ru
          e->attack_cd = 1; e->anim_state=DIV_ANIM_ATTACK; e->anim_timer=0.35f; e->dir8=div_world_sim_dir8_from_vec(*ax-e->x,*ay-e->y);
          if (s->is_bd && s->dk_joined) {
              uint32_t lethal = 0, hp = 0;
-             (void)div_ada_campaign_soulforge_damage(0, (uint32_t)damage, &lethal, &hp);
-         }
-         if (s->hero.hp <= 0) {
+             (void)div_ada_campaign_soulforge_damage(dk_ctrl ? 1u : 0u, (uint32_t)damage, &lethal, &hp);
+             if (dk_ctrl) s->dk_hero.hp -= damage;
+             if (lethal || s->hero.hp <= 0 || s->dk_hero.hp <= 0) {
+                 s->hero.hp = 0; s->dk_hero.hp = 0; s->game_over = true;
+             }
+         } else if (s->hero.hp <= 0) {
              s->hero.hp = s->hero.max_hp * 3 / 5;
              s->x = s->spawn_x;
              s->y = s->spawn_y;
@@ -655,6 +960,8 @@ void div_world_sim_tick(div_world_sim_t *s,div_world_scene_t *scene,div_story_ru
              e->dir8=div_world_sim_dir8_from_vec(nx-e->x,ny-e->y); if(e->anim_timer<=0) e->anim_state=DIV_ANIM_WALK;
              e->x = nx;
              e->y = ny;
+         } else if (enemy_step_around(s, scene, e, *ax, *ay, n)) {
+             if (e->anim_timer<=0) e->anim_state=DIV_ANIM_WALK;
          }
      }
  }
@@ -728,6 +1035,40 @@ typedef struct {
 } save_payload_v2_t;
 
 typedef struct {
+    uint32_t current_map_or_act; uint8_t character_class, character_gender; uint32_t portrait_id; uint8_t hero_dir8, hero_anim_state, dk_dir8, dk_anim_state; bool map_transition_pending; uint32_t pending_target_map; int32_t pending_target_tx, pending_target_ty;
+    uint32_t map_defeated_mask[6], map_looted_mask[6], map_door_mask[6];
+    uint64_t *cleared_instances[6]; uint32_t cleared_instance_count[6], cleared_instance_cap[6];
+    uint32_t saved_loot_count[6]; float saved_loot_x[6][DIV_SIM_MAX_SAVED_LOOT], saved_loot_y[6][DIV_SIM_MAX_SAVED_LOOT];
+    uint32_t saved_enemy_count[6]; uint64_t saved_enemy_key[6][DIV_SIM_MAX_SAVED_ENEMIES]; int32_t saved_enemy_hp[6][DIV_SIM_MAX_SAVED_ENEMIES];
+    float saved_enemy_x[6][DIV_SIM_MAX_SAVED_ENEMIES], saved_enemy_y[6][DIV_SIM_MAX_SAVED_ENEMIES];
+    bool map_pyramid_placed[6]; double map_pyramid_x[6], map_pyramid_y[6];
+    bool is_bd, dk_joined, bd_started_joined, paused; uint32_t party_active;
+    double x, y, dkx, dky, spawn_x, spawn_y; float hero_yaw, dk_yaw;
+    double pyramid_x, pyramid_y; bool pyramid_placed;
+    float roof_alpha, attack_cd, anim_time, footstep_timer;
+    uint32_t kills, saves_done, rng_state, target_entity_id;
+    double path_x[DIV_SIM_MAX_PATH], path_y[DIV_SIM_MAX_PATH]; uint32_t path_len, path_idx;
+    bool pending_dialog; uint32_t pending_dialog_npc;
+    div_sim_cmd_t cmd_queue[DIV_SIM_MAX_CMD_QUEUE]; uint32_t cmd_queue_len;
+    uint32_t queued_cmd, queued_entity_id; double queued_x, queued_y;
+    div_sim_hero_t hero; div_sim_item_t items[DIV_SIM_MAX_ITEMS]; uint32_t item_count;
+    div_sim_entity_t entities[DIV_SIM_MAX_ENTITIES]; uint32_t entity_count, next_entity_id;
+    div_sim_proj_t projs[DIV_SIM_MAX_PROJ]; div_sim_popup_t popups[DIV_SIM_MAX_POPUPS];
+    uint8_t hero_status_mask; float hero_status_timer; float status_tick_accum;
+    bool doll_active; double doll_x, doll_y; int32_t doll_hp, doll_max_hp; float doll_attack_cd;
+    div_sim_fx_t fx[DIV_SIM_MAX_FX]; uint32_t fx_head;
+    div_sim_item_t merchant_items[DIV_SIM_MAX_MERCHANT_ITEMS]; uint32_t merchant_item_count;
+} div_world_sim_v3_t;
+typedef struct {
+    div_world_sim_v3_t sim;
+    uint32_t osiris_rules_executed, osiris_goals_completed;
+    uint32_t quest_count;
+    uint32_t quest_ids[DIV_STORY_MAX_QUESTS];
+    uint8_t quest_states[DIV_STORY_MAX_QUESTS];
+} save_payload_v3_t;
+static_assert(offsetof(div_world_sim_t, skill_levels) == sizeof(div_world_sim_v3_t), "v3 prefix layout must match");
+
+typedef struct {
     div_world_sim_t sim;
     uint32_t osiris_rules_executed, osiris_goals_completed;
     uint32_t quest_count;
@@ -799,7 +1140,7 @@ div_status_t div_world_sim_save_file(const div_world_sim_t *s, const div_story_r
         for (uint32_t i=0; i<s->cleared_instance_count[m]; ++i) { put64(extra+offset, s->cleared_instances[m][i]); offset+=8u; }
     uint8_t header[52] = {0};
     memcpy(header, "DIVS1\0\0\0", 8);
-    put32(header + 8, 3);
+    put32(header + 8, 4);
     put32(header + 12, (uint32_t)sizeof p);
     put32(header + 16, (uint32_t)extra_len);
     div_sha256_ctx_t ctx;
@@ -870,6 +1211,7 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
     save_payload_t p = {0};
     save_payload_v1_t p1;
     save_payload_v2_t p2;
+    save_payload_v3_t p3;
     const uint8_t *ada_ptr = NULL;
     uint8_t *extra = NULL;
     uint64_t *new_cleared[6] = {0};
@@ -880,17 +1222,19 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
     if ((version == 1u && (get32(h + 12) != sizeof p1 || get32(h + 16) > ADA_MAX)) ||
         (version == 2u && (get32(h + 12) != sizeof p2 || get32(h + 16) < 28u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version == 3u && (get32(h + 12) != sizeof p || get32(h + 16) < 28u ||
+        (version == 3u && (get32(h + 12) != sizeof p3 || get32(h + 16) < 28u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version != 1u && version != 2u && version != 3u)) goto done;
+        (version == 4u && (get32(h + 12) != sizeof p || get32(h + 16) < 28u ||
+         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
+        (version < 1u || version > 4u)) goto done;
     uint32_t extra_len = get32(h + 16);
     extra = malloc(extra_len ? extra_len : 1u);
     if (!extra) {
         status = DIV_ERR_INTERNAL;
         goto done;
     }
-    void *payload = version == 1u ? (void *)&p1 : version == 2u ? (void *)&p2 : (void *)&p;
-    size_t payload_size = version == 1u ? sizeof p1 : version == 2u ? sizeof p2 : sizeof p;
+    void *payload = version == 1u ? (void *)&p1 : version == 2u ? (void *)&p2 : version == 3u ? (void *)&p3 : (void *)&p;
+    size_t payload_size = version == 1u ? sizeof p1 : version == 2u ? sizeof p2 : version == 3u ? sizeof p3 : sizeof p;
     if (fread(payload, 1, payload_size, f) != payload_size || fread(extra, 1, extra_len, f) != extra_len ||
         fgetc(f) != EOF || ferror(f))
         goto done;
@@ -1099,8 +1443,23 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
         memcpy(p.quest_states, p2.quest_states, sizeof p.quest_states);
         ada_ptr = extra + 4;
     } else {
+    if (version == 3u) {
+        /* Copy identical v3 prefix into p.sim and initialize v4 defaults. */
+        memcpy(&p.sim, &p3.sim, sizeof p3.sim);
+        p.osiris_rules_executed = p3.osiris_rules_executed;
+        p.osiris_goals_completed = p3.osiris_goals_completed;
+        p.quest_count = p3.quest_count;
+        memcpy(p.quest_ids, p3.quest_ids, sizeof p.quest_ids);
+        memcpy(p.quest_states, p3.quest_states, sizeof p.quest_states);
+        p.sim.dk_hero = (div_sim_hero_t){115,115,50,50,100,1,0,200,14,9,8,13,0,0,16,7,12,5,0,0,0,0};
+        p.sim.skill_points = 3;
+    }
     if (p.sim.item_count > DIV_SIM_MAX_ITEMS || p.sim.entity_count > DIV_SIM_MAX_ENTITIES ||
         p.sim.merchant_item_count > DIV_SIM_MAX_MERCHANT_ITEMS ||
+        !valid_bool_byte(&p.sim.in_battlefield) || !valid_bool_byte(&p.sim.game_over) ||
+        p.sim.doll_class > DIV_DOLL_ROGUE || !valid_coord(p.sim.bf_return_x) || !valid_coord(p.sim.bf_return_y) ||
+        !valid_f32(p.sim.haste_timer) || !valid_f32(p.sim.warcry_timer) ||
+        p.sim.bf_floor > 10000u || p.sim.skill_points < 0 || p.sim.skill_points > 10000 ||
         !valid_bool_byte(&p.sim.is_bd) || !valid_bool_byte(&p.sim.dk_joined) ||
         !valid_bool_byte(&p.sim.bd_started_joined) || !valid_bool_byte(&p.sim.paused) ||
         !valid_bool_byte(&p.sim.pyramid_placed) || !valid_bool_byte(&p.sim.pending_dialog) ||
@@ -1169,6 +1528,8 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
         p.sim.next_entity_id = max_id + 1u ? max_id + 1u : 1u;
     for (uint32_t i = 0; i < p.quest_count; ++i)
         if (p.quest_states[i] > DIV_QUEST_COMPLETED) goto done;
+    for (uint32_t i = 0; i < DIV_SIM_MAX_SKILLS; ++i)
+        if (p.sim.skill_levels[i] > 5u || !valid_f32(p.sim.skill_cds[i])) goto done;
     for (uint32_t i = 0; i < p.sim.item_count; ++i)
         if (!memchr(p.sim.items[i].name, '\0', sizeof p.sim.items[i].name) ||
             p.sim.items[i].slot >= 10u || p.sim.items[i].durability < 0 || p.sim.items[i].max_durability < 0) goto done;
