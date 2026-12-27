@@ -102,6 +102,11 @@ static void test_multitouch_and_mouse_cancel(void)
     setup(&sb, &l, DIV_BORDERS_TOUCH);
     CHECK(div_side_borders_pointer_touch(&sb, 1, DIV_REGION_LEFT, (float)sb.stick_cx, (float)sb.stick_cy, 0, &action, &changed) == DIV_OK);
     CHECK(sb.stick_active && changed);
+    /* Radial deadzone (<15%) yields zero drift; 50% scales smoothly; >100% clamps to 1.0. */
+    CHECK(div_side_borders_pointer_touch(&sb, 1, DIV_REGION_LEFT, (float)sb.stick_cx + (float)sb.stick_r * 0.10f, (float)sb.stick_cy, 1, &action, &changed) == DIV_OK);
+    CHECK(sb.stick_nx == 0.0f && sb.stick_ny == 0.0f);
+    CHECK(div_side_borders_pointer_touch(&sb, 1, DIV_REGION_LEFT, (float)sb.stick_cx + (float)sb.stick_r * 0.50f, (float)sb.stick_cy, 1, &action, &changed) == DIV_OK);
+    CHECK(sb.stick_nx > 0.35f && sb.stick_nx < 0.50f && sb.stick_ny == 0.0f);
     CHECK(div_side_borders_pointer_touch(&sb, 1, DIV_REGION_LEFT, (float)(sb.stick_cx + 10 * sb.stick_r), (float)(sb.stick_cy - 10 * sb.stick_r), 1, &action, &changed) == DIV_OK);
     CHECK(sb.stick_active && changed && sb.stick_nx > 0 && sb.stick_ny < 0);
     CHECK(hypotf(sb.stick_nx, sb.stick_ny) <= 1.001f);

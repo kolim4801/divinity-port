@@ -119,10 +119,19 @@ div_status_t div_side_borders_update(div_side_borders_t *s, const div_display_la
 }
 static bool hit(const div_border_button_t *b, float x, float y) { return x >= b->x && y >= b->y && x < (double)b->x + b->w && y < (double)b->y + b->h; }
 static void stick_move(div_side_borders_t *s, float x, float y) {
+    const double dz = 0.15;
     double dx = (double)x - s->stick_cx, dy = (double)y - s->stick_cy, len = hypot(dx, dy);
-    if (len > s->stick_r && len > 0) { dx *= s->stick_r / len; dy *= s->stick_r / len; }
+    if (len > s->stick_r && len > 0) { dx *= s->stick_r / len; dy *= s->stick_r / len; len = s->stick_r; }
     s->stick_dx = (float)dx; s->stick_dy = (float)dy;
-    s->stick_nx = s->stick_r > 0 ? (float)(dx / s->stick_r) : 0; s->stick_ny = s->stick_r > 0 ? (float)(dy / s->stick_r) : 0;
+    double nlen = s->stick_r > 0 ? len / s->stick_r : 0.0;
+    if (nlen < dz || len <= 0.0) {
+        s->stick_nx = 0.0f; s->stick_ny = 0.0f;
+    } else {
+        double scaled = (nlen - dz) / (1.0 - dz);
+        if (scaled > 1.0) scaled = 1.0;
+        s->stick_nx = (float)((dx / len) * scaled);
+        s->stick_ny = (float)((dy / len) * scaled);
+    }
 }
 static div_status_t pointer_input(div_side_borders_t *s, bool is_mouse, uint64_t id,
                                   div_display_region_t region, float x, float y,
