@@ -13,18 +13,23 @@
 #define DIV_SIM_MAX_PATH 64
 #define DIV_SIM_MAX_PROJ 8
 #define DIV_SIM_MAX_POPUPS 16
+#define DIV_SIM_MAX_FX 32u
+#define DIV_SIM_MAX_MERCHANT_ITEMS 8u
 enum { DIV_ITEM_POTION_HP=1, DIV_ITEM_POTION_MP, DIV_ITEM_WEAPON, DIV_ITEM_ARMOR, DIV_ITEM_PYRAMID, DIV_ITEM_KEY, DIV_ITEM_FOOD, DIV_ITEM_MISC };
 enum { DIV_ENT_NPC=1, DIV_ENT_ENEMY, DIV_ENT_CHEST, DIV_ENT_BARREL, DIV_ENT_DOOR, DIV_ENT_LOOT, DIV_ENT_PORTAL=7 };
 enum { DIV_ANIM_IDLE=0, DIV_ANIM_WALK=1, DIV_ANIM_ATTACK=2, DIV_ANIM_DIE=3 };
 enum { DIV_AI_MELEE=0, DIV_AI_RANGED=1, DIV_AI_CASTER=2, DIV_AI_GUARD=3, DIV_AI_BOSS=4 };
-enum { DIV_PROJ_FIREBALL=1, DIV_PROJ_BARREL=2 };
+enum { DIV_STATUS_POISON=1u, DIV_STATUS_FREEZE=2u, DIV_STATUS_STUN=4u, DIV_STATUS_BURN=8u };
+enum { DIV_PROJ_FIREBALL=1, DIV_PROJ_BARREL=2, DIV_PROJ_ARROW=3 };
+enum { DIV_FX_HIT=1, DIV_FX_FIRE=2, DIV_FX_HEAL=3, DIV_FX_SPARK=4, DIV_FX_POISON=5, DIV_FX_ICE=6 };
 enum { DIV_CMD_NONE=0, DIV_CMD_MOVE=1, DIV_CMD_ATTACK=2, DIV_CMD_FIREBALL=3, DIV_CMD_BARREL=4, DIV_CMD_HEAL=5, DIV_CMD_PYRAMID=6, DIV_CMD_USE_ITEM=7, DIV_CMD_INTERACT=8, DIV_CMD_LOOT_ALL=9 };
 typedef struct { uint32_t cmd; uint32_t entity_id; double x, y; } div_sim_cmd_t;
-typedef struct { uint32_t id, kind; char name[32]; int32_t qty, value; bool equipped; } div_sim_item_t;
-typedef struct { int32_t hp, max_hp, mp, max_mp, stamina, level, xp, xp_next; int32_t str, agi, intel, con, stat_points, gold, atk, def; } div_sim_hero_t;
+typedef struct { uint32_t id, kind; char name[32]; int32_t qty, value; bool equipped; uint8_t slot, charm_bonus; int32_t power, durability, max_durability, weight; } div_sim_item_t;
+typedef struct { int32_t hp, max_hp, mp, max_mp, stamina, level, xp, xp_next; int32_t str, agi, intel, con, stat_points, gold, atk, def; int32_t base_atk, base_def; uint8_t trade_skill, lockpick_skill, pickpocket_skill, crime_heat; } div_sim_hero_t;
 typedef struct { uint32_t id, kind; uint64_t world_instance_id; char name[40]; double x, y, home_x, home_y; uint32_t sprite_id; int32_t hp, max_hp, atk, xp_value, gold_value; bool alive, looted, open, aggro; float attack_cd; uint32_t npc_index; uint8_t dir8, anim_state, ai_role, status_mask; float anim_timer, status_timer; char creature_dir[32]; uint32_t portal_target_map; int32_t portal_tx, portal_ty; bool is_merchant; uint8_t lock_level; } div_sim_entity_t;
-typedef struct { bool active; uint32_t kind; double x, y, vx, vy, tx, ty; int32_t damage; float ttl; uint32_t target_id; } div_sim_proj_t;
+typedef struct { bool active; uint32_t kind; double x, y, vx, vy, tx, ty; int32_t damage; float ttl; uint32_t target_id; bool from_enemy; uint8_t status_apply; } div_sim_proj_t;
 typedef struct { bool active; double x, y; float ttl; uint32_t rgb; char text[32]; } div_sim_popup_t;
+typedef struct { bool active; uint8_t kind; double x, y; float age, max_age; uint32_t rgb; } div_sim_fx_t;
 typedef struct {
  uint32_t current_map_or_act; uint8_t character_class, character_gender; uint32_t portrait_id; uint8_t hero_dir8, hero_anim_state, dk_dir8, dk_anim_state; bool map_transition_pending; uint32_t pending_target_map; int32_t pending_target_tx, pending_target_ty;
  uint32_t map_defeated_mask[6], map_looted_mask[6], map_door_mask[6];
@@ -45,6 +50,10 @@ typedef struct {
  div_sim_hero_t hero; div_sim_item_t items[DIV_SIM_MAX_ITEMS]; uint32_t item_count;
  div_sim_entity_t entities[DIV_SIM_MAX_ENTITIES]; uint32_t entity_count, next_entity_id;
  div_sim_proj_t projs[DIV_SIM_MAX_PROJ]; div_sim_popup_t popups[DIV_SIM_MAX_POPUPS];
+ uint8_t hero_status_mask; float hero_status_timer; float status_tick_accum;
+ bool doll_active; double doll_x, doll_y; int32_t doll_hp, doll_max_hp; float doll_attack_cd;
+ div_sim_fx_t fx[DIV_SIM_MAX_FX]; uint32_t fx_head;
+ div_sim_item_t merchant_items[DIV_SIM_MAX_MERCHANT_ITEMS]; uint32_t merchant_item_count;
 } div_world_sim_t;
 uint8_t div_world_sim_dir8_from_vec(double, double);
 size_t div_world_sim_stream_dynamic_entities(div_world_sim_t *, div_world_scene_t *, double);
@@ -56,7 +65,21 @@ void div_world_sim_free(div_world_sim_t *s);
 void div_world_sim_set_map(div_world_sim_t *s, uint32_t map_or_act);
 uint32_t div_world_sim_find_path(div_world_sim_t *, div_world_scene_t *, double, double, double, double);
 void div_world_sim_add_popup(div_world_sim_t *, double, double, uint32_t, const char *);
+void div_world_sim_spawn_fx(div_world_sim_t *, uint8_t kind, double x, double y, uint32_t rgb, float max_age);
 void div_world_sim_add_item(div_world_sim_t *, uint32_t, const char *, int32_t, int32_t);
+void div_world_sim_recalc_stats(div_world_sim_t *);
+bool div_world_sim_unequip_slot(div_world_sim_t *, uint8_t slot, char *, size_t);
+int32_t div_world_sim_repair_all_cost(const div_world_sim_t *);
+bool div_world_sim_repair_all(div_world_sim_t *, char *, size_t);
+bool div_world_sim_alchemy(div_world_sim_t *, char *, size_t);
+bool div_world_sim_enchant(div_world_sim_t *, char *, size_t);
+bool div_world_sim_lockpick(div_world_sim_t *, uint32_t entity_id, char *, size_t);
+bool div_world_sim_pickpocket(div_world_sim_t *, uint32_t entity_id, char *, size_t);
+int32_t div_world_sim_barter_buy_pct(const div_world_sim_t *);
+int32_t div_world_sim_barter_sell_pct(const div_world_sim_t *);
+bool div_world_sim_buy_item(div_world_sim_t *, uint32_t merchant_idx, char *, size_t);
+bool div_world_sim_sell_item(div_world_sim_t *, uint32_t item_idx, char *, size_t);
+bool div_world_sim_toggle_doll(div_world_sim_t *, char *, size_t);
 bool div_world_sim_use_item(div_world_sim_t *, uint32_t, char *, size_t);
 bool div_world_sim_cast_fireball(div_world_sim_t *, div_story_runtime_t *, char *, size_t);
 bool div_world_sim_cast_heal(div_world_sim_t *, char *, size_t);
