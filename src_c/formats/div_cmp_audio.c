@@ -13,11 +13,13 @@
 #include "divinity/formats.h"
 
 #include <errno.h>
+#include <ctype.h>
 #include <inttypes.h>
 #include <locale.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
 #ifdef __APPLE__
 #include <xlocale.h>
 #endif
@@ -509,7 +511,9 @@ static bool take_number(text_reader_t *reader, char *token, size_t capacity)
     while (reader->pos < reader->len) {
         char ch = reader->text[reader->pos];
         if (!is_digit(ch) && ch != '+' && ch != '-' && ch != '.' &&
-            ch != 'e' && ch != 'E') {
+            ch != 'e' && ch != 'E' && ch != 'x' && ch != 'X' &&
+            ch != 'p' && ch != 'P' &&
+            !(ch >= 'a' && ch <= 'f') && !(ch >= 'A' && ch <= 'F')) {
             break;
         }
         ++reader->pos;
@@ -545,26 +549,51 @@ static bool take_region_value(text_reader_t *reader, float *value)
     if (!take_number(reader, token, sizeof(token))) {
         return false;
     }
-
-    char *end;
-#ifdef _WIN32
-    _locale_t loc = _create_locale(LC_NUMERIC, "C");
-    if (loc == NULL) {
+    if (isspace((unsigned char)token[0])) {
         return false;
     }
-    float parsed = _strtof_l(token, &end, loc);
-    _free_locale(loc);
+
+    char *end;
+    float parsed;
+#ifdef _WIN32
+    int prev_mode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+    if (prev_mode == -1) {
+        return false;
+    }
+    const char *current_locale = setlocale(LC_NUMERIC, NULL);
+    char saved_locale[128];
+    if (current_locale == NULL || strlen(current_locale) >= sizeof(saved_locale)) {
+        if (prev_mode != -1) {
+            _configthreadlocale(prev_mode);
+        }
+        return false;
+    }
+    strcpy(saved_locale, current_locale);
+
+    bool locale_set = setlocale(LC_NUMERIC, "C") != NULL;
+    bool valid = false;
+    if (locale_set) {
+        parsed = strtof(token, &end);
+        valid = end != token && *end == '\0' && isfinite(parsed);
+    }
+    bool locale_restored = setlocale(LC_NUMERIC, saved_locale) != NULL;
+    if (prev_mode != -1) {
+        _configthreadlocale(prev_mode);
+    }
+    if (!locale_set || !locale_restored || !valid) {
+        return false;
+    }
 #else
     locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
     if (loc == (locale_t)0) {
         return false;
     }
-    float parsed = strtof_l(token, &end, loc);
+    parsed = strtof_l(token, &end, loc);
     freelocale(loc);
-#endif
     if (end == token || *end != '\0' || !isfinite(parsed)) {
         return false;
     }
+#endif
     *value = parsed;
     return true;
 }
