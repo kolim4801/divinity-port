@@ -1523,6 +1523,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 sim.map_transition_pending=false;
                 if (div_world_sim_transition_map(&sim,&scene,cfg->data_dir,effective_save_dir,
                         sim.pending_target_map,sim.pending_target_tx,sim.pending_target_ty)==DIV_OK) {
+                    div_retail_data_free(&p.retail_data);
+                    div_retail_gfx_free(&p.retail_gfx);
+                    (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
+                    (void)div_retail_gfx_load(&p.retail_gfx, cfg->data_dir, bd, div_world_scene_current_map(&scene));
+                    memset(p.shroud, 0, sizeof(p.shroud));
                     stream_x=sim.x; stream_y=sim.y;
                     cam_fx=sim.x-p.game.width*0.5; cam_fy=sim.y-p.game.height*0.5;
                     snprintf(p.toast,sizeof p.toast,"Entered map/act %u",sim.current_map_or_act);
