@@ -1,0 +1,483 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _POSIX_C_SOURCE 200809L
+
+#include "divinity/bd3d.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <process.h>
+#else
+#include <dirent.h>
+#include <strings.h>
+#include <unistd.h>
+#endif
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+#define OK(call) CHECK((call) == DIV_OK)
+
+enum {
+    GR2_SECTIONS_OFFSET = 60,
+    GR2_TABLE = DIV_BD_GR2_MAGIC_HDR_SIZE + GR2_SECTIONS_OFFSET,
+    GR2_PAYLOAD = GR2_TABLE + DIV_BD_GR2_SECTION_HDR_SIZE,
+    GR2_TOTAL = GR2_PAYLOAD + 8,
+    GR2_CRC_FIELD = 40
+};
+
+static const uint8_t payload[] = {0, 1, 2, 127, 128, 165, 254, 255};
+
+static void write_le32(uint8_t *dst, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        dst[i] = (uint8_t)(value >> (8 * i));
+}
+
+static void make_gr2(uint8_t *bytes, uint32_t format)
+{
+    /* Original fixture using the v6 field layout documented by bd3d.h. */
+    const uint8_t magic[] = {
+        0xb8, 0x67, 0xb0, 0xca, 0xf8, 0x6d, 0xb1, 0x0f,
+        0x84, 0x72, 0x8c, 0x7e, 0x5e, 0x19, 0x00, 0x1e
+    };
+    memset(bytes, 0, GR2_TOTAL);
+    memcpy(bytes, magic, sizeof magic);
+    write_le32(bytes + 16, GR2_PAYLOAD);
+    write_le32(bytes + 32, DIV_BD_GR2_VERSION_6);
+    write_le32(bytes + 36, GR2_TOTAL);
+    write_le32(bytes + 44, GR2_SECTIONS_OFFSET);
+    write_le32(bytes + 48, 1);
+    bytes[GR2_TABLE - 1] = 0x5a;
+    write_le32(bytes + GR2_TABLE, format);
+    write_le32(bytes + GR2_TABLE + 4, GR2_PAYLOAD);
+    write_le32(bytes + GR2_TABLE + 8, sizeof payload);
+    write_le32(bytes + GR2_TABLE + 12, format == DIV_BD_GR2_FMT_NONE ? sizeof payload : 12);
+    write_le32(bytes + GR2_TABLE + 16, 4);
+    memcpy(bytes + GR2_PAYLOAD, payload, sizeof payload);
+    /* Fixed IEEE CRC-32 values over the section table and payload. */
+    write_le32(bytes + GR2_CRC_FIELD,
+               format == DIV_BD_GR2_FMT_NONE ? 0xee28a215u : 0x57651dc7u);
+}
+
+static void check_partition(const div_bd_mesh_t *mesh)
+{
+    CHECK(mesh->vertices && mesh->indices && mesh->bones && mesh->batches);
+    CHECK(mesh->vertex_count && mesh->index_count && mesh->bone_count && mesh->batch_count);
+    uint32_t offset = 0;
+    for (uint32_t b = 0; b < mesh->batch_count; ++b) {
+        const div_bd_batch_t *batch = &mesh->batches[b];
+        CHECK(batch->index_offset == offset);
+        CHECK(batch->index_count && batch->index_count % 3 == 0);
+        CHECK(batch->index_count <= mesh->index_count - offset);
+        CHECK(batch->palette_count && batch->palette_count <= DIV_BD_MAX_BONES_PER_BATCH);
+        for (uint32_t p = 0; p < batch->palette_count; ++p) {
+            CHECK(batch->palette[p] < mesh->bone_count);
+            if (p) CHECK(batch->palette[p - 1] < batch->palette[p]);
+        }
+        const uint32_t end = offset + batch->index_count;
+        for (; offset < end; ++offset) {
+            CHECK(mesh->indices[offset] < mesh->vertex_count);
+            const div_bd_vertex_t *vertex = &mesh->vertices[mesh->indices[offset]];
+            float total_weight = 0;
+            for (unsigned k = 0; k < DIV_BD_MAX_SKIN_WEIGHTS; ++k) {
+                const float weight = vertex->bone_weights[k];
+                CHECK(isfinite(weight) && weight >= 0);
+                if (weight > 0) CHECK(vertex->bone_indices[k] < batch->palette_count);
+                total_weight += weight;
+            }
+            CHECK(fabsf(total_weight - 1.0f) < 1e-6f);
+        }
+    }
+    CHECK(offset == mesh->index_count);
+}
+
+static void test_gr2(void)
+{
+    uint8_t bytes[GR2_TOTAL + 3] = {[GR2_TOTAL] = 0x55, 0xaa, 0x11};
+    div_bd_gr2_file_t file;
+    make_gr2(bytes, DIV_BD_GR2_FMT_NONE);
+    OK(div_bd_gr2_parse(bytes, sizeof bytes, &file));
+    CHECK(file.section_count == 1 && file.uncompressed_section_count == 1 && !file.has_oodle0);
+    CHECK(file.header.total_size == GR2_TOTAL && file.header.sections_offset == GR2_SECTIONS_OFFSET);
+    CHECK(file.crc32_valid && file.crc32_computed == 0xee28a215u);
+    OK(div_bd_gr2_verify_crc32(&file));
+
+    const div_bd_gr2_section_t *section = &file.sections[0];
+    CHECK(section->compression == DIV_BD_GR2_FMT_NONE && !section->compressed);
+    CHECK(section->data_size == sizeof payload && section->expanded_size == section->data_size);
+    const uint8_t *view = NULL;
+    size_t view_size = 0;
+    OK(div_bd_gr2_get_section_payload(&file, 0, &view, &view_size));
+    CHECK(view == bytes + GR2_PAYLOAD && view_size == sizeof payload);
+    CHECK(memcmp(view, payload, sizeof payload) == 0);
+    CHECK(div_bd_gr2_get_section_payload(&file, 1, &view, &view_size) == DIV_ERR_BOUNDS);
+
+    uint8_t decoded[14], guard[sizeof decoded];
+    memset(decoded, 0xa5, sizeof decoded);
+    memset(guard, 0xa5, sizeof guard);
+    CHECK(div_bd_gr2_decode_oodle0_bounded(section, decoded + 1, sizeof payload - 1) == DIV_ERR_BOUNDS);
+    CHECK(memcmp(decoded, guard, sizeof decoded) == 0);
+    OK(div_bd_gr2_decode_oodle0_bounded(section, decoded + 1, sizeof payload));
+    memcpy(guard + 1, payload, sizeof payload);
+    CHECK(memcmp(decoded, guard, sizeof decoded) == 0);
+
+    div_bd_mesh_t mesh = {0};
+    OK(div_bd_gr2_extract_mesh_deterministic(&file, &mesh));
+    check_partition(&mesh);
+    div_bd_gr2_free_mesh(&mesh);
+    CHECK(!mesh.vertices && !mesh.indices && !mesh.bones && !mesh.batches && !mesh.batch_count);
+
+    bytes[GR2_CRC_FIELD] ^= 1;
+    OK(div_bd_gr2_parse(bytes, sizeof bytes, &file));
+    CHECK(!file.crc32_valid);
+    CHECK(div_bd_gr2_verify_crc32(&file) == DIV_ERR_CHECKSUM);
+    bytes[GR2_CRC_FIELD] ^= 1;
+
+    bytes[0] ^= 1;
+    CHECK(div_bd_gr2_parse(bytes, sizeof bytes, &file) == DIV_ERR_INVALID);
+    bytes[0] ^= 1;
+    CHECK(div_bd_gr2_parse(bytes, 87, &file) == DIV_ERR_BOUNDS);
+    write_le32(bytes + 16, GR2_PAYLOAD - 1);
+    write_le32(bytes + 36, GR2_PAYLOAD - 1);
+    CHECK(div_bd_gr2_parse(bytes, GR2_PAYLOAD - 1, &file) == DIV_ERR_BOUNDS);
+    make_gr2(bytes, DIV_BD_GR2_FMT_NONE);
+    write_le32(bytes + GR2_TABLE + 4, UINT32_MAX - 3);
+    CHECK(div_bd_gr2_parse(bytes, sizeof bytes, &file) == DIV_ERR_BOUNDS);
+
+    make_gr2(bytes, DIV_BD_GR2_FMT_OODLE0);
+    OK(div_bd_gr2_parse(bytes, sizeof bytes, &file));
+    CHECK(file.crc32_valid && file.has_oodle0 && file.oodle0_section_count == 1);
+    CHECK(file.uncompressed_section_count == 0 && file.sections[0].compressed);
+    CHECK(file.sections[0].compression == DIV_BD_GR2_FMT_OODLE0);
+    memset(decoded, 0xa5, sizeof decoded);
+    memset(guard, 0xa5, sizeof guard);
+    CHECK(div_bd_gr2_decode_oodle0_bounded(&file.sections[0], decoded + 1, 12) == DIV_ERR_UNSUPPORTED);
+    CHECK(memcmp(decoded, guard, sizeof decoded) == 0);
+    CHECK(div_bd_gr2_decode_oodle0_bounded(&file.sections[0], decoded + 1, 11) == DIV_ERR_BOUNDS);
+    CHECK(memcmp(decoded, guard, sizeof decoded) == 0);
+    puts("[GR2] synthetic v6 cases passed");
+}
+
+static void test_joint_palette(void)
+{
+    enum { BONE_COUNT = 36 };
+    div_bd_mesh_t mesh = {.vertex_count = BONE_COUNT, .index_count = BONE_COUNT,
+                          .bone_count = BONE_COUNT};
+    mesh.vertices = calloc(mesh.vertex_count, sizeof *mesh.vertices);
+    mesh.indices = calloc(mesh.index_count, sizeof *mesh.indices);
+    mesh.bones = calloc(mesh.bone_count, sizeof *mesh.bones);
+    CHECK(mesh.vertices && mesh.indices && mesh.bones);
+    for (uint32_t i = 0; i < BONE_COUNT; ++i) {
+        const uint32_t corner = i % 3;
+        const uint32_t cluster = i - corner;
+        mesh.indices[i] = i;
+        mesh.vertices[i] = (div_bd_vertex_t){
+            .pos = {(float)(cluster + (corner == 1)), (float)(corner == 2), 0},
+            .bone_indices = {i, cluster + (corner + 1) % 3, UINT8_MAX, UINT8_MAX},
+            .bone_weights = {.75f, .25f}
+        };
+        mesh.bones[i].parent_index = -1;
+        div_bd_mat4_identity(&mesh.bones[i].inv_bind);
+        div_bd_mat4_identity(&mesh.bones[i].local_pose);
+    }
+
+    OK(div_bd_partition_joint_palette(&mesh, DIV_BD_MAX_BONES_PER_BATCH));
+    CHECK(DIV_BD_MAX_BONES_PER_BATCH == 24);
+    CHECK(mesh.batch_count >= 2 && mesh.index_count == BONE_COUNT);
+    check_partition(&mesh);
+    for (uint32_t b = 0; b < mesh.batch_count; ++b) {
+        const div_bd_batch_t *batch = &mesh.batches[b];
+        for (uint32_t k = 0; k < batch->index_count; ++k) {
+            const uint32_t i = batch->index_offset + k;
+            const uint32_t corner = i % 3;
+            const div_bd_vertex_t *vertex = &mesh.vertices[mesh.indices[i]];
+            CHECK(vertex->bone_weights[0] == .75f && vertex->bone_weights[1] == .25f);
+            CHECK(batch->palette[vertex->bone_indices[0]] == i);
+            CHECK(batch->palette[vertex->bone_indices[1]] == i - corner + (corner + 1) % 3);
+        }
+    }
+    printf("[PALETTE] %u bones in %" PRIu32 " batches\n", (unsigned)BONE_COUNT, mesh.batch_count);
+    div_bd_gr2_free_mesh(&mesh);
+}
+
+static const char *const act_subdirs[DIV_BD_ACT_SUBDIR_COUNT] = {
+    "Dat", "Dialogs", "Dynamic", "Localizations", "Map", "Music", "Quests", "Voice"
+};
+
+static void test_act_staging(void)
+{
+    div_bd_act_stage_t stage;
+    div_sha256_t digests[DIV_BD_ACT_COUNT + 1] = {0};
+    char active_root[32] = "";
+    div_bd_act_stage_init(&stage);
+    CHECK(stage.state == DIV_BD_ACT_STAGE_IDLE && stage.active_act == 0 && stage.pending_act == 0);
+
+    for (uint32_t act = 1; act <= DIV_BD_ACT_COUNT; ++act) {
+        char root[32];
+        int written = snprintf(root, sizeof root, "Acts/Act%" PRIu32, act);
+        CHECK(written > 0 && (size_t)written < sizeof root);
+        const uint64_t tick = 10u * act;
+        OK(div_bd_act_stage_begin(&stage, act, root, tick));
+        CHECK(stage.state == DIV_BD_ACT_STAGE_STAGING && stage.pending_act == act);
+        CHECK(stage.dirty && stage.stage_tick == tick && stage.subdir_mask == 0);
+        for (unsigned i = 0; i < DIV_BD_ACT_SUBDIR_COUNT; ++i) {
+            if (act == 1 && i == DIV_BD_ACT_SUBDIR_COUNT - 1)
+                CHECK(div_bd_act_stage_validate(&stage) == DIV_ERR_INVALID);
+            OK(div_bd_act_stage_register_subdir(&stage, act_subdirs[i], 1));
+        }
+        CHECK(div_bd_act_stage_register_subdir(&stage, act_subdirs[0], 99) == DIV_ERR_DUPLICATE);
+        CHECK(stage.gr2_count == DIV_BD_ACT_SUBDIR_COUNT);
+        CHECK(div_bd_act_stage_commit(&stage, tick) == DIV_ERR_INVALID);
+        OK(div_bd_act_stage_validate(&stage));
+        CHECK(stage.state == DIV_BD_ACT_STAGE_VALIDATED);
+        CHECK(div_bd_act_stage_commit(&stage, tick - 1) == DIV_ERR_INVALID);
+        CHECK(stage.active_act == act - 1 && stage.pending_act == act);
+        CHECK(strcmp(stage.active_root, active_root) == 0);
+        CHECK(memcmp(&stage.last_commit_digest, &digests[act - 1], sizeof digests[0]) == 0);
+
+        const uint64_t commit_tick = tick + act % 2;
+        OK(div_bd_act_stage_commit(&stage, commit_tick));
+        CHECK(stage.state == DIV_BD_ACT_STAGE_COMMITTED && stage.commit_tick == commit_tick);
+        CHECK(stage.active_act == act && !stage.pending_act && !stage.dirty);
+        CHECK(strcmp(stage.active_root, root) == 0);
+        strcpy(active_root, root);
+        digests[act] = stage.last_commit_digest;
+        CHECK(memcmp(&digests[act], &stage.stage_digest, sizeof digests[0]) == 0);
+        for (uint32_t prev = 0; prev < act; ++prev)
+            CHECK(memcmp(&digests[act], &digests[prev], sizeof digests[0]) != 0);
+
+        if (act == 1) {
+            OK(div_bd_act_stage_begin(&stage, 2, "Acts/Act2", commit_tick + 1));
+            OK(div_bd_act_stage_register_subdir(&stage, "Dat", 7));
+            OK(div_bd_act_stage_register_subdir(&stage, "Dialogs", 2));
+            div_bd_act_stage_rollback(&stage);
+            CHECK(stage.state == DIV_BD_ACT_STAGE_ROLLED_BACK && !stage.dirty);
+            CHECK(stage.active_act == 1 && stage.pending_act == 0);
+            CHECK(stage.commit_tick == commit_tick && !stage.subdir_mask && !stage.gr2_count);
+            CHECK(strcmp(stage.active_root, active_root) == 0);
+            CHECK(memcmp(&stage.last_commit_digest, &digests[1], sizeof digests[0]) == 0);
+        }
+    }
+    puts("[ACTS] Acts 1 through 5 committed, partial Act 2 rolled back");
+}
+
+static bool non_uniform(const div_framebuffer_t *fb)
+{
+    for (uint32_t y = 0; y < fb->height; ++y)
+        for (uint32_t x = 0; x < fb->width; ++x)
+            if (memcmp(fb->rgba, fb->rgba + y * fb->stride_bytes + x * 4, 4) != 0)
+                return true;
+    return false;
+}
+
+static void test_render_and_png(void)
+{
+    div_bd_actor_draw_t sorted[] = {
+        {.archetype = 0, .foot_screen_y = 4}, {.archetype = 1, .foot_screen_y = 2},
+        {.archetype = 2, .foot_screen_y = 4}, {.archetype = 3, .foot_screen_y = 2}
+    };
+    div_bd_render_sort_actors_by_foot_y(sorted, 4);
+    CHECK(sorted[0].archetype == 1 && sorted[1].archetype == 3 &&
+          sorted[2].archetype == 0 && sorted[3].archetype == 2);
+
+    div_light_grid_t grid = {.width = 2, .height = 2,
+        .r = {0, 2, 4, 6}, .g = {2, 4, 6, 8}, .b = {4, 6, 8, 10}};
+    float rgb[3];
+    div_bd_sample_light_grid(&grid, .5f, .5f, rgb);
+    CHECK(fabsf(rgb[0] - 3) < 1e-6f && fabsf(rgb[1] - 5) < 1e-6f &&
+          fabsf(rgb[2] - 7) < 1e-6f);
+    div_bd_sample_light_grid(&grid, -5, 9, rgb);
+    CHECK(rgb[0] == 4 && rgb[1] == 6 && rgb[2] == 8);
+    div_bd_sample_light_grid(NULL, 0, 0, rgb);
+    CHECK(rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0);
+
+    div_framebuffer_t fb = {0}, masked = {0}, fb_split = {0};
+    OK(div_fb_init(&fb, 128, 128));
+    OK(div_fb_init(&masked, 128, 128));
+    div_fb_clear(&fb, 200, 200, 200, 255);
+    div_bd_draw_contact_shadow(&fb, 64, 64, 12, .8f);
+    CHECK(fb.rgba[64 * fb.stride_bytes + 64 * 4] < 200 && fb.rgba[0] == 200);
+
+    div_renderer_t renderer = {0};
+    div_camera_init(&renderer.camera, 0, 0);
+    div_bd_actor_draw_t actor = {.archetype = DIV_BD_CHAR_PALADIN,
+                                  .world_x = 1, .world_y = 1};
+    div_bd_scene_params_t params = {.actors = &actor, .actor_count = 1,
+                                     .ambient_rgb = {1, 1, 1}};
+    uint8_t tiles[16];
+    memset(tiles, DIV_BD_OCCLUSION_WALL | DIV_BD_OCCLUSION_ROOF, sizeof tiles);
+    div_bd_occlusion_mask_t mask = {4, 4, tiles};
+    div_fb_clear(&fb, 20, 20, 20, 255);
+    div_fb_clear(&masked, 20, 20, 20, 255);
+    OK(div_bd_render_hybrid_scene(&renderer, &fb, &params, NULL));
+    OK(div_bd_render_hybrid_scene(&renderer, &masked, &params, &mask));
+    size_t differences = 0, unchanged = 0;
+    for (size_t i = 0; i < fb.capacity_bytes; i += 4) {
+        if (memcmp(fb.rgba + i, masked.rgba + i, 4)) ++differences;
+        else ++unchanged;
+    }
+    CHECK(differences > 0 && unchanged > 0);
+    div_fb_free(&fb);
+    div_fb_free(&masked);
+
+    OK(div_fb_init(&fb, 800, 450));
+    OK(div_fb_init(&fb_split, 800, 450));
+    OK(div_bd_render_demo_citadel_scene(&fb, DIV_RENDER_MODE_HD2D_ULTRA, false));
+    CHECK(non_uniform(&fb));
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = getenv("TMP");
+#ifdef _WIN32
+    if (!tmp || !*tmp) tmp = ".";
+#else
+    bool use_default_tmp = !tmp || !*tmp;
+    if (use_default_tmp) tmp = "/srv/storage/tmp";
+#endif
+#ifdef _WIN32
+    size_t path_size = strlen(tmp) + MAX_PATH + 1;
+    char *path = malloc(path_size);
+    CHECK(path);
+    CHECK(GetTempFileNameA(tmp, "bd3", 0, path) != 0);
+#else
+    size_t path_size = strlen(tmp) + sizeof "/bd_hybrid_3d-XXXXXX";
+    char *path = malloc(path_size);
+    CHECK(path);
+    CHECK(snprintf(path, path_size, "%s/bd_hybrid_3d-XXXXXX", tmp) > 0);
+    int temp_fd = mkstemp(path);
+#ifndef _WIN32
+    if (temp_fd < 0 && use_default_tmp) {
+        tmp = ".";
+        CHECK(snprintf(path, path_size, "%s/bd_hybrid_3d-XXXXXX", tmp) > 0);
+        temp_fd = mkstemp(path);
+    }
+#endif
+    CHECK(temp_fd >= 0);
+    CHECK(close(temp_fd) == 0);
+#endif
+    OK(div_render_write_png_file(&fb, path));
+    struct stat st;
+    CHECK(stat(path, &st) == 0 && st.st_size > 1000);
+    printf("[PNG] path=%s bytes=%jd\n", path, (intmax_t)st.st_size);
+#ifdef _WIN32
+    CHECK(remove(path) == 0);
+#else
+    CHECK(unlink(path) == 0);
+#endif
+    free(path);
+    OK(div_bd_render_demo_citadel_scene(&fb_split, DIV_RENDER_MODE_HD2D_ULTRA, true));
+    CHECK(non_uniform(&fb_split));
+    div_fb_free(&fb_split);
+    div_fb_free(&fb);
+}
+
+#ifndef _WIN32
+typedef struct {
+    size_t files, ok, crc_ok, fmt0, fmt1, oodle_files;
+} live_counts_t;
+
+static void scan_gr2_dir(const char *dir, live_counts_t *counts)
+{
+    DIR *stream = opendir(dir);
+    CHECK(stream);
+    struct dirent *entry;
+    for (;;) {
+        errno = 0;
+        entry = readdir(stream);
+        if (entry == NULL) break;
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        size_t length = strlen(dir) + strlen(entry->d_name) + 2;
+        char *path = malloc(length);
+        CHECK(path);
+        CHECK(snprintf(path, length, "%s/%s", dir, entry->d_name) > 0);
+        struct stat st;
+        CHECK(lstat(path, &st) == 0);
+        if (S_ISDIR(st.st_mode)) {
+            scan_gr2_dir(path, counts);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t name_len = strlen(entry->d_name);
+            if (name_len >= 4 && strcasecmp(entry->d_name + name_len - 4, ".gr2") == 0) {
+                ++counts->files;
+                CHECK(st.st_size >= 0 && (uintmax_t)st.st_size <= SIZE_MAX);
+                size_t size = (size_t)st.st_size;
+                uint8_t *bytes = malloc(size ? size : 1);
+                CHECK(bytes);
+                FILE *input = fopen(path, "rb");
+                CHECK(input);
+                CHECK(fread(bytes, 1, size, input) == size);
+                CHECK(fclose(input) == 0);
+                div_bd_gr2_file_t file;
+                div_status_t status = div_bd_gr2_parse(bytes, size, &file);
+                if (status != DIV_OK) fprintf(stderr, "[LIVE GR2] path=%s status=%" PRId32 "\n", path, status);
+                CHECK(status == DIV_OK);
+                ++counts->ok;
+                if (file.crc32_valid) ++counts->crc_ok;
+                bool oodle = false;
+                for (uint32_t i = 0; i < file.section_count; ++i) {
+                    const div_bd_gr2_section_t *section = &file.sections[i];
+                    const uint8_t *view = NULL;
+                    size_t view_size = 0;
+                    OK(div_bd_gr2_get_section_payload(&file, i, &view, &view_size));
+                    CHECK(view_size == section->data_size);
+                    if (section->data_size && section->compression == 0) ++counts->fmt0;
+                    if (section->data_size && section->compression == 1) {
+                        ++counts->fmt1;
+                        oodle = true;
+                    }
+                }
+                if (oodle) ++counts->oodle_files;
+                free(bytes);
+            }
+        }
+        free(path);
+    }
+    CHECK(errno == 0);
+    CHECK(closedir(stream) == 0);
+}
+#endif
+
+static void test_live_gr2_scan(void)
+{
+    const char *live = getenv("DIV_RUN_LIVE_PROBES");
+    if (!live || strcmp(live, "1") != 0) {
+        puts("[LIVE GR2] skipped (opt-in)");
+        return;
+    }
+#ifdef _WIN32
+    puts("[LIVE GR2] skipped (win32)");
+    return;
+#else
+    const char *root = "/srv/storage/games/divinity-port/bd";
+    struct stat st;
+    if (stat(root, &st) != 0 && errno == ENOENT) {
+        puts("[LIVE GR2] skipped (missing)");
+        return;
+    }
+    CHECK(stat(root, &st) == 0 && S_ISDIR(st.st_mode));
+    live_counts_t counts = {0};
+    scan_gr2_dir(root, &counts);
+    CHECK(counts.files > 0 && counts.ok > 0);
+    printf("[LIVE GR2] files=%zu ok=%zu crc_ok=%zu fmt0=%zu fmt1=%zu oodle_files=%zu\n",
+           counts.files, counts.ok, counts.crc_ok, counts.fmt0, counts.fmt1, counts.oodle_files);
+#endif
+}
+
+int main(void)
+{
+    test_gr2();
+    test_joint_palette();
+    test_act_staging();
+    test_render_and_png();
+    test_live_gr2_scan();
+    puts("ALL BD ACTS & GR2 3D TESTS PASSED");
+    return 0;
+}
