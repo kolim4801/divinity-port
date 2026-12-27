@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifdef _WIN32
+#include <windows.h>
 #include <direct.h>
 #include <process.h>
 #else
