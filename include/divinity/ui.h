@@ -199,6 +199,179 @@ div_status_t div_lore_probe_pdf_file(const char *path, const char *title, bool c
 /* Probes DD_TheProphecy.pdf and Novella_BeyondDivinity.pdf in extras_dir and its immediate subdirectories. */
 div_status_t div_lore_scan_extras(const char *extras_dir, bool compute_sha256, div_lore_index_t *out_index);
 
+/* --- Retail UI screens, character creation, skills, paper-doll inventory & barter --- */
+
+#define DIV_RETAIL_SKILL_MAX 96u
+#define DIV_RETAIL_CHARSEL_MAX 8u
+#define DIV_RETAIL_HEADPIC_MAX 128u
+#define DIV_RETAIL_MAX_ITEMS 16u
+#define DIV_RETAIL_MAX_SAVES 8u
+#define DIV_RETAIL_EQUIP_SLOTS 10u
+
+typedef enum {
+    DIV_UI_SCREEN_GAMEPLAY = 0,
+    DIV_UI_SCREEN_TITLE = 1,
+    DIV_UI_SCREEN_CHARGEN = 2,
+    DIV_UI_SCREEN_LOAD = 3,
+    DIV_UI_SCREEN_OPTIONS = 4,
+    DIV_UI_SCREEN_INVENTORY = 5,
+    DIV_UI_SCREEN_SKILLS = 6,
+    DIV_UI_SCREEN_TRADE = 7
+} div_ui_screen_t;
+
+typedef enum {
+    DIV_EQ_HEAD = 0,
+    DIV_EQ_NECK = 1,
+    DIV_EQ_CHEST = 2,
+    DIV_EQ_BELT = 3,
+    DIV_EQ_GLOVES = 4,
+    DIV_EQ_BOOTS = 5,
+    DIV_EQ_RING_L = 6,
+    DIV_EQ_RING_R = 7,
+    DIV_EQ_MAIN_HAND = 8,
+    DIV_EQ_OFF_HAND = 9
+} div_equip_slot_t;
+
+typedef enum {
+    DIV_UI_ACT_NONE = 0,
+    DIV_UI_ACT_CLOSE = 1,
+    DIV_UI_ACT_NEW_GAME = 2,
+    DIV_UI_ACT_OPEN_LOAD = 3,
+    DIV_UI_ACT_OPEN_OPTIONS = 4,
+    DIV_UI_ACT_OPEN_CHARGEN = 5,
+    DIV_UI_ACT_QUIT = 6,
+    DIV_UI_ACT_TOGGLE_CAMPAIGN = 7,
+    DIV_UI_ACT_CONFIRM_CHARGEN = 8,
+    DIV_UI_ACT_SELECT_PRESET = 9,
+    DIV_UI_ACT_STAT_INC = 10,
+    DIV_UI_ACT_STAT_DEC = 11,
+    DIV_UI_ACT_NEXT_LOOK = 12,
+    DIV_UI_ACT_NEXT_HEADPIC = 13,
+    DIV_UI_ACT_LOAD_SLOT = 14,
+    DIV_UI_ACT_OPT_TOGGLE_ASPECT = 15,
+    DIV_UI_ACT_OPT_TOGGLE_HD2D = 16,
+    DIV_UI_ACT_OPT_CYCLE_BORDERS = 17,
+    DIV_UI_ACT_OPT_MUSIC_DELTA = 18,
+    DIV_UI_ACT_OPT_SFX_DELTA = 19,
+    DIV_UI_ACT_OPT_SCALE_DELTA = 20,
+    DIV_UI_ACT_INV_USE_OR_EQUIP = 21,
+    DIV_UI_ACT_INV_UNEQUIP = 22,
+    DIV_UI_ACT_INV_REPAIR_ALL = 23,
+    DIV_UI_ACT_SKILL_CATEGORY = 24,
+    DIV_UI_ACT_SKILL_LEARN = 25,
+    DIV_UI_ACT_SKILL_SUMMON_DOLL = 26,
+    DIV_UI_ACT_TRADE_BUY = 27,
+    DIV_UI_ACT_TRADE_SELL = 28,
+    DIV_UI_ACT_TRADE_REPAIR = 29,
+    DIV_UI_ACT_ALCHEMY = 30,
+    DIV_UI_ACT_ENCHANT = 31
+} div_retail_ui_action_t;
+
+typedef struct {
+    char name[64];
+    char desc[160];
+    char level_text[5][128];
+    uint32_t icon_id;
+    uint8_t category; /* 0=Warrior, 1=Survivor, 2=Mage */
+    int32_t level_cost[5];
+    int32_t level_req[5];
+} div_retail_skill_t;
+
+typedef struct {
+    uint32_t count;
+    bool has_costs;
+    div_retail_skill_t skills[DIV_RETAIL_SKILL_MAX];
+} div_retail_skill_db_t;
+
+typedef struct {
+    char name[32];
+    int32_t points_left;
+    int32_t stats[6]; /* STR, CON, AGI, SPD, SURV, INT */
+} div_charsel_stat_preset_t;
+
+typedef struct {
+    char name[32];
+    int32_t gender, body, head, hairstyle, hair_color;
+} div_charsel_look_preset_t;
+
+typedef struct {
+    uint32_t stat_count;
+    div_charsel_stat_preset_t stat_presets[DIV_RETAIL_CHARSEL_MAX];
+    uint32_t look_count;
+    div_charsel_look_preset_t look_presets[DIV_RETAIL_CHARSEL_MAX];
+    char allowed_chars[128];
+    char disallowed_chars[128];
+    bool has_allowed, has_disallowed;
+    uint32_t headpic_count;
+    uint32_t headpic_ids[DIV_RETAIL_HEADPIC_MAX];
+} div_charsel_db_t;
+
+typedef struct {
+    char name[32];
+    uint32_t kind;
+    int32_t qty, value, durability, max_durability, power;
+    bool equipped;
+    uint8_t slot;
+} div_retail_ui_item_t;
+
+typedef struct {
+    char hero_name[32];
+    int32_t hp, max_hp, mp, max_mp, level, xp, xp_next, gold;
+    int32_t str, con, agi, spd, surv, intel, atk, def, stat_points;
+    int32_t weight, max_weight;
+    int32_t barter_buy_pct, barter_sell_pct, repair_all_cost;
+    bool doll_active;
+    int32_t doll_hp, doll_max_hp;
+    char equip_names[DIV_RETAIL_EQUIP_SLOTS][32];
+    int32_t equip_dur[DIV_RETAIL_EQUIP_SLOTS];
+    int32_t equip_max_dur[DIV_RETAIL_EQUIP_SLOTS];
+    uint32_t item_count;
+    div_retail_ui_item_t items[DIV_RETAIL_MAX_ITEMS];
+    char merchant_name[40];
+    uint32_t merchant_count;
+    div_retail_ui_item_t merchant_items[DIV_RETAIL_MAX_ITEMS];
+    char status_line[96];
+} div_retail_ui_view_t;
+
+typedef struct {
+    div_ui_screen_t screen;
+    bool is_bd;
+    uint32_t selected_idx, scroll_offset;
+    uint8_t skill_category;
+    uint8_t skill_levels[DIV_RETAIL_SKILL_MAX];
+    int32_t skill_points;
+    char char_name[32];
+    uint32_t preset_stat_idx, preset_look_idx, headpic_idx;
+    int32_t alloc_stats[6];
+    int32_t stat_points_left;
+    bool opt_aspect_4_3, opt_hd2d;
+    uint8_t opt_borders_mode;
+    uint8_t opt_music_vol, opt_sfx_vol; /* 0..100 */
+    float opt_ui_scale;
+    uint32_t save_slot_count;
+    char save_slots[DIV_RETAIL_MAX_SAVES][64];
+    div_retail_skill_db_t skills;
+    div_charsel_db_t charsel;
+} div_retail_ui_t;
+
+/* Caller owns *ui and must initialize with div_retail_ui_init() before use. */
+void div_retail_ui_init(div_retail_ui_t *ui, bool is_bd);
+/* All parse functions expect zeroed or initialized *out; on error *out is left unchanged or zeroed cleanly. */
+div_status_t div_retail_skills_parse_dd1(const char *text, size_t len, div_retail_skill_db_t *out);
+div_status_t div_retail_skills_parse_bd(const char *text, size_t len, div_retail_skill_db_t *out);
+div_status_t div_retail_charsel_parse_stats(const char *text, size_t len, div_charsel_db_t *out);
+div_status_t div_retail_charsel_parse_looks(const char *text, size_t len, div_charsel_db_t *out);
+div_status_t div_retail_charsel_parse_misc(const char *text, size_t len, div_charsel_db_t *out);
+div_status_t div_retail_charsel_parse_headpics(const char *text, size_t len, div_charsel_db_t *out);
+bool div_retail_name_allowed(const div_charsel_db_t *db, const char *name);
+div_status_t div_retail_ui_load_dir(div_retail_ui_t *ui, const char *data_dir, bool is_bd);
+void div_retail_ui_set_screen(div_retail_ui_t *ui, div_ui_screen_t screen);
+div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_view_t *view,
+                                div_framebuffer_t *fb, const div_ui_layout_t *layout);
+div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const div_retail_ui_view_t *view,
+                                              uint32_t fb_w, uint32_t fb_h, int32_t px, int32_t py,
+                                              int32_t *out_index);
+
 #ifdef __cplusplus
 }
 #endif

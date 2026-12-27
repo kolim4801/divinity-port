@@ -140,7 +140,7 @@ if(l0)
     target_link_libraries(div_common INTERFACE div_support)
 endif()
 
-add_library(div_ui STATIC src_c/ui/div_ui_hud.c src_c/ui/div_i18n_lore.c src_c/ui/div_side_borders.c)
+add_library(div_ui STATIC src_c/ui/div_ui_hud.c src_c/ui/div_i18n_lore.c src_c/ui/div_side_borders.c src_c/ui/div_retail_ui.c)
 target_include_directories(div_ui PUBLIC include PRIVATE src_c/setup)
 target_link_libraries(div_ui PUBLIC div_render div_formats div_support)
 if(UNIX)
