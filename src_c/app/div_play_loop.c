@@ -294,6 +294,10 @@ typedef struct {
     bool has_remote_hash[16];
     uint64_t remote_hash_tick[16];
     div_sha256_t remote_hash[16];
+    div_input_frame_t last_remote_in;
+    bool p2_visual_active;
+    double p2_x, p2_y;
+    uint8_t p2_dir8;
 } coop_state_t;
 
 static void coop_put_u64_le(uint8_t *b, uint64_t v)
@@ -445,6 +449,7 @@ static bool coop_step_lockstep(coop_state_t *co, uint64_t tick, const div_input_
     div_tick_input_batch_t batch = { .tick = tick, .active_mask = 0x3u };
     batch.players[co->local_slot] = *local_in;
     batch.players[co->remote_slot] = co->remote_in[slot];
+    co->last_remote_in = co->remote_in[slot];
     co->has_remote_in[slot] = false;
 
     div_render_snapshot_t snap = {0};
@@ -1036,6 +1041,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
         if (v < 0) v = 0;
         if (v > 100) v = 100;
         p->retail_ui.opt_music_vol = (uint8_t)v;
+        div_live_audio_set_volumes(&p->audio, p->retail_ui.opt_music_vol, p->retail_ui.opt_sfx_vol);
         break;
     }
     case DIV_UI_ACT_OPT_SFX_DELTA: {
@@ -1043,6 +1049,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
         if (v < 0) v = 0;
         if (v > 100) v = 100;
         p->retail_ui.opt_sfx_vol = (uint8_t)v;
+        div_live_audio_set_volumes(&p->audio, p->retail_ui.opt_music_vol, p->retail_ui.opt_sfx_vol);
         break;
     }
     case DIV_UI_ACT_OPT_SCALE_DELTA: {
@@ -1479,6 +1486,24 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 resize_failed = true;
                 break;
             }
+            if (!coop.p2_visual_active) {
+                coop.p2_visual_active = true;
+                coop.p2_x = sim.x + 48.0;
+                coop.p2_y = sim.y;
+                coop.p2_dir8 = 2u;
+            }
+            double rdx = (double)coop.last_remote_in.move_x / 100.0;
+            double rdy = (double)coop.last_remote_in.move_y / 100.0;
+            double rlen = hypot(rdx, rdy);
+            if (rlen > 0.05) {
+                double nrx = coop.p2_x + (rdx / rlen) * 150.0 * fixed_dt;
+                double nry = coop.p2_y + (rdy / rlen) * 150.0 * fixed_dt;
+                if (div_world_scene_is_walkable(&scene, (int64_t)nrx, (int64_t)nry, bd)) {
+                    coop.p2_x = nrx;
+                    coop.p2_y = nry;
+                }
+                coop.p2_dir8 = div_world_sim_dir8_from_vec(rdx, rdy);
+            }
         }
         bool footstep=false,hit_sfx=false;
         double ax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x,ay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y;
@@ -1508,7 +1533,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             for (uint32_t ei=0; !in_combat && ei<sim.entity_count; ++ei) {
                 if (sim.entities[ei].kind==DIV_ENT_ENEMY && sim.entities[ei].alive && sim.entities[ei].aggro) in_combat=true;
             }
-            div_live_audio_update_spatial(&p.audio, (int32_t)floor(ax/64.0), (int32_t)floor(ay/64.0), in_combat);
+            const div_region_entry_t *reg = div_regions_find_at(&p.retail_data.regions, (int32_t)ax, (int32_t)ay);
+            div_live_audio_update_zone(&p.audio, reg ? reg->name : NULL, (int32_t)floor(ax/64.0), (int32_t)floor(ay/64.0), in_combat);
             div_live_audio_tick(&p.audio,800);
         }
         if (sim.pending_dialog) {
@@ -1553,6 +1579,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         camx=(int64_t)llround(cam_fx); camy=(int64_t)llround(cam_fy);
         div_world_actor_overlay_t actors[64]; size_t count=0;
         if (!bd) { actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)sim.x,.world_y=(int64_t)sim.y,.foot_sort_y=(int64_t)sim.y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,24000,sim.hero_dir8,sim.hero_anim_state,sim.anim_time),.draw_ring=true,.ring_rgb=0x3048e8u};
+            if (coop.active && coop.p2_visual_active && count < 64)
+                actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)coop.p2_x,.world_y=(int64_t)coop.p2_y,.foot_sort_y=(int64_t)coop.p2_y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,24000,coop.p2_dir8,DIV_ANIM_IDLE,sim.anim_time),.draw_ring=true,.ring_rgb=0x30e860u};
             for (uint32_t i=0;i<sim.entity_count && count<64;i++) { div_sim_entity_t *v=&sim.entities[i]; if ((v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_ENEMY) && (v->alive || v->anim_state==DIV_ANIM_DIE) && v->x>=camx-128 && v->x<camx+(int64_t)p.game.width+128 && v->y>=camy-64 && v->y<camy+(int64_t)p.game.height+192) actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)v->x,.world_y=(int64_t)v->y,.foot_sort_y=(int64_t)v->y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,v->sprite_id,v->dir8,v->anim_state,(v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):sim.anim_time))}; } }
         if (div_world_scene_render_px(&scene,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,camx,camy,p.hd2d,false,bd,bd?NULL:actors,count)!=DIV_OK) goto done;
         if (!bd) div_world_scene_render_roof_overlay(&scene,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,camx,camy,sim.roof_alpha);

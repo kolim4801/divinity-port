@@ -236,6 +236,11 @@ typedef struct {
     bool sfx_loaded;
     bool muted;
     bool initialized;
+    float music_vol;
+    float sfx_vol;
+    div_cmp_archive_t sound_archive;
+    char sound_cmp_path[DIV_LIVE_AUDIO_PATH_CAP];
+    bool sound_index_loaded;
     uint64_t frames_mixed;
     double rms_accum;
     uint64_t rms_samples;
@@ -246,7 +251,10 @@ div_status_t div_live_audio_decode_wav(const uint8_t *data, size_t len, float **
 div_status_t div_live_audio_decode_ogg(const uint8_t *data, size_t len, float **out_mono_48k, uint32_t *out_frames);
 div_status_t div_live_audio_init(div_live_audio_t *audio, const char *data_dir, bool is_bd, bool headless);
 void div_live_audio_play_sfx(div_live_audio_t *audio, uint32_t sfx_slot, float gain);
+void div_live_audio_set_volumes(div_live_audio_t *audio, uint8_t music_vol_pct, uint8_t sfx_vol_pct);
 void div_live_audio_update_spatial(div_live_audio_t *audio, int32_t tile_x, int32_t tile_y, bool in_combat);
+void div_live_audio_update_zone(div_live_audio_t *audio, const char *zone_name, int32_t tile_x, int32_t tile_y, bool in_combat);
+div_status_t div_live_audio_play_sound_cue(div_live_audio_t *audio, uint32_t cue_id, float gain);
 div_status_t div_live_audio_play_voice_cue(div_live_audio_t *audio, uint32_t voice_cue_id);
 void div_live_audio_push_pcm_s16(div_live_audio_t *audio, const int16_t *pcm, size_t frames, uint32_t sample_rate, uint32_t channels);
 void div_live_audio_tick(div_live_audio_t *audio, uint32_t frames);

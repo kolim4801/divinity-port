@@ -262,6 +262,19 @@ static void test_spatial_audio_and_voice_cmp(void) {
     div_live_audio_push_pcm_s16(&audio, s16, 128u, 22050u, 2u);
     CHECK(audio.frames_mixed >= 128u, "push_pcm_s16 advances frames_mixed");
 
+    /* Volume scaling & region.000 zone EAX lookup. */
+    div_live_audio_set_volumes(&audio, 50u, 25u);
+    CHECK(audio.music_vol > 0.49f && audio.music_vol < 0.51f, "music volume scaled to 50%");
+    CHECK(audio.sfx_vol > 0.24f && audio.sfx_vol < 0.26f, "sfx volume scaled to 25%");
+    div_live_audio_update_zone(&audio, "Verdistis Sewers", 10, 10, false);
+    CHECK(audio.active_reverb_preset == DIV_EAX_VERDISTIS_SEWERS, "zone sewer sets EAX sewer preset");
+    div_live_audio_update_zone(&audio, "Aleroth Tavern", 10, 10, false);
+    CHECK(audio.active_reverb_preset == DIV_EAX_TAVERN, "zone tavern sets EAX tavern preset");
+    div_live_audio_update_zone(&audio, "Aleroth Tavern", 10, 10, true);
+    float fade_in = audio.music_fade_t;
+    div_live_audio_update_zone(&audio, "Aleroth Tavern", 10, 10, false);
+    CHECK(fade_in > 0.0f && audio.music_fade_t < fade_in, "zone update fades combat music back down");
+
     div_live_audio_shutdown(&audio);
     free(w1); free(w2); free(vcmp);
 
