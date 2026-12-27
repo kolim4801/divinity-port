@@ -1,0 +1,754 @@
+#if (defined(DIV_HEADLESS_ONLY) || (defined(DIV_SDL_MAJOR) && DIV_SDL_MAJOR == 2)) && \
+    !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "divinity/platform.h"
+
+#include <limits.h>
+#include <stdlib.h>
+
+#ifndef DIV_HEADLESS_ONLY
+#if DIV_SDL_MAJOR == 3
+#include <SDL3/SDL.h>
+#elif DIV_SDL_MAJOR == 2
+#include <SDL2/SDL.h>
+#else
+#error "Unsupported SDL major version"
+#endif
+#endif
+
+#ifdef DIV_HEADLESS_ONLY
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+#elif DIV_SDL_MAJOR == 2 && !SDL_VERSION_ATLEAST(2, 0, 18)
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+#endif
+
+#ifndef DIV_HEADLESS_ONLY
+#if DIV_SDL_MAJOR == 3
+static const SDL_InitFlags DIV_SDL_SUBSYSTEMS = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD;
+#else
+static const Uint32 DIV_SDL_SUBSYSTEMS = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER;
+#endif
+static bool g_sdl_subsystems_started = false;
+#endif
+
+#define DIV_PAD_COUNT (sizeof(((div_platform_t *)0)->gamepads) / sizeof(div_gamepad_state_t))
+
+const char *div_platform_backend_name(div_platform_backend_t backend)
+{
+    switch (backend) {
+    case DIV_PLATFORM_HEADLESS: return "headless";
+    case DIV_PLATFORM_SDL2: return "sdl2";
+    case DIV_PLATFORM_SDL3: return "sdl3";
+    default: return "unknown";
+    }
+}
+
+static uint32_t scaled_size(uint32_t size, float scale)
+{
+    double pixels = (double)size * scale + 0.5;
+    return pixels >= UINT32_MAX ? UINT32_MAX : (uint32_t)pixels;
+}
+
+void div_platform_set_dpi_scale(div_platform_t *platform, float scale)
+{
+    if (!platform) return;
+    if (!(scale >= 1.0f)) scale = 1.0f;
+    if (scale > 2.0f) scale = 2.0f;
+    platform->dpi_scale = scale;
+    platform->drawable_width = scaled_size(platform->width, scale);
+    platform->drawable_height = scaled_size(platform->height, scale);
+}
+
+static size_t pad_slot(const div_platform_t *platform, uint32_t id)
+{
+    for (size_t i = 0; i < DIV_PAD_COUNT; ++i) {
+        const div_gamepad_state_t *pad = &platform->gamepads[i];
+        if (pad->connected && pad->instance_id == id) return i;
+    }
+    return DIV_PAD_COUNT;
+}
+
+const div_gamepad_state_t *div_platform_get_gamepad(const div_platform_t *platform,
+                                                    uint32_t instance_id)
+{
+    if (!platform) return NULL;
+    size_t slot = pad_slot(platform, instance_id);
+    return slot < DIV_PAD_COUNT ? &platform->gamepads[slot] : NULL;
+}
+
+#ifdef DIV_HEADLESS_ONLY
+#define DIV_QUEUE_CAPACITY 64u
+
+/* Headless instances own their queue through the otherwise unused window handle. */
+typedef struct div_event_queue {
+    div_platform_event_t events[DIV_QUEUE_CAPACITY];
+    size_t head;
+    size_t count;
+    const div_platform_t *owner;
+    struct div_event_queue *next;
+} div_event_queue_t;
+
+static div_event_queue_t *g_headless_queues = NULL;
+
+static bool next_event(div_platform_t *platform, div_platform_event_t *event)
+{
+    div_event_queue_t *queue = platform->window_handle;
+    if (!queue || !queue->count) return false;
+    *event = queue->events[queue->head];
+    queue->head = (queue->head + 1) % DIV_QUEUE_CAPACITY;
+    --queue->count;
+    return true;
+}
+#else
+
+static bool g_sdl_active = false;
+static bool g_pad_rescan_needed = false;
+
+#if DIV_SDL_MAJOR == 3
+typedef SDL_Gamepad div_sdl_pad_t;
+#define DIV_PAD_NAME SDL_GetGamepadName
+#define DIV_PAD_CLOSE SDL_CloseGamepad
+#define DIV_PAD_LOOKUP SDL_GetGamepadFromID
+#else
+typedef SDL_GameController div_sdl_pad_t;
+#define DIV_PAD_NAME SDL_GameControllerName
+#define DIV_PAD_CLOSE SDL_GameControllerClose
+#define DIV_PAD_LOOKUP SDL_GameControllerFromInstanceID
+#endif
+
+static bool open_pad(const div_platform_t *platform, SDL_JoystickID device,
+                     div_platform_event_t *event);
+static bool update_pad(div_platform_t *platform, div_platform_event_t *event);
+
+static void close_pad(uint32_t id)
+{
+    div_sdl_pad_t *pad = DIV_PAD_LOOKUP((SDL_JoystickID)id);
+    if (pad) DIV_PAD_CLOSE(pad);
+}
+
+static uint64_t touch_id(uint64_t device, uint64_t finger)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (unsigned int i = 0; i < 8; ++i) {
+        hash = (hash ^ ((device >> (i * 8)) & UINT64_C(255))) * UINT64_C(1099511628211);
+    }
+    for (unsigned int i = 0; i < 8; ++i) {
+        hash = (hash ^ ((finger >> (i * 8)) & UINT64_C(255))) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static void refresh_size(div_platform_t *platform)
+{
+    SDL_Window *window = platform->window_handle;
+    int width = 0, height = 0, pixels_x = 0, pixels_y = 0;
+    SDL_GetWindowSize(window, &width, &height);
+    if (width <= 0 || height <= 0) return;
+    platform->width = (uint32_t)width;
+    platform->height = (uint32_t)height;
+#if DIV_SDL_MAJOR == 3
+    SDL_GetWindowSizeInPixels(window, &pixels_x, &pixels_y);
+#else
+    if (SDL_GetWindowFlags(window) & SDL_WINDOW_OPENGL) {
+        SDL_GL_GetDrawableSize(window, &pixels_x, &pixels_y);
+    } else {
+#if SDL_VERSION_ATLEAST(2, 26, 0)
+        SDL_GetWindowSizeInPixels(window, &pixels_x, &pixels_y);
+#else
+        SDL_Renderer *renderer = SDL_GetRenderer(window);
+        if (renderer && SDL_GetRenderTarget(renderer) != NULL) {
+            pixels_x = (int)scaled_size(platform->width, platform->dpi_scale);
+            pixels_y = (int)scaled_size(platform->height, platform->dpi_scale);
+        } else if (!renderer || SDL_GetRendererOutputSize(renderer, &pixels_x, &pixels_y) != 0) {
+            pixels_x = width, pixels_y = height;
+        }
+#endif
+    }
+#endif
+    div_platform_set_dpi_scale(platform, (float)pixels_x / width);
+    if (pixels_x > 0 && pixels_y > 0) {
+        platform->drawable_width = (uint32_t)pixels_x;
+        platform->drawable_height = (uint32_t)pixels_y;
+    }
+}
+
+static div_status_t start_sdl(div_platform_t *platform, const div_platform_config_t *config)
+{
+    const char *title = config->title ? config->title : "Divinity";
+#if DIV_SDL_MAJOR == 3
+    if (!SDL_InitSubSystem(DIV_SDL_SUBSYSTEMS)) return DIV_ERR_INTERNAL;
+    platform->backend = DIV_PLATFORM_SDL3;
+    SDL_WindowFlags flags = config->allow_hidpi ? SDL_WINDOW_HIGH_PIXEL_DENSITY : 0;
+#else
+    if (SDL_InitSubSystem(DIV_SDL_SUBSYSTEMS) != 0) return DIV_ERR_INTERNAL;
+    platform->backend = DIV_PLATFORM_SDL2;
+    Uint32 flags = config->allow_hidpi ? SDL_WINDOW_ALLOW_HIGHDPI : 0;
+#endif
+    g_sdl_subsystems_started = true;
+    if (config->fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
+    if (platform->gl_profile != DIV_GL_NONE) {
+        bool es = platform->gl_profile == DIV_GL_ES2;
+        flags |= SDL_WINDOW_OPENGL;
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, es ? SDL_GL_CONTEXT_PROFILE_ES : 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, es ? 2 : 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    }
+#if DIV_SDL_MAJOR == 3
+    platform->window_handle = SDL_CreateWindow(title, (int)config->width,
+                                               (int)config->height, flags);
+#else
+    platform->window_handle = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED,
+                                               SDL_WINDOWPOS_CENTERED, (int)config->width,
+                                               (int)config->height, flags);
+#endif
+    if (!platform->window_handle) return DIV_ERR_INTERNAL;
+    if (platform->gl_profile != DIV_GL_NONE) {
+        platform->gl_context_handle = SDL_GL_CreateContext(platform->window_handle);
+        if (!platform->gl_context_handle) return DIV_ERR_UNSUPPORTED;
+        SDL_GL_SetSwapInterval(config->vsync ? 1 : 0);
+    }
+    refresh_size(platform);
+#if DIV_SDL_MAJOR == 3
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; ++i) {
+        div_platform_event_t event = {0};
+        if (open_pad(platform, ids[i], &event)) {
+            if (!update_pad(platform, &event)) close_pad(event.gamepad_id);
+        }
+    }
+    SDL_free(ids);
+#else
+    int count = SDL_NumJoysticks();
+    for (int i = 0; i < count; ++i) {
+        div_platform_event_t event = {0};
+        if (SDL_IsGameController(i) && open_pad(platform, i, &event)) {
+            if (!update_pad(platform, &event)) close_pad(event.gamepad_id);
+        }
+    }
+#endif
+    return DIV_OK;
+}
+
+static div_key_code_t map_key(SDL_Scancode code)
+{
+    switch (code) {
+    case SDL_SCANCODE_ESCAPE: return DIV_KEY_ESCAPE;
+    case SDL_SCANCODE_RETURN: return DIV_KEY_RETURN;
+    case SDL_SCANCODE_SPACE: return DIV_KEY_SPACE;
+    case SDL_SCANCODE_W: return DIV_KEY_W;
+    case SDL_SCANCODE_A: return DIV_KEY_A;
+    case SDL_SCANCODE_S: return DIV_KEY_S;
+    case SDL_SCANCODE_D: return DIV_KEY_D;
+    case SDL_SCANCODE_UP: return DIV_KEY_UP;
+    case SDL_SCANCODE_DOWN: return DIV_KEY_DOWN;
+    case SDL_SCANCODE_LEFT: return DIV_KEY_LEFT;
+    case SDL_SCANCODE_RIGHT: return DIV_KEY_RIGHT;
+    case SDL_SCANCODE_F10: return DIV_KEY_F10;
+    case SDL_SCANCODE_F11: return DIV_KEY_F11;
+    case SDL_SCANCODE_F12: return DIV_KEY_F12;
+    default: return DIV_KEY_UNKNOWN;
+    }
+}
+
+static bool open_pad(const div_platform_t *platform, SDL_JoystickID device,
+                     div_platform_event_t *event)
+{
+    if (platform->active_gamepad_count >= DIV_PAD_COUNT) {
+        g_pad_rescan_needed = true;
+        return false;
+    }
+#if DIV_SDL_MAJOR == 3
+    SDL_Gamepad *pad = SDL_OpenGamepad(device);
+    if (!pad) return false;
+    SDL_JoystickID id = SDL_GetGamepadID(pad);
+    bool valid = id != 0;
+#else
+    SDL_GameController *pad = SDL_GameControllerOpen(device);
+    if (!pad) return false;
+    SDL_JoystickID id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad));
+    bool valid = id >= 0;
+#endif
+    if (!valid || div_platform_get_gamepad(platform, (uint32_t)id)) {
+        DIV_PAD_CLOSE(pad);
+        return false;
+    }
+    event->kind = DIV_EVENT_GAMEPAD_ADDED;
+    event->gamepad_id = (uint32_t)id;
+    return true;
+}
+
+static bool next_event(div_platform_t *platform, div_platform_event_t *event)
+{
+#if DIV_SDL_MAJOR == 3
+    if (g_pad_rescan_needed && platform->active_gamepad_count < DIV_PAD_COUNT) {
+        int count = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&count);
+        bool opened = false;
+        for (int i = 0; ids && i < count; ++i) {
+            if (open_pad(platform, ids[i], event)) {
+                opened = true;
+                break;
+            }
+        }
+        SDL_free(ids);
+        if (opened) return true;
+        g_pad_rescan_needed = false;
+    }
+#else
+    if (g_pad_rescan_needed && platform->active_gamepad_count < DIV_PAD_COUNT) {
+        int n = SDL_NumJoysticks();
+        bool opened = false;
+        for (int i = 0; i < n; ++i) {
+            if (SDL_IsGameController(i) && open_pad(platform, i, event)) {
+                opened = true;
+                break;
+            }
+        }
+        if (opened) return true;
+        g_pad_rescan_needed = false;
+    }
+#endif
+    SDL_Event raw;
+    while (SDL_PollEvent(&raw)) {
+        switch (raw.type) {
+#if DIV_SDL_MAJOR == 3
+        case SDL_EVENT_QUIT:
+            event->kind = DIV_EVENT_QUIT;
+            return true;
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            if (raw.window.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = DIV_EVENT_QUIT;
+            return true;
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            if (raw.window.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            break;
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+            if (raw.key.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = raw.type == SDL_EVENT_KEY_DOWN ? DIV_EVENT_KEY_DOWN : DIV_EVENT_KEY_UP;
+            event->key = map_key(raw.key.scancode);
+            event->key_repeat = raw.key.repeat;
+            return true;
+        case SDL_EVENT_TEXT_INPUT:
+            if (raw.text.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            continue;
+        case SDL_EVENT_GAMEPAD_ADDED:
+            if (open_pad(platform, raw.gdevice.which, event)) return true;
+            continue;
+        case SDL_EVENT_GAMEPAD_REMOVED:
+            if (!div_platform_get_gamepad(platform, raw.gdevice.which)) continue;
+            event->kind = DIV_EVENT_GAMEPAD_REMOVED;
+            event->gamepad_id = raw.gdevice.which;
+            return true;
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+            event->kind = DIV_EVENT_GAMEPAD_AXIS;
+            event->gamepad_id = raw.gaxis.which;
+            event->axis = raw.gaxis.axis;
+            event->axis_value = raw.gaxis.value / 32767.0f;
+            return true;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+            event->kind = raw.gbutton.down ? DIV_EVENT_GAMEPAD_BUTTON_DOWN
+                                           : DIV_EVENT_GAMEPAD_BUTTON_UP;
+            event->gamepad_id = raw.gbutton.which;
+            event->button = raw.gbutton.button;
+            return true;
+        case SDL_EVENT_MOUSE_MOTION:
+            if (raw.motion.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = DIV_EVENT_MOUSE_MOVE;
+            event->mouse_x = raw.motion.x;
+            event->mouse_y = raw.motion.y;
+            return true;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (raw.button.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = raw.button.down ? DIV_EVENT_MOUSE_BUTTON_DOWN : DIV_EVENT_MOUSE_BUTTON_UP;
+            event->mouse_button = raw.button.button;
+            event->mouse_x = raw.button.x;
+            event->mouse_y = raw.button.y;
+            return true;
+        case SDL_EVENT_MOUSE_WHEEL:
+            if (raw.wheel.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = DIV_EVENT_MOUSE_WHEEL;
+            event->wheel_y = raw.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -raw.wheel.y : raw.wheel.y;
+            return true;
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_CANCELED:
+        case SDL_EVENT_FINGER_UP:
+            if (raw.tfinger.windowID != 0u &&
+                raw.tfinger.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->touch_id = touch_id((uint64_t)raw.tfinger.touchID,
+                                       (uint64_t)raw.tfinger.fingerID);
+            event->kind = raw.type == SDL_EVENT_FINGER_DOWN ? DIV_EVENT_TOUCH_DOWN :
+                          (raw.type == SDL_EVENT_FINGER_UP ||
+                           raw.type == SDL_EVENT_FINGER_CANCELED) ? DIV_EVENT_TOUCH_UP : DIV_EVENT_TOUCH_MOVE;
+#else
+        case SDL_QUIT:
+            event->kind = DIV_EVENT_QUIT;
+            return true;
+        case SDL_WINDOWEVENT:
+            if (raw.window.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            if (raw.window.event == SDL_WINDOWEVENT_CLOSE) {
+                event->kind = DIV_EVENT_QUIT;
+                return true;
+            }
+            if (raw.window.event != SDL_WINDOWEVENT_SIZE_CHANGED &&
+                raw.window.event != SDL_WINDOWEVENT_RESIZED) continue;
+            break;
+        case SDL_KEYDOWN:
+        case SDL_KEYUP:
+            if (raw.key.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = raw.type == SDL_KEYDOWN ? DIV_EVENT_KEY_DOWN : DIV_EVENT_KEY_UP;
+            event->key = map_key(raw.key.keysym.scancode);
+            event->key_repeat = raw.key.repeat;
+            return true;
+        case SDL_TEXTINPUT:
+            if (raw.text.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            continue;
+#if SDL_VERSION_ATLEAST(2, 0, 22)
+        case SDL_TEXTEDITING_EXT:
+            SDL_free(raw.editExt.text);
+            continue;
+#endif
+        case SDL_DROPFILE:
+        case SDL_DROPTEXT:
+            SDL_free(raw.drop.file);
+            continue;
+        case SDL_CONTROLLERDEVICEADDED:
+            if (open_pad(platform, raw.cdevice.which, event)) return true;
+            continue;
+        case SDL_CONTROLLERDEVICEREMOVED:
+            if (!div_platform_get_gamepad(platform, (uint32_t)raw.cdevice.which)) continue;
+            event->kind = DIV_EVENT_GAMEPAD_REMOVED;
+            event->gamepad_id = (uint32_t)raw.cdevice.which;
+            return true;
+        case SDL_CONTROLLERAXISMOTION:
+            event->kind = DIV_EVENT_GAMEPAD_AXIS;
+            event->gamepad_id = (uint32_t)raw.caxis.which;
+            event->axis = raw.caxis.axis;
+            event->axis_value = raw.caxis.value / 32767.0f;
+            return true;
+        case SDL_CONTROLLERBUTTONDOWN:
+        case SDL_CONTROLLERBUTTONUP:
+            event->kind = raw.type == SDL_CONTROLLERBUTTONDOWN ? DIV_EVENT_GAMEPAD_BUTTON_DOWN
+                                                              : DIV_EVENT_GAMEPAD_BUTTON_UP;
+            event->gamepad_id = (uint32_t)raw.cbutton.which;
+            event->button = raw.cbutton.button;
+            return true;
+        case SDL_MOUSEMOTION:
+            if (raw.motion.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = DIV_EVENT_MOUSE_MOVE;
+            event->mouse_x = raw.motion.x;
+            event->mouse_y = raw.motion.y;
+            return true;
+        case SDL_MOUSEBUTTONDOWN:
+        case SDL_MOUSEBUTTONUP:
+            if (raw.button.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = raw.type == SDL_MOUSEBUTTONDOWN ? DIV_EVENT_MOUSE_BUTTON_DOWN
+                                                         : DIV_EVENT_MOUSE_BUTTON_UP;
+            event->mouse_button = raw.button.button;
+            event->mouse_x = raw.button.x;
+            event->mouse_y = raw.button.y;
+            return true;
+        case SDL_MOUSEWHEEL:
+            if (raw.wheel.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+            event->kind = DIV_EVENT_MOUSE_WHEEL;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+            event->wheel_y = raw.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -raw.wheel.preciseY
+                                                                          : raw.wheel.preciseY;
+#else
+            event->wheel_y = raw.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -(float)raw.wheel.y
+                                                                          : (float)raw.wheel.y;
+#endif
+            return true;
+        case SDL_FINGERDOWN:
+        case SDL_FINGERMOTION:
+        case SDL_FINGERUP:
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+            if (raw.tfinger.windowID != 0u &&
+                raw.tfinger.windowID != SDL_GetWindowID(platform->window_handle)) continue;
+#endif
+            event->touch_id = touch_id((uint64_t)raw.tfinger.touchId,
+                                       (uint64_t)raw.tfinger.fingerId);
+            event->kind = raw.type == SDL_FINGERDOWN ? DIV_EVENT_TOUCH_DOWN :
+                          raw.type == SDL_FINGERUP ? DIV_EVENT_TOUCH_UP : DIV_EVENT_TOUCH_MOVE;
+#endif
+            event->touch_x = raw.tfinger.x;
+            event->touch_y = raw.tfinger.y;
+            return true;
+        default:
+            continue;
+        }
+        refresh_size(platform);
+        event->kind = DIV_EVENT_WINDOW_RESIZED;
+        event->width = platform->width;
+        event->height = platform->height;
+        return true;
+    }
+    return false;
+}
+#endif
+
+div_status_t div_platform_init(div_platform_t *platform, const div_platform_config_t *config)
+{
+    if (!platform || !config || !config->width || !config->height ||
+        config->gl_profile > DIV_GL_DESKTOP_30) return DIV_ERR_INVALID;
+#ifdef DIV_HEADLESS_ONLY
+    for (div_event_queue_t *node = g_headless_queues; node; node = node->next) {
+        if (node->owner == platform) return DIV_ERR_INVALID;
+    }
+#endif
+#ifndef DIV_HEADLESS_ONLY
+    if (config->width > INT_MAX || config->height > INT_MAX) return DIV_ERR_BOUNDS;
+    if (g_sdl_active) return DIV_ERR_UNSUPPORTED;
+#endif
+    *platform = (div_platform_t){
+        .width = config->width,
+        .height = config->height,
+        .gl_profile = config->prefer_gles2 ? DIV_GL_ES2 : config->gl_profile
+    };
+    div_platform_set_dpi_scale(platform, 1.0f);
+#ifdef DIV_HEADLESS_ONLY
+    platform->backend = DIV_PLATFORM_HEADLESS;
+    platform->gl_profile = DIV_GL_NONE;
+    platform->window_handle = calloc(1, sizeof(div_event_queue_t));
+    if (!platform->window_handle) return DIV_ERR_INTERNAL;
+    div_event_queue_t *queue = platform->window_handle;
+    queue->owner = platform;
+    queue->next = g_headless_queues;
+    g_headless_queues = queue;
+#else
+    div_status_t status = start_sdl(platform, config);
+    if (status != DIV_OK) {
+        if (platform->window_handle) SDL_DestroyWindow(platform->window_handle);
+        if (g_sdl_subsystems_started) {
+            SDL_QuitSubSystem(DIV_SDL_SUBSYSTEMS);
+            g_sdl_subsystems_started = false;
+        }
+        *platform = (div_platform_t){0};
+        return status;
+    }
+    g_sdl_active = true;
+#endif
+    platform->initialized = true;
+    return DIV_OK;
+}
+
+void div_platform_shutdown(div_platform_t *platform)
+{
+    if (!platform || !platform->initialized) return;
+#ifdef DIV_HEADLESS_ONLY
+    div_event_queue_t **link = &g_headless_queues;
+    while (*link) {
+        div_event_queue_t *node = *link;
+        if (node->owner == platform && node == platform->window_handle) {
+            *link = node->next;
+            free(node);
+            break;
+        }
+        link = &node->next;
+    }
+#else
+    for (size_t i = 0; i < DIV_PAD_COUNT; ++i) {
+        if (platform->gamepads[i].connected) close_pad(platform->gamepads[i].instance_id);
+    }
+    if (platform->gl_context_handle) {
+#if DIV_SDL_MAJOR == 3
+        SDL_GL_DestroyContext(platform->gl_context_handle);
+#else
+        SDL_GL_DeleteContext(platform->gl_context_handle);
+#endif
+    }
+    SDL_DestroyWindow(platform->window_handle);
+    g_sdl_active = false;
+    g_pad_rescan_needed = false;
+    if (g_sdl_subsystems_started) {
+        SDL_QuitSubSystem(DIV_SDL_SUBSYSTEMS);
+        g_sdl_subsystems_started = false;
+    }
+#endif
+    *platform = (div_platform_t){0};
+}
+
+div_status_t div_platform_inject_event(div_platform_t *platform,
+                                       const div_platform_event_t *event)
+{
+    if (!platform || !platform->initialized || !event) return DIV_ERR_INVALID;
+#ifdef DIV_HEADLESS_ONLY
+    div_event_queue_t *queue = platform->window_handle;
+    if (!queue) return DIV_ERR_INVALID;
+    if (queue->count == DIV_QUEUE_CAPACITY) return DIV_ERR_BOUNDS;
+    size_t tail = (queue->head + queue->count) % DIV_QUEUE_CAPACITY;
+    queue->events[tail] = *event;
+    ++queue->count;
+    return DIV_OK;
+#else
+    return DIV_ERR_UNSUPPORTED;
+#endif
+}
+
+static bool update_pad(div_platform_t *platform, div_platform_event_t *event)
+{
+    uint32_t id = event->gamepad_id;
+    size_t slot = pad_slot(platform, id);
+    if (event->kind == DIV_EVENT_GAMEPAD_ADDED) {
+        if (slot != DIV_PAD_COUNT) return true;
+        for (slot = 0; slot < DIV_PAD_COUNT; ++slot) {
+            if (!platform->gamepads[slot].connected) break;
+        }
+        if (slot == DIV_PAD_COUNT) return false;
+        div_gamepad_state_t *pad = &platform->gamepads[slot];
+        *pad = (div_gamepad_state_t){.connected = true, .instance_id = id};
+#ifndef DIV_HEADLESS_ONLY
+        div_sdl_pad_t *handle = DIV_PAD_LOOKUP((SDL_JoystickID)id);
+        const char *name = handle ? DIV_PAD_NAME(handle) : NULL;
+        if (name) SDL_strlcpy(pad->name, name, sizeof(pad->name));
+#endif
+        ++platform->active_gamepad_count;
+        return true;
+    }
+    if (slot == DIV_PAD_COUNT) return true;
+    div_gamepad_state_t *pad = &platform->gamepads[slot];
+    if (event->kind == DIV_EVENT_GAMEPAD_REMOVED) {
+#ifndef DIV_HEADLESS_ONLY
+        close_pad(id);
+#endif
+        *pad = (div_gamepad_state_t){0};
+        --platform->active_gamepad_count;
+    } else if (event->kind == DIV_EVENT_GAMEPAD_AXIS) {
+        float *axes[] = {&pad->left_x, &pad->left_y, &pad->right_x, &pad->right_y,
+                         &pad->left_trigger, &pad->right_trigger};
+        if (event->axis >= sizeof(axes) / sizeof(axes[0])) return true;
+        float minimum = event->axis < 4 ? -1.0f : 0.0f;
+        float value = event->axis_value;
+        if (value != value) value = 0.0f;
+        if (value < minimum) value = minimum;
+        if (value > 1.0f) value = 1.0f;
+        event->axis_value = value;
+        *axes[event->axis] = value;
+    } else if (event->button < 32) {
+        uint32_t mask = UINT32_C(1) << event->button;
+        if (event->kind == DIV_EVENT_GAMEPAD_BUTTON_DOWN) pad->buttons |= mask;
+        else pad->buttons &= ~mask;
+    }
+    return true;
+}
+
+bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out_event)
+{
+    if (!platform || !platform->initialized || !out_event) return false;
+    *out_event = (div_platform_event_t){0};
+    while (next_event(platform, out_event)) {
+
+    div_event_kind_t action = out_event->kind;
+    if (action == DIV_EVENT_KEY_DOWN && !out_event->key_repeat) {
+        switch (out_event->key) {
+        case DIV_KEY_F10: action = DIV_EVENT_HOTKEY_PHOTO_MODE; break;
+        case DIV_KEY_F11: action = DIV_EVENT_HOTKEY_TOGGLE_RENDER_MODE; break;
+        case DIV_KEY_F12: action = DIV_EVENT_HOTKEY_SCREENSHOT; break;
+        default: break;
+        }
+    }
+    switch (action) {
+    case DIV_EVENT_QUIT:
+        platform->should_quit = true;
+        break;
+    case DIV_EVENT_HOTKEY_PHOTO_MODE:
+        platform->photo_mode_requested = true;
+        break;
+    case DIV_EVENT_HOTKEY_TOGGLE_RENDER_MODE:
+        platform->render_toggle_requested = true;
+        break;
+    case DIV_EVENT_HOTKEY_SCREENSHOT:
+        platform->screenshot_requested = true;
+        break;
+    case DIV_EVENT_GAMEPAD_ADDED:
+    case DIV_EVENT_GAMEPAD_REMOVED:
+    case DIV_EVENT_GAMEPAD_AXIS:
+    case DIV_EVENT_GAMEPAD_BUTTON_DOWN:
+    case DIV_EVENT_GAMEPAD_BUTTON_UP:
+        if (action == DIV_EVENT_GAMEPAD_ADDED && !update_pad(platform, out_event)) {
+            *out_event = (div_platform_event_t){0};
+            continue;
+        }
+        if (action != DIV_EVENT_GAMEPAD_ADDED) update_pad(platform, out_event);
+        break;
+#ifdef DIV_HEADLESS_ONLY
+    case DIV_EVENT_WINDOW_RESIZED:
+        platform->width = out_event->width;
+        platform->height = out_event->height;
+        div_platform_set_dpi_scale(platform, platform->dpi_scale);
+        break;
+#endif
+    default:
+        break;
+    }
+        return true;
+    }
+    return false;
+}
+
+void div_platform_swap_buffers(div_platform_t *platform)
+{
+#ifndef DIV_HEADLESS_ONLY
+    if (platform && platform->initialized && platform->window_handle && platform->gl_context_handle)
+        SDL_GL_SwapWindow(platform->window_handle);
+#else
+    (void)platform;
+#endif
+}
+
+div_gl_proc_t div_platform_gl_get_proc_address(const char *name)
+{
+#ifndef DIV_HEADLESS_ONLY
+    if (name && *name) return (div_gl_proc_t)SDL_GL_GetProcAddress(name);
+#else
+    (void)name;
+#endif
+    return NULL;
+}
+
+uint64_t div_platform_ticks_ms(void)
+{
+#ifndef DIV_HEADLESS_ONLY
+#if DIV_SDL_MAJOR == 3
+    return SDL_GetTicks();
+#elif SDL_VERSION_ATLEAST(2, 0, 18)
+    return SDL_GetTicks64();
+#else
+#define DIV_USE_OS_TICKS 1
+#endif
+#else
+#define DIV_USE_OS_TICKS 1
+#endif
+#ifdef DIV_USE_OS_TICKS
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+#ifdef CLOCK_MONOTONIC
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+        return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+#endif
+    clock_t ticks = clock();
+    if (ticks == (clock_t)-1) return 0;
+    return (uint64_t)(ticks / CLOCKS_PER_SEC) * 1000u +
+           (uint64_t)(ticks % CLOCKS_PER_SEC) * 1000u / CLOCKS_PER_SEC;
+#endif
+#undef DIV_USE_OS_TICKS
+#endif
+}

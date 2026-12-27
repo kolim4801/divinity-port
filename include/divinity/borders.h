@@ -21,6 +21,12 @@ extern "C" {
 #define DIV_PAD_BTN_RB (UINT32_C(1) << 5)
 #define DIV_PAD_BTN_START (UINT32_C(1) << 6)
 #define DIV_PAD_BTN_SELECT (UINT32_C(1) << 7)
+#define DIV_PAD_BTN_LT (UINT32_C(1) << 8)
+#define DIV_PAD_BTN_RT (UINT32_C(1) << 9)
+#define DIV_PAD_BTN_DUP (UINT32_C(1) << 10)
+#define DIV_PAD_BTN_DDOWN (UINT32_C(1) << 11)
+#define DIV_PAD_BTN_DLEFT (UINT32_C(1) << 12)
+#define DIV_PAD_BTN_DRIGHT (UINT32_C(1) << 13)
 
 typedef uint32_t div_aspect_mode_t;
 enum {
@@ -111,6 +117,7 @@ typedef struct {
     uint64_t stick_touch_id;
     float stick_dx, stick_dy, stick_nx, stick_ny;
     bool pressed_active;
+    bool stick_is_mouse, pressed_is_mouse;
     uint64_t pressed_touch_id;
     int32_t pressed_side, pressed_idx; /* side: 0 = left, 1 = right */
     int32_t focus_side, focus_idx; /* side: 0 = left, 1 = right */
