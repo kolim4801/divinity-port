@@ -23,7 +23,8 @@ typedef uint32_t div_platform_backend_t;
 enum {
     DIV_PLATFORM_HEADLESS = 0,
     DIV_PLATFORM_SDL2,
-    DIV_PLATFORM_SDL3
+    DIV_PLATFORM_SDL3,
+    DIV_PLATFORM_X11
 };
 
 typedef uint32_t div_gl_profile_t;

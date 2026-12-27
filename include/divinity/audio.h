@@ -226,6 +226,12 @@ typedef struct {
     uint32_t oal_source;
     uint32_t oal_buffers[4];
     bool oal_streaming;
+    void *alsa_lib;
+    void *alsa_pcm;
+    long (*alsa_writei)(void *, const void *, unsigned long);
+    int (*alsa_prepare)(void *);
+    int (*alsa_close)(void *);
+    bool alsa_streaming;
     bool music_loaded;
     bool sfx_loaded;
     bool muted;

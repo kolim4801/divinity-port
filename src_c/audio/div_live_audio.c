@@ -2,6 +2,7 @@
 #include "divinity/audio.h"
 #include "divinity/formats.h"
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -368,6 +369,43 @@ div_status_t div_live_audio_init(div_live_audio_t *a,const char *root,bool bd,bo
             else { if (a->oal_source) api.delete_sources(1,&a->oal_source); for (unsigned i=0;i<4;i++) if (a->oal_buffers[i]) api.delete_buffers(1,&a->oal_buffers[i]); a->oal_source=0; memset(a->oal_buffers,0,sizeof(a->oal_buffers)); }
             al_leave(&api,prev);
         }
+#if defined(__linux__)
+        if (!a->oal_streaming) {
+            void *lib = lib_open("libasound.so.2");
+            if (lib) {
+                int (*open_fn)(void **, const char *, int, int) = NULL;
+                int (*params_fn)(void *, int, int, unsigned int, unsigned int, int, unsigned int) = NULL;
+                long (*writei_fn)(void *, const void *, unsigned long) = NULL;
+                int (*prepare_fn)(void *) = NULL;
+                int (*close_fn)(void *) = NULL;
+                if (sym(lib, "snd_pcm_open", &open_fn, sizeof(open_fn)) &&
+                    sym(lib, "snd_pcm_set_params", &params_fn, sizeof(params_fn)) &&
+                    sym(lib, "snd_pcm_writei", &writei_fn, sizeof(writei_fn)) &&
+                    sym(lib, "snd_pcm_prepare", &prepare_fn, sizeof(prepare_fn)) &&
+                    sym(lib, "snd_pcm_close", &close_fn, sizeof(close_fn))) {
+                    void *pcm = NULL;
+                    /* SND_PCM_STREAM_PLAYBACK=0, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3 */
+                    if (open_fn(&pcm, "default", 0, 1) == 0 && pcm) {
+                        if (params_fn(pcm, 2, 3, 2u, RATE, 1, 50000u) == 0) {
+                            a->alsa_lib = lib;
+                            a->alsa_pcm = pcm;
+                            a->alsa_writei = writei_fn;
+                            a->alsa_prepare = prepare_fn;
+                            a->alsa_close = close_fn;
+                            a->alsa_streaming = true;
+                        } else {
+                            (void)close_fn(pcm);
+                            lib_close(lib);
+                        }
+                    } else {
+                        lib_close(lib);
+                    }
+                } else {
+                    lib_close(lib);
+                }
+            }
+        }
+#endif
     }
     if (root) {
         if (!bd) {
@@ -527,6 +565,12 @@ void div_live_audio_push_pcm_s16(div_live_audio_t *a, const int16_t *pcm, size_t
         if (state != 0x1012) api.play(a->oal_source);
         al_leave(&api, prev);
     }
+#if defined(__linux__)
+    else if (a->alsa_streaming && a->alsa_pcm && a->alsa_writei && channels == 2u && !a->muted) {
+        long r = a->alsa_writei(a->alsa_pcm, pcm, (unsigned long)frames);
+        if ((r == -EPIPE || r == -ESTRPIPE) && a->alsa_prepare) (void)a->alsa_prepare(a->alsa_pcm);
+    }
+#endif
 }
 
 void div_live_audio_tick(div_live_audio_t *a,uint32_t frames)
@@ -556,6 +600,12 @@ void div_live_audio_tick(div_live_audio_t *a,uint32_t frames)
             }
             api.get_source(a->oal_source,0x1010,&state); if (state!=0x1012) api.play(a->oal_source); al_leave(&api,prev);
         }
+#if defined(__linux__)
+        else if (a->alsa_streaming && a->alsa_pcm && a->alsa_writei && !a->muted) {
+            long r = a->alsa_writei(a->alsa_pcm, samples, (unsigned long)n);
+            if ((r == -EPIPE || r == -ESTRPIPE) && a->alsa_prepare) (void)a->alsa_prepare(a->alsa_pcm);
+        }
+#endif
         frames-=n;
     }
 }
@@ -567,6 +617,10 @@ void div_live_audio_shutdown(div_live_audio_t *a)
     if (a->music_voice_id != 0u) (void)div_eax_dsp_stop_voice(&a->dsp, a->music_voice_id);
     if (a->combat_voice_id != 0u) (void)div_eax_dsp_stop_voice(&a->dsp, a->combat_voice_id);
     al_api_t api; void *prev; if (a->oal_streaming && al_api(&a->oal,&api) && al_enter(&api,a->oal.context,&prev)) { api.delete_sources(1,&a->oal_source); api.delete_buffers(4,a->oal_buffers); al_leave(&api,prev); }
+#if defined(__linux__)
+    if (a->alsa_pcm && a->alsa_close) (void)a->alsa_close(a->alsa_pcm);
+    if (a->alsa_lib) lib_close(a->alsa_lib);
+#endif
     div_openal_bridge_shutdown(&a->oal);
     free(a->voice_pcm); free(a->voice_blob);
     div_cmp_free(&a->voice_archive);

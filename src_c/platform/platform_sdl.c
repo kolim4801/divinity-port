@@ -1,3 +1,6 @@
+#if defined(DIV_PORTABLE_LINUX_DLOPEN)
+#include "platform_linux_dlopen.c"
+#else
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -41,6 +44,7 @@ const char *div_platform_backend_name(div_platform_backend_t backend)
     case DIV_PLATFORM_HEADLESS: return "headless";
     case DIV_PLATFORM_SDL2: return "sdl2";
     case DIV_PLATFORM_SDL3: return "sdl3";
+    case DIV_PLATFORM_X11: return "x11";
     default: return "unknown";
     }
 }
@@ -864,3 +868,4 @@ uint64_t div_platform_ticks_ms(void)
 #undef DIV_USE_OS_TICKS
 #endif
 }
+#endif

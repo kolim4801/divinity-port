@@ -37,6 +37,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "DIV_SANITIZERS": "OFF",
         "DIV_ENABLE_SDL": "ON",
+        "DIV_PORTABLE_LINUX_DLOPEN": "ON",
         "DIV_SDL_MAJOR": "2",
         "DIV_HEADLESS_ONLY": "OFF"
       }
@@ -52,6 +53,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "DIV_SANITIZERS": "OFF",
         "DIV_ENABLE_SDL": "ON",
+        "DIV_PORTABLE_LINUX_DLOPEN": "ON",
         "DIV_SDL_MAJOR": "2",
         "DIV_HEADLESS_ONLY": "OFF"
       }
