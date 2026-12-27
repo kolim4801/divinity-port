@@ -15,6 +15,7 @@
 #include "divinity/media.h"
 #include "divinity/museum.h"
 #include "divinity/osiris.h"
+#include "divinity/platform.h"
 #include "divinity/render.h"
 #include "divinity/setup.h"
 #include "divinity/ui.h"
@@ -23,6 +24,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,7 +53,9 @@ typedef struct {
     const char *replay_file;
     const char *save_dir;
     const char *import_retail_save;
-    const char *save_file, *cutscene_in, *cutscene_out;
+    const char *save_file, *cutscene_in, *cutscene_out, *play_cutscene_file;
+    uint32_t cutscene_frame;
+    bool has_cutscene_frame;
     const uint8_t *replay_data;
     int32_t cam_tx, cam_ty;
     bool has_cam;
@@ -94,7 +98,8 @@ static void usage(void)
          "  --randomizer SEED  --data-dir PATH  --headless\n"
          "  --save-dir DIR  --save-file PATH  --camera TX,TY\n"
          "  --map N (0..5)  --import-retail-save DIR\n"
-         "  --decode-cutscene IN OUT\n"
+         "  --decode-cutscene IN OUT [--frame N]\n"
+         "  --play-cutscene FILE [--max-frames N]\n"
          "  --nightmare  --pan-speed PCT\n"
          "  --widescreen  --aspect widescreen|4:3  --borders touch|controller|art|off\n"
          "  --replay [FILE]  Run DD1 replay (FILE: DIVR1 followed by 1200 records\n"
@@ -108,32 +113,219 @@ static void usage(void)
          "  --editor");
 }
 
-static int decode_cutscene(const char *in_path, const char *out_path)
+static double calc_pcm_rms_i16(const int16_t *pcm, size_t frames, uint32_t ch)
 {
-    const size_t limit = 8u * 1024u * 1024u;
-    div_mpeg1_video_frame_t frame = {0};
-    uint8_t *buf = NULL;
-    FILE *file = fopen(in_path, "rb");
+    size_t n = frames * ch;
+    if (!pcm || n == 0u) return 0.0;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double s = (double)pcm[i] / 32768.0;
+        sum += s * s;
+    }
+    return sqrt(sum / (double)n);
+}
+
+static uint8_t *read_cutscene_file(const char *path, size_t *out_size)
+{
+    const size_t limit = 256u * 1024u * 1024u;
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return NULL; }
+    long len = ftell(file);
+    if (len <= 0 || (size_t)len > limit || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    uint8_t *buf = malloc((size_t)len);
+    if (!buf) { fclose(file); return NULL; }
+    size_t got = fread(buf, 1, (size_t)len, file);
+    bool ok = (got == (size_t)len && !ferror(file));
+    fclose(file);
+    if (!ok) { free(buf); return NULL; }
+    *out_size = (size_t)len;
+    return buf;
+}
+
+static int decode_cutscene(const config_t *cfg)
+{
+    const char *in_path = cfg->cutscene_in;
+    const char *out_path = cfg->cutscene_out;
+    size_t read_len = 0;
+    uint8_t *buf = read_cutscene_file(in_path, &read_len);
+    if (!buf) return 1;
     int result = 1;
-    if (file == NULL) goto done;
-    buf = malloc(limit);
-    if (buf == NULL) goto done;
-    size_t read_len = fread(buf, 1, limit, file);
-    if (ferror(file)) goto done;
-    if (div_mpeg1_video_decode_preview_iframe(buf, read_len, &frame) != DIV_OK) goto done;
-    div_framebuffer_t fb = {
-        .width = frame.width, .height = frame.height,
-        .stride_bytes = (size_t)frame.width * 4, .rgba = frame.rgba,
-        .capacity_bytes = frame.rgba_size
-    };
-    if (div_render_write_png_file(&fb, out_path) != DIV_OK) goto done;
-    printf("cutscene=%s %" PRIu32 "x%" PRIu32 " type=%" PRIu32 " frame=%" PRIu32 " fnv1a=%016" PRIx64 "\n",
-           in_path, frame.width, frame.height, frame.picture_type, frame.frame_index,
-           div_render_hash_fnv1a64(frame.rgba, frame.rgba_size));
-    result = 0;
-done:
-    if (file != NULL) fclose(file);
-    div_mpeg1_video_frame_free(&frame);
+    if (read_len >= 4u && memcmp(buf, "BIK", 3) == 0) {
+        div_bink_video_frame_t frame = {0};
+        uint32_t target = cfg->has_cutscene_frame ? cfg->cutscene_frame : 45u;
+        div_bink_stream_t stream;
+        if (div_bink_open_memory(&stream, buf, read_len) != DIV_OK) goto done_buf;
+        if (target >= stream.header.frame_count) target = stream.header.frame_count - 1u;
+        if (div_bink_decode_frame_n(buf, read_len, target, &frame) != DIV_OK) goto done_buf;
+        div_framebuffer_t fb = {
+            .width = frame.width, .height = frame.height,
+            .stride_bytes = (size_t)frame.width * 4u, .rgba = frame.rgba,
+            .capacity_bytes = frame.rgba_size
+        };
+        if (div_render_write_png_file(&fb, out_path) != DIV_OK) {
+            div_bink_video_frame_free(&frame);
+            goto done_buf;
+        }
+        int16_t *pcm = NULL; size_t aframes = 0; uint32_t sr = 0, ch = 0;
+        double rms = 0.0;
+        if (stream.header.audio_track_count > 0u &&
+            div_bink_decode_audio_all(buf, read_len, 0u, 22050u * 10u, &pcm, &aframes, &sr, &ch) == DIV_OK) {
+            rms = calc_pcm_rms_i16(pcm, aframes, ch);
+        }
+        printf("cutscene=%s codec=bink1 %" PRIu32 "x%" PRIu32 " frame=%" PRIu32
+               " fnv1a=%016" PRIx64 " audio_sr=%" PRIu32 " audio_ch=%" PRIu32
+               " audio_frames=%zu audio_rms=%.5f\n",
+               in_path, frame.width, frame.height, frame.frame_index,
+               div_render_hash_fnv1a64(frame.rgba, frame.rgba_size), sr, ch, aframes, rms);
+        free(pcm);
+        div_bink_video_frame_free(&frame);
+        result = 0;
+    } else {
+        div_mpeg1_video_frame_t frame = {0};
+        div_status_t st = cfg->has_cutscene_frame
+            ? div_mpeg1_video_decode_ps_frame_n(buf, read_len, cfg->cutscene_frame, &frame)
+            : div_mpeg1_video_decode_preview_iframe(buf, read_len, &frame);
+        if (st != DIV_OK) goto done_buf;
+        div_framebuffer_t fb = {
+            .width = frame.width, .height = frame.height,
+            .stride_bytes = (size_t)frame.width * 4u, .rgba = frame.rgba,
+            .capacity_bytes = frame.rgba_size
+        };
+        if (div_render_write_png_file(&fb, out_path) != DIV_OK) {
+            div_mpeg1_video_frame_free(&frame);
+            goto done_buf;
+        }
+        int16_t *pcm = NULL; size_t aframes = 0; uint32_t sr = 0, ch = 0;
+        double rms = 0.0;
+        if (div_mp2_decode_ps_audio(buf, read_len, 44100u * 10u, &pcm, &aframes, &sr, &ch) == DIV_OK) {
+            rms = calc_pcm_rms_i16(pcm, aframes, ch);
+        }
+        printf("cutscene=%s codec=mpeg1 %" PRIu32 "x%" PRIu32 " type=%" PRIu32 " frame=%" PRIu32
+               " fnv1a=%016" PRIx64 " audio_sr=%" PRIu32 " audio_ch=%" PRIu32
+               " audio_frames=%zu audio_rms=%.5f\n",
+               in_path, frame.width, frame.height, frame.picture_type, frame.frame_index,
+               div_render_hash_fnv1a64(frame.rgba, frame.rgba_size), sr, ch, aframes, rms);
+        free(pcm);
+        div_mpeg1_video_frame_free(&frame);
+        result = 0;
+    }
+done_buf:
+    free(buf);
+    return result;
+}
+
+static int play_cutscene(const config_t *cfg)
+{
+    size_t read_len = 0;
+    uint8_t *buf = read_cutscene_file(cfg->play_cutscene_file, &read_len);
+    if (!buf) {
+        fprintf(stderr, "failed to read cutscene: %s\n", cfg->play_cutscene_file);
+        return 1;
+    }
+    uint32_t limit = cfg->max_frames > 0u ? cfg->max_frames : UINT32_MAX;
+    bool is_bink = (read_len >= 4u && memcmp(buf, "BIK", 3) == 0);
+    div_platform_t plat = {0};
+    div_live_audio_t audio = {0};
+    uint32_t played = 0u, w = 640u, h = 480u;
+    int16_t *pcm = NULL; size_t aframes = 0; uint32_t sr = 0, ch = 0;
+    int result = 1;
+
+    if (div_live_audio_init(&audio, NULL, false, cfg->headless) != DIV_OK) {
+        free(buf);
+        return 1;
+    }
+
+    if (is_bink) {
+        div_bink_stream_t stream;
+        if (div_bink_open_memory(&stream, buf, read_len) != DIV_OK) goto cleanup;
+        w = stream.header.width; h = stream.header.height;
+        div_platform_config_t pcfg = { .title = "Divinity Cutscene", .width = w, .height = h,
+                                       .headless = cfg->headless, .vsync = true };
+        if (div_platform_init(&plat, &pcfg) != DIV_OK) goto cleanup;
+        div_bink_video_decoder_t vdec; div_bink_video_decoder_init(&vdec);
+        if (div_bink_video_decoder_configure(&vdec, &stream.header) != DIV_OK) goto cleanup;
+        div_bink_audio_decoder_t adec; bool has_aud = false;
+        if (stream.header.audio_track_count > 0u &&
+            div_bink_audio_decoder_configure(&adec, &stream.header, 0u) == DIV_OK) {
+            has_aud = true;
+            sr = adec.sample_rate; ch = adec.channels;
+        }
+        uint64_t frame_ms = (stream.header.fps_num > 0u)
+            ? (1000u * (uint64_t)stream.header.fps_den) / stream.header.fps_num : 40u;
+        bool quit = false;
+        while (!quit && played < limit && stream.next_frame_index < stream.header.frame_count) {
+            uint64_t t0 = div_platform_ticks_ms();
+            div_platform_event_t ev;
+            while (div_platform_poll_event(&plat, &ev)) {
+                if (ev.kind == DIV_EVENT_QUIT ||
+                    (ev.kind == DIV_EVENT_KEY_DOWN && ev.key == DIV_KEY_ESCAPE)) quit = true;
+            }
+            if (quit) break;
+            if (div_bink_enqueue_next(&stream) != DIV_OK) break;
+            div_bink_packet_t pkt;
+            while (div_bink_dequeue_packet(&stream, &pkt)) {
+                if (pkt.is_audio && has_aud && pkt.audio_track_index == 0u) {
+                    int16_t *chunk = NULL; size_t nf = 0;
+                    if (div_bink_audio_decode_packet(&adec, buf + pkt.offset, pkt.size, &chunk, &nf) == DIV_OK && nf > 0u) {
+                        div_live_audio_push_pcm_s16(&audio, chunk, nf, sr, ch);
+                        aframes += nf;
+                    }
+                    free(chunk);
+                } else if (!pkt.is_audio && !pkt.skipped_unsupported) {
+                    div_bink_video_frame_t vf = {0};
+                    if (div_bink_video_decode_packet(&vdec, buf + pkt.offset, pkt.size, pkt.frame_index, &vf) == DIV_OK) {
+                        (void)div_platform_present_rgba(&plat, vf.rgba, vf.width, vf.height, (size_t)vf.width * 4u);
+                        div_bink_video_frame_free(&vf);
+                        ++played;
+                    }
+                }
+            }
+            if (!cfg->headless) {
+                uint64_t dt = div_platform_ticks_ms() - t0;
+                if (dt < frame_ms) div_platform_sleep_ms((uint32_t)(frame_ms - dt));
+            }
+        }
+        div_bink_video_decoder_free(&vdec);
+        result = played > 0u ? 0 : 1;
+    } else {
+        if (div_mp2_decode_ps_audio(buf, read_len, 44100u * 30u, &pcm, &aframes, &sr, &ch) == DIV_OK && aframes > 0u) {
+            div_live_audio_push_pcm_s16(&audio, pcm, aframes, sr, ch);
+        }
+        free(pcm); pcm = NULL;
+        div_platform_config_t pcfg = { .title = "Divinity Cutscene", .width = w, .height = h,
+                                       .headless = cfg->headless, .vsync = true };
+        if (div_platform_init(&plat, &pcfg) != DIV_OK) goto cleanup;
+        bool quit = false;
+        while (!quit && played < limit) {
+            div_platform_event_t ev;
+            while (div_platform_poll_event(&plat, &ev)) {
+                if (ev.kind == DIV_EVENT_QUIT ||
+                    (ev.kind == DIV_EVENT_KEY_DOWN && ev.key == DIV_KEY_ESCAPE)) quit = true;
+            }
+            if (quit) break;
+            div_mpeg1_video_frame_t vf = {0};
+            if (div_mpeg1_video_decode_ps_frame_n(buf, read_len, played, &vf) != DIV_OK) break;
+            w = vf.width; h = vf.height;
+            (void)div_platform_present_rgba(&plat, vf.rgba, vf.width, vf.height, (size_t)vf.width * 4u);
+            div_mpeg1_video_frame_free(&vf);
+            ++played;
+            if (!cfg->headless) div_platform_sleep_ms(33u);
+        }
+        result = played > 0u ? 0 : 1;
+    }
+
+cleanup:
+    printf("play_cutscene=%s codec=%s %" PRIu32 "x%" PRIu32 " frames_played=%" PRIu32
+           " audio_sr=%" PRIu32 " audio_ch=%" PRIu32 " audio_frames=%zu audio_rms=%.5f\n",
+           cfg->play_cutscene_file, is_bink ? "bink1" : "mpeg1", w, h, played, sr, ch, aframes,
+           audio.rms_samples ? sqrt(audio.rms_accum / audio.rms_samples) : 0.0);
+    div_platform_shutdown(&plat);
+    div_live_audio_shutdown(&audio);
+    free(pcm);
     free(buf);
     return result;
 }
@@ -1268,7 +1460,8 @@ int main(int argc, char **argv)
             !strcmp(arg, "--input-script") || !strcmp(arg, "--screenshot-internal") ||
             !strcmp(arg, "--join") || !strcmp(arg, "--aspect") ||
             !strcmp(arg, "--borders") || !strcmp(arg, "--pan-speed") ||
-            !strcmp(arg, "--ui-screen")) {
+            !strcmp(arg, "--ui-screen") || !strcmp(arg, "--play-cutscene") ||
+            !strcmp(arg, "--frame")) {
             if (i + 1 >= argc || (argv[i + 1][0] == '-' &&
                 strcmp(arg, "--width") && strcmp(arg, "--height") &&
                 strcmp(arg, "--soak-ticks") && strcmp(arg, "--max-frames") && strcmp(arg, "--pan-speed") &&
@@ -1290,6 +1483,18 @@ int main(int argc, char **argv)
             }
             cfg.cutscene_in = argv[++i];
             cfg.cutscene_out = argv[++i];
+        }
+        else if (!strcmp(arg, "--play-cutscene")) cfg.play_cutscene_file = value;
+        else if (!strcmp(arg, "--frame")) {
+            intmax_t number;
+            errno = 0;
+            if (!parse_cli_number(value, &number) || errno == ERANGE ||
+                number < 0 || (uintmax_t)number > UINT32_MAX) {
+                fprintf(stderr, "invalid value for %s: %s\n", arg, value);
+                return 1;
+            }
+            cfg.cutscene_frame = (uint32_t)number;
+            cfg.has_cutscene_frame = true;
         }
         else if (!strcmp(arg, "--help")) help = true;
         else if (!strcmp(arg, "--version")) version = true;
@@ -1513,15 +1718,17 @@ int main(int argc, char **argv)
         (unsigned)(cfg.verify_extras != NULL) + (unsigned)cfg.editor +
         (unsigned)(cfg.replay && (!cfg.soak || !cfg.replay_file)) +
         (unsigned)cfg.soak + (unsigned)cfg.soak_bd + (unsigned)(cfg.cutscene_in != NULL) +
+        (unsigned)(cfg.play_cutscene_file != NULL) +
         (unsigned)(cfg.screenshot != NULL && !cfg.replay && !cfg.soak && !cfg.soak_bd);
     if (primary_modes > 1) {
         fputs("conflicting primary modes: choose only one of --abi-probe, --setup, "
               "--verify-manifest, --verify-real-data, --verify-extras, --editor, "
-              "--replay, --soak-dd1, --soak-bd, --decode-cutscene or standalone --screenshot-internal\n",
+              "--replay, --soak-dd1, --soak-bd, --decode-cutscene, --play-cutscene or standalone --screenshot-internal\n",
               stderr);
         return 1;
     }
-    if (cfg.cutscene_in) return decode_cutscene(cfg.cutscene_in, cfg.cutscene_out);
+    if (cfg.cutscene_in) return decode_cutscene(&cfg);
+    if (cfg.play_cutscene_file) return play_cutscene(&cfg);
     if (cfg.probe) return probe(&cfg);
     if (cfg.replay && cfg.campaign_explicit && cfg.campaign != DIV_CAMPAIGN_DD1) {
         fputs("--replay supports only --campaign dd1\n", stderr);

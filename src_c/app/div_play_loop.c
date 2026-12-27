@@ -596,7 +596,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     bool bd=cfg->campaign==DIV_CAMPAIGN_BD, ada=false, story_ready=false, resize_failed=false, present_failed=false;
     bool keys[DIV_KEY_E+1]={false};
     play_t p={0}; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
-    uint32_t dialog_npc=0, dialog_stage=0, frame=0; div_story_dialog_t active_dlg={0};
+    uint32_t dialog_npc=0, dialog_stage=0, frame=0, last_voiced_cue=0; div_story_dialog_t active_dlg={0};
     int result=1; int64_t sx=0,sy=0,camx=0,camy=0;
     div_world_retail_save_info_t save_info={0};
     const char *effective_save_dir=cfg->save_dir;
@@ -858,12 +858,23 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 stream_x=ax; stream_y=ay;
             }
             cam_fx+=(ax-p.game.width*0.5-cam_fx)*cam_alpha; cam_fy+=(ay-p.game.height*0.5-cam_fy)*cam_alpha;
+            bool in_combat = (sim.hero_anim_state == DIV_ANIM_ATTACK);
+            for (uint32_t ei=0; !in_combat && ei<sim.entity_count; ++ei) {
+                if (sim.entities[ei].kind==DIV_ENT_ENEMY && sim.entities[ei].alive && sim.entities[ei].aggro) in_combat=true;
+            }
+            div_live_audio_update_spatial(&p.audio, (int32_t)floor(ax/64.0), (int32_t)floor(ay/64.0), in_combat);
             div_live_audio_tick(&p.audio,800);
         }
         if (sim.pending_dialog) {
             sim.pending_dialog = false; dialog_npc = sim.pending_dialog_npc; dialog_stage = 0;
             div_story_runtime_build_dialog(&story, bd, dialog_npc, dialog_stage, &active_dlg);
             open_modal(&p, 5);
+        }
+        if (p.modal == 5 && active_dlg.voice_cue_id != 0u && active_dlg.voice_cue_id != last_voiced_cue) {
+            (void)div_live_audio_play_voice_cue(&p.audio, active_dlg.voice_cue_id);
+            last_voiced_cue = active_dlg.voice_cue_id;
+        } else if (p.modal != 5) {
+            last_voiced_cue = 0u;
         }
         if (footstep) div_live_audio_play_sfx(&p.audio,0,0.25f);
         if (hit_sfx) div_live_audio_play_sfx(&p.audio,1,0.4f);

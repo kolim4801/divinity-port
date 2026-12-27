@@ -2,6 +2,7 @@
 #define DIVINITY_AUDIO_H
 
 #include "divinity/abi.h"
+#include "divinity/formats.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -189,15 +190,39 @@ typedef struct {
 } div_openal_bridge_t;
 
 #define DIV_LIVE_AUDIO_MAX_SFX 8u
+#define DIV_LIVE_AUDIO_PATH_CAP 4096u
 typedef struct {
     div_eax_dsp_t dsp;
     div_openal_bridge_t oal;
     float *music_pcm;
     uint32_t music_frames;
+    float *combat_music_pcm;
+    uint32_t combat_music_frames;
     float *ambient_pcm;
     uint32_t ambient_frames;
     float *sfx_pcm[DIV_LIVE_AUDIO_MAX_SFX];
     uint32_t sfx_frames[DIV_LIVE_AUDIO_MAX_SFX];
+    float *voice_pcm;
+    uint32_t voice_frames;
+    uint32_t active_voice_id;
+    uint32_t last_voice_cue_id;
+    uint32_t music_voice_id;
+    uint32_t combat_voice_id;
+    uint32_t music_track_index;
+    float music_fade_t;
+    div_eax_preset_t active_reverb_preset;
+    int32_t last_spatial_tx;
+    int32_t last_spatial_ty;
+    bool last_in_combat;
+    bool spatial_initialized;
+    div_music_table_t music_table;
+    div_reverbs_t reverbs;
+    div_reverb_region_list_t reverb_regions;
+    div_cmp_archive_t voice_archive;
+    uint8_t *voice_blob;
+    size_t voice_blob_size;
+    char voice_cmp_path[DIV_LIVE_AUDIO_PATH_CAP];
+    bool voice_index_loaded;
     uint32_t oal_source;
     uint32_t oal_buffers[4];
     bool oal_streaming;
@@ -215,6 +240,9 @@ div_status_t div_live_audio_decode_wav(const uint8_t *data, size_t len, float **
 div_status_t div_live_audio_decode_ogg(const uint8_t *data, size_t len, float **out_mono_48k, uint32_t *out_frames);
 div_status_t div_live_audio_init(div_live_audio_t *audio, const char *data_dir, bool is_bd, bool headless);
 void div_live_audio_play_sfx(div_live_audio_t *audio, uint32_t sfx_slot, float gain);
+void div_live_audio_update_spatial(div_live_audio_t *audio, int32_t tile_x, int32_t tile_y, bool in_combat);
+div_status_t div_live_audio_play_voice_cue(div_live_audio_t *audio, uint32_t voice_cue_id);
+void div_live_audio_push_pcm_s16(div_live_audio_t *audio, const int16_t *pcm, size_t frames, uint32_t sample_rate, uint32_t channels);
 void div_live_audio_tick(div_live_audio_t *audio, uint32_t frames);
 void div_live_audio_set_muted(div_live_audio_t *audio, bool muted);
 void div_live_audio_shutdown(div_live_audio_t *audio);

@@ -221,6 +221,11 @@ if(UNIX)
 endif()
 add_test(NAME test_l3_ui_rpg COMMAND test_l3_ui_rpg)
 
+add_executable(test_l3_media_audio tests/test_l3_media_audio.c)
+target_include_directories(test_l3_media_audio PRIVATE include)
+target_link_libraries(test_l3_media_audio PRIVATE div_audio div_media div_formats m ${CMAKE_DL_LIBS})
+add_test(NAME test_l3_media_audio COMMAND test_l3_media_audio)
+
 add_executable(test_render_hd2d tests/test_render_hd2d.c)
 target_link_libraries(test_render_hd2d PRIVATE div_render div_platform m)
 add_test(NAME test_render_hd2d COMMAND test_render_hd2d)

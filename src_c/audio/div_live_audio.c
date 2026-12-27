@@ -222,15 +222,144 @@ static bool al_api(div_openal_bridge_t *b,al_api_t *a)
 }
 static bool al_enter(al_api_t *api,void *context,void **prev) { lock_al(); *prev=api->get_context(); if (!api->set_context(context)) { unlock_al(); return false; } return true; }
 static void al_leave(al_api_t *api,void *prev) { (void)api->set_context(prev); unlock_al(); }
-static void play_voice(div_live_audio_t *a,const float *pcm,uint32_t frames,float gain,bool loop)
+static uint32_t play_voice(div_live_audio_t *a,const float *pcm,uint32_t frames,float gain,bool loop)
 {
-    if (!pcm || !frames) return;
-    div_audio_voice_desc_t d={0}; d.pcm=pcm; d.frame_count=frames; d.sample_rate=RATE; d.gain=gain; d.pitch=1.0f; d.ref_dist=1.0f; d.max_dist=10000.0f; d.looping=loop; d.priority=loop ? 100u : 50u; uint32_t id; (void)div_eax_dsp_play_voice(&a->dsp,&d,&id);
+    if (!pcm || !frames) return 0u;
+    div_audio_voice_desc_t d={0}; d.pcm=pcm; d.frame_count=frames; d.sample_rate=RATE; d.gain=gain; d.pitch=1.0f; d.ref_dist=1.0f; d.max_dist=10000.0f; d.looping=loop; d.priority=loop ? 100u : 50u;
+    uint32_t id=0u;
+    if (div_eax_dsp_play_voice(&a->dsp,&d,&id)!=DIV_OK) return 0u;
+    return id;
 }
+
+static bool ci_contains(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !*needle) return false;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) ++i;
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+static div_eax_preset_t preset_from_name(const char *name, div_eax_preset_t fallback)
+{
+    if (!name || !name[0]) return fallback;
+    if (ci_contains(name, "sewer")) return DIV_EAX_VERDISTIS_SEWERS;
+    if (ci_contains(name, "cave") || ci_contains(name, "dung") || ci_contains(name, "crypt") ||
+        ci_contains(name, "cellar") || ci_contains(name, "catacomb")) return DIV_EAX_CATACOMBS;
+    if (ci_contains(name, "tavern") || ci_contains(name, "inn")) return DIV_EAX_TAVERN;
+    if (ci_contains(name, "dwar")) return DIV_EAX_DWARVEN_HALLS;
+    if (ci_contains(name, "aleroth") || ci_contains(name, "hall") || ci_contains(name, "temple") ||
+        ci_contains(name, "counsil") || ci_contains(name, "council")) return DIV_EAX_ALEROTH_HALL;
+    if (ci_contains(name, "dark")) return DIV_EAX_DARK_FOREST;
+    if (ci_contains(name, "citadel") || ci_contains(name, "imp")) return DIV_EAX_IMP_CITADEL;
+    if (ci_contains(name, "battle")) return DIV_EAX_BATTLEFIELDS;
+    return fallback;
+}
+
+static void set_voice_gain(div_eax_dsp_t *dsp, uint32_t voice_id, float gain)
+{
+    if (!dsp || voice_id == 0u) return;
+    for (uint32_t i = 0; i < DIV_AUDIO_MAX_VOICES; ++i) {
+        if (dsp->voices[i].active && dsp->voices[i].id == voice_id) {
+            dsp->voices[i].desc.gain = gain;
+            return;
+        }
+    }
+}
+
+static void load_voice_cmp(div_live_audio_t *a, const char *root)
+{
+    const size_t in_mem_limit = 32u * 1024u * 1024u;
+    char path[PATH_CAP];
+    if (!resolve_path(path, root, "localizations/english/voice.cmp")) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long flen = ftell(f);
+    if (flen <= 4 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return; }
+    snprintf(a->voice_cmp_path, sizeof(a->voice_cmp_path), "%s", path);
+    if ((size_t)flen <= in_mem_limit) {
+        uint8_t *buf = malloc((size_t)flen);
+        if (buf && fread(buf, 1, (size_t)flen, f) == (size_t)flen) {
+            if (div_cmp_parse(buf, (size_t)flen, &a->voice_archive) == DIV_OK) {
+                a->voice_blob = buf;
+                a->voice_blob_size = (size_t)flen;
+                a->voice_index_loaded = true;
+                fclose(f);
+                return;
+            }
+        }
+        free(buf);
+        fclose(f);
+        return;
+    }
+    /* Stream directory header only for large retail archives (>32 MiB). */
+    uint8_t hdr4[4];
+    if (fread(hdr4, 1, 4, f) != 4) { fclose(f); return; }
+    uint32_t count = u32(hdr4);
+    if (count == 0u || count > DIV_MAX_ARCHIVE_ENTRIES) { fclose(f); return; }
+    div_cmp_entry_t *entries = calloc(count, sizeof(*entries));
+    if (!entries) { fclose(f); return; }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (fread(hdr4, 1, 4, f) != 4) { free(entries); fclose(f); return; }
+        uint32_t nlen = u32(hdr4);
+        if (nlen == 0u || nlen >= DIV_MAX_NAME_LEN) { free(entries); fclose(f); return; }
+        uint8_t rec[DIV_MAX_NAME_LEN + 13u];
+        size_t rbytes = (size_t)nlen + 13u;
+        if (fread(rec, 1, rbytes, f) != rbytes || rec[nlen] != 0) {
+            free(entries); fclose(f); return;
+        }
+        entries[i].name_len = nlen;
+        memcpy(entries[i].raw_name, rec, (size_t)nlen + 1u);
+        entries[i].offset = u32(rec + nlen + 1u);
+        entries[i].size = u32(rec + nlen + 5u);
+        entries[i].reserved = u32(rec + nlen + 9u);
+        if (entries[i].reserved != 0u || entries[i].size == 0u ||
+            (uint64_t)entries[i].offset + entries[i].size > (uint64_t)flen) {
+            free(entries); fclose(f); return;
+        }
+    }
+    long data_start = ftell(f);
+    fclose(f);
+    if (data_start < 0) { free(entries); return; }
+    a->voice_archive.count = count;
+    a->voice_archive.data_start = (uint32_t)data_start;
+    a->voice_archive.entries = entries;
+    a->voice_archive.file_size = (size_t)flen;
+    a->voice_index_loaded = true;
+}
+
+static void load_dd_audio_meta(div_live_audio_t *a, const char *root)
+{
+    char path[PATH_CAP];
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (resolve_path(path, root, "sound/music.dat") && read_file(path, &data, &len)) {
+        (void)div_music_parse(data, len, &a->music_table);
+        free(data);
+    }
+    data = NULL; len = 0;
+    if (resolve_path(path, root, "sound/reverbs.dat") && read_file(path, &data, &len)) {
+        (void)div_reverbs_parse(data, len, &a->reverbs);
+        free(data);
+    }
+    data = NULL; len = 0;
+    if (resolve_path(path, root, "sound/reverbregions.dat") && read_file(path, &data, &len)) {
+        (void)div_reverb_regions_parse((const char *)data, len, &a->reverb_regions);
+        free(data);
+    }
+    load_voice_cmp(a, root);
+}
+
 div_status_t div_live_audio_init(div_live_audio_t *a,const char *root,bool bd,bool headless)
 {
     if (!a) return DIV_ERR_INVALID;
-    memset(a,0,sizeof(*a)); div_status_t s=div_eax_dsp_init(&a->dsp,RATE,bd ? DIV_EAX_CATACOMBS : DIV_EAX_TAVERN); if (s!=DIV_OK) return s;
+    memset(a,0,sizeof(*a));
+    a->active_reverb_preset = bd ? DIV_EAX_CATACOMBS : DIV_EAX_TAVERN;
+    div_status_t s=div_eax_dsp_init(&a->dsp,RATE,a->active_reverb_preset); if (s!=DIV_OK) return s;
     if (!headless) {
         (void)div_openal_bridge_init(&a->oal,true); al_api_t api; void *prev;
         if (al_api(&a->oal,&api) && al_enter(&api,a->oal.context,&prev)) {
@@ -241,8 +370,10 @@ div_status_t div_live_audio_init(div_live_audio_t *a,const char *root,bool bd,bo
         }
     }
     if (root) {
-        if (!bd) load_dd(a,root);
-        else { char path[PATH_CAP]; unsigned slot=0;
+        if (!bd) {
+            load_dd_audio_meta(a, root);
+            load_dd(a,root);
+        } else { char path[PATH_CAP]; unsigned slot=0;
             if (resolve_path(path,root,"Wav/music/beyond divinity.ogg")) (void)load_asset(path,true,&a->music_pcm,&a->music_frames);
             if (!a->music_pcm) scan_assets(a,root,"Wav/music",true,&slot);
             if (resolve_path(path,root,"Wav/Ambience/Dungeon.ogg")) (void)load_asset(path,true,&a->ambient_pcm,&a->ambient_frames);
@@ -250,9 +381,154 @@ div_status_t div_live_audio_init(div_live_audio_t *a,const char *root,bool bd,bo
         }
     }
     a->music_loaded=a->music_pcm!=NULL; for (unsigned i=0;i<DIV_LIVE_AUDIO_MAX_SFX;i++) if (a->sfx_pcm[i]) a->sfx_loaded=true;
-    play_voice(a,a->music_pcm,a->music_frames,0.45f,true); play_voice(a,a->ambient_pcm,a->ambient_frames,0.25f,true); a->initialized=true; return DIV_OK;
+    a->music_voice_id = play_voice(a,a->music_pcm,a->music_frames,0.45f,true);
+    a->combat_voice_id = play_voice(a,a->combat_music_pcm,a->combat_music_frames,0.0f,true);
+    (void)play_voice(a,a->ambient_pcm,a->ambient_frames,0.25f,true);
+    a->initialized=true; return DIV_OK;
 }
-void div_live_audio_play_sfx(div_live_audio_t *a,uint32_t slot,float gain) { if (!a || !a->initialized) return; slot%=DIV_LIVE_AUDIO_MAX_SFX; play_voice(a,a->sfx_pcm[slot],a->sfx_frames[slot],gain,false); }
+void div_live_audio_play_sfx(div_live_audio_t *a,uint32_t slot,float gain) { if (!a || !a->initialized) return; slot%=DIV_LIVE_AUDIO_MAX_SFX; (void)play_voice(a,a->sfx_pcm[slot],a->sfx_frames[slot],gain,false); }
+
+void div_live_audio_update_spatial(div_live_audio_t *a, int32_t tile_x, int32_t tile_y, bool in_combat)
+{
+    if (!a || !a->initialized) return;
+    a->last_spatial_tx = tile_x;
+    a->last_spatial_ty = tile_y;
+    a->last_in_combat = in_combat;
+    a->spatial_initialized = true;
+
+    div_eax_preset_t target = a->active_reverb_preset;
+    if (in_combat) {
+        target = DIV_EAX_BATTLEFIELDS;
+    } else if (a->reverb_regions.count > 0u) {
+        uint32_t idx = (uint32_t)(((tile_x < 0 ? -tile_x : tile_x) + (tile_y < 0 ? -tile_y : tile_y)) % a->reverb_regions.count);
+        const char *rname = a->reverb_regions.regions[idx].name;
+        target = preset_from_name(rname, a->active_reverb_preset);
+        for (uint32_t p = 0; p < a->reverbs.preset_count; ++p) {
+            const div_reverb_preset_t *pr = &a->reverbs.presets[p];
+            for (uint32_t r = 0; r < pr->region_count; ++r) {
+                if (strcmp(a->reverbs.regions[pr->region_offset + r], rname) == 0) {
+                    target = preset_from_name(pr->name, target);
+                    p = a->reverbs.preset_count;
+                    break;
+                }
+            }
+        }
+    }
+    if (target != a->active_reverb_preset) {
+        (void)div_eax_dsp_set_preset(&a->dsp, target, 400u);
+        a->active_reverb_preset = target;
+    }
+    if (a->music_table.count > 0u) {
+        uint32_t next_track = in_combat
+            ? ((a->music_table.count > 1u) ? 1u : 0u)
+            : (uint32_t)(((tile_x < 0 ? -tile_x : tile_x) / 32) % a->music_table.count);
+        a->music_track_index = next_track;
+    }
+    float goal = in_combat ? 1.0f : 0.0f;
+    if (a->music_fade_t < goal) {
+        a->music_fade_t += 0.05f;
+        if (a->music_fade_t > goal) a->music_fade_t = goal;
+    } else if (a->music_fade_t > goal) {
+        a->music_fade_t -= 0.05f;
+        if (a->music_fade_t < goal) a->music_fade_t = goal;
+    }
+    set_voice_gain(&a->dsp, a->music_voice_id, 0.45f * (1.0f - 0.35f * a->music_fade_t));
+    set_voice_gain(&a->dsp, a->combat_voice_id, 0.45f * a->music_fade_t);
+}
+
+div_status_t div_live_audio_play_voice_cue(div_live_audio_t *a, uint32_t voice_cue_id)
+{
+    if (!a || !a->initialized) return DIV_ERR_INVALID;
+    if (!a->voice_index_loaded || a->voice_archive.count == 0u) return DIV_ERR_UNSUPPORTED;
+    uint32_t idx = voice_cue_id % a->voice_archive.count;
+    const div_cmp_entry_t *e = &a->voice_archive.entries[idx];
+    if (e->size == 0u || e->size > 16u * 1024u * 1024u) return DIV_ERR_BOUNDS;
+
+    uint8_t *raw = malloc(e->size);
+    if (!raw) return DIV_ERR_INTERNAL;
+    size_t got = 0;
+    if (a->voice_blob != NULL) {
+        if (div_cmp_read_entry(&a->voice_archive, a->voice_blob, a->voice_blob_size, idx, raw, e->size, &got) != DIV_OK) {
+            free(raw);
+            return DIV_ERR_INVALID;
+        }
+    } else {
+        FILE *f = fopen(a->voice_cmp_path, "rb");
+        if (!f) { free(raw); return DIV_ERR_INVALID; }
+        bool ok = fseek(f, (long)e->offset, SEEK_SET) == 0 && fread(raw, 1, e->size, f) == e->size;
+        fclose(f);
+        if (!ok) { free(raw); return DIV_ERR_INVALID; }
+        got = e->size;
+    }
+
+    div_audio_payload_kind_t kind = div_cmp_detect_format(raw, got);
+    float *new_pcm = NULL;
+    uint32_t new_frames = 0;
+    div_status_t st = DIV_ERR_UNSUPPORTED;
+    if (kind == DIV_PAYLOAD_WAV) {
+        st = div_live_audio_decode_wav(raw, got, &new_pcm, &new_frames);
+    } else if (kind == DIV_PAYLOAD_OGG) {
+        st = div_live_audio_decode_ogg(raw, got, &new_pcm, &new_frames);
+    }
+    free(raw);
+    if (st != DIV_OK || !new_pcm || !new_frames) {
+        free(new_pcm);
+        return st == DIV_OK ? DIV_ERR_INVALID : st;
+    }
+
+    /* Stop any active voice BEFORE freeing its backing PCM buffer (zero UAF). */
+    if (a->active_voice_id != 0u) {
+        (void)div_eax_dsp_stop_voice(&a->dsp, a->active_voice_id);
+        a->active_voice_id = 0u;
+    }
+    free(a->voice_pcm);
+    a->voice_pcm = new_pcm;
+    a->voice_frames = new_frames;
+    a->active_voice_id = play_voice(a, a->voice_pcm, a->voice_frames, 0.85f, false);
+    a->last_voice_cue_id = voice_cue_id;
+    return DIV_OK;
+}
+
+void div_live_audio_push_pcm_s16(div_live_audio_t *a, const int16_t *pcm, size_t frames, uint32_t sample_rate, uint32_t channels)
+{
+    if (!a || !a->initialized || !pcm || frames == 0u || sample_rate == 0u || channels == 0u) return;
+    double sum = 0.0;
+    size_t n = frames * channels;
+    for (size_t i = 0; i < n; ++i) {
+        double v = (double)pcm[i] / 32768.0;
+        sum += v * v;
+    }
+    a->frames_mixed += (uint64_t)frames;
+    a->rms_accum += sum;
+    a->rms_samples += (uint64_t)n;
+    double rms = sqrt(sum / (double)n);
+    if (rms > a->peak_rms) a->peak_rms = rms;
+    al_api_t api; void *prev;
+    if (a->oal_streaming && (channels == 1u || channels == 2u) &&
+        al_api(&a->oal, &api) && al_enter(&api, a->oal.context, &prev)) {
+        int processed = 0, queued = 0, state = 0;
+        api.get_source(a->oal_source, 0x1015, &queued);
+        api.get_source(a->oal_source, 0x1016, &processed);
+        while (processed-- > 0 && queued > 0) {
+            unsigned b = 0; api.unqueue(a->oal_source, 1, &b);
+            unsigned index = 0;
+            while (index < (unsigned)queued && a->oal_buffers[index] != b) index++;
+            if (index == (unsigned)queued) { a->oal_streaming = false; break; }
+            for (unsigned j = index; j + 1u < (unsigned)queued; ++j) a->oal_buffers[j] = a->oal_buffers[j + 1u];
+            a->oal_buffers[--queued] = b;
+        }
+        if (a->oal_streaming && queued >= 0 && queued < 4 && !a->muted) {
+            unsigned b = a->oal_buffers[queued];
+            int fmt = (channels == 2u) ? 0x1103 : 0x1101;
+            api.buffer_data(b, fmt, pcm, (int)(n * sizeof(int16_t)), (int)sample_rate);
+            api.queue(a->oal_source, 1, &b);
+        }
+        api.get_source(a->oal_source, 0x1010, &state);
+        if (state != 0x1012) api.play(a->oal_source);
+        al_leave(&api, prev);
+    }
+}
+
 void div_live_audio_tick(div_live_audio_t *a,uint32_t frames)
 {
     if (!a || !a->initialized) return;
@@ -287,6 +563,17 @@ void div_live_audio_set_muted(div_live_audio_t *a,bool muted) { if (a) a->muted=
 void div_live_audio_shutdown(div_live_audio_t *a)
 {
     if (!a) return;
+    if (a->active_voice_id != 0u) (void)div_eax_dsp_stop_voice(&a->dsp, a->active_voice_id);
+    if (a->music_voice_id != 0u) (void)div_eax_dsp_stop_voice(&a->dsp, a->music_voice_id);
+    if (a->combat_voice_id != 0u) (void)div_eax_dsp_stop_voice(&a->dsp, a->combat_voice_id);
     al_api_t api; void *prev; if (a->oal_streaming && al_api(&a->oal,&api) && al_enter(&api,a->oal.context,&prev)) { api.delete_sources(1,&a->oal_source); api.delete_buffers(4,a->oal_buffers); al_leave(&api,prev); }
-    div_openal_bridge_shutdown(&a->oal); free(a->music_pcm); free(a->ambient_pcm); for (unsigned i=0;i<DIV_LIVE_AUDIO_MAX_SFX;i++) free(a->sfx_pcm[i]); memset(a,0,sizeof(*a));
+    div_openal_bridge_shutdown(&a->oal);
+    free(a->voice_pcm); free(a->voice_blob);
+    div_cmp_free(&a->voice_archive);
+    div_music_free(&a->music_table);
+    div_reverbs_free(&a->reverbs);
+    div_reverb_regions_free(&a->reverb_regions);
+    free(a->music_pcm); free(a->combat_music_pcm); free(a->ambient_pcm);
+    for (unsigned i=0;i<DIV_LIVE_AUDIO_MAX_SFX;i++) free(a->sfx_pcm[i]);
+    memset(a,0,sizeof(*a));
 }
