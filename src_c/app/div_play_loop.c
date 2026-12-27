@@ -46,7 +46,7 @@ typedef struct {
     div_retail_ui_t retail_ui;
     div_retail_data_t retail_data;
     div_retail_gfx_t retail_gfx;
-    uint8_t shroud[128 * 128];
+    uint8_t shroud[128 * 256];
     float day_phase;
     div_framebuffer_t full, game;
     div_live_audio_t audio;
@@ -658,6 +658,28 @@ static void fill(div_framebuffer_t *fb, int x, int y, int w, int h, uint32_t rgb
             uint8_t *q = fb->rgba+(size_t)yy*fb->stride_bytes+(size_t)xx*4;
             for (unsigned c=0;c<3;c++) q[c]=(uint8_t)((q[c]*(255-alpha)+((rgb >> (16-8*c)) & 255u)*alpha)/255);
             q[3]=255;
+        }
+    }
+}
+static void draw_radial_glow(div_framebuffer_t *fb, int cx, int cy, int radius, uint32_t rgb, unsigned peak_alpha)
+{
+    if (!fb || !fb->rgba || radius <= 0 || peak_alpha == 0u) return;
+    int r2 = radius * radius;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int yy = cy + dy;
+        if (yy < 0 || (uint32_t)yy >= fb->height) continue;
+        for (int dx = -radius; dx <= radius; ++dx) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 >= r2) continue;
+            int xx = cx + dx;
+            if (xx < 0 || (uint32_t)xx >= fb->width) continue;
+            float fall = 1.0f - (float)d2 / (float)r2;
+            unsigned alpha = (unsigned)((float)peak_alpha * fall * fall);
+            if (!alpha) continue;
+            uint8_t *q = fb->rgba + (size_t)yy * fb->stride_bytes + (size_t)xx * 4u;
+            for (unsigned c = 0; c < 3u; ++c)
+                q[c] = (uint8_t)((q[c] * (255u - alpha) + ((rgb >> (16u - 8u * c)) & 255u) * alpha) / 255u);
+            q[3] = 255u;
         }
     }
 }
@@ -1544,6 +1566,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
                     (void)div_retail_gfx_load(&p.retail_gfx, cfg->data_dir, bd, div_world_scene_current_map(&scene));
                     memset(p.shroud, 0, sizeof(p.shroud));
+                    sim.shroud_explored_count = 0u;
                     stream_x=sim.x; stream_y=sim.y;
                     cam_fx=sim.x-p.game.width*0.5; cam_fy=sim.y-p.game.height*0.5;
                     snprintf(p.toast,sizeof p.toast,"Entered map/act %u",sim.current_map_or_act);
@@ -1588,20 +1611,28 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
         if (footstep) div_live_audio_play_sfx(&p.audio,0,sfx_gain(&p,0.25f));
         if (hit_sfx) div_live_audio_play_sfx(&p.audio,1,sfx_gain(&p,0.4f));
-        /* Dynamic fog-of-war shroud unveiling around active Hero (and DK in BD). */
+        /* Dynamic fog-of-war shroud unveiling (uniform 4x4 tile cells, circular radius). */
         {
             double uax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x;
             double uay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y;
-            int sx0=(int)floor(uax/256.0), sy0=(int)floor(uay/512.0);
-            for (int dy=-2; dy<=2; ++dy) for (int dx=-2; dx<=2; ++dx) {
+            int sx0=(int)floor(uax/256.0), sy0=(int)floor(uay/256.0);
+            for (int dy=-3; dy<=3; ++dy) for (int dx=-3; dx<=3; ++dx) {
+                if (dx*dx + dy*dy > 9) continue;
                 int gx=sx0+dx, gy=sy0+dy;
-                if (gx>=0 && gx<128 && gy>=0 && gy<128) p.shroud[gy*128+gx]=1u;
+                if (gx>=0 && gx<128 && gy>=0 && gy<256 && !p.shroud[gy*128+gx]) {
+                    p.shroud[gy*128+gx]=1u;
+                    if (sim.shroud_explored_count < 128u*256u) ++sim.shroud_explored_count;
+                }
             }
             if (sim.dk_joined) {
-                int dgx=(int)floor(sim.dkx/256.0), dgy=(int)floor(sim.dky/512.0);
-                for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
+                int dgx=(int)floor(sim.dkx/256.0), dgy=(int)floor(sim.dky/256.0);
+                for (int dy=-2; dy<=2; ++dy) for (int dx=-2; dx<=2; ++dx) {
+                    if (dx*dx + dy*dy > 4) continue;
                     int gx=dgx+dx, gy=dgy+dy;
-                    if (gx>=0 && gx<128 && gy>=0 && gy<128) p.shroud[gy*128+gx]=1u;
+                    if (gx>=0 && gx<128 && gy>=0 && gy<256 && !p.shroud[gy*128+gx]) {
+                        p.shroud[gy*128+gx]=1u;
+                        if (sim.shroud_explored_count < 128u*256u) ++sim.shroud_explored_count;
+                    }
                 }
             }
         }
@@ -1621,12 +1652,12 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 unsigned a = (unsigned)(dusk * 48.0f);
                 fill(&p.game, 0, 0, (int)p.game.width, (int)p.game.height, 0x102048u, a);
             }
-            /* Warm flickering torchlight halo around hero when dusk or BD prison. */
+            /* Smooth flickering torchlight radial glow around hero when dusk or BD prison. */
             if (bd || dusk > 0.2f) {
                 int hx = (int)(sim.x - camx), hy = (int)(sim.y - camy);
                 int fl = (int)(sinf(sim.anim_time * 9.0f) * 3.0f);
-                if (hx > 0 && hy > 0 && hx < (int)p.game.width && hy < (int)p.game.height)
-                    fill(&p.game, hx - 22 - fl, hy - 22 - fl, 44 + fl * 2, 44 + fl * 2, 0xffa840u, bd ? 18u : 12u);
+                if (hx > -48 && hy > -48 && hx < (int)p.game.width + 48 && hy < (int)p.game.height + 48)
+                    draw_radial_glow(&p.game, hx, hy, 42 + fl, 0xffa840u, bd ? 30u : 20u);
             }
             /* Ambient weather particles: gentle rain streaks (DD1 outdoor) or drifting embers (BD). */
             int gw = (int)p.game.width, gh = (int)p.game.height;
@@ -1819,7 +1850,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 for (int yy=0;yy<rows;yy++) for (int xx=0;xx<cols;xx++) {
                     int64_t x=ox+xx,y=oy+yy; uint32_t color=0x0c0a08u;
                     if (x>=0 && y>=0 && x<512 && y<1024 && div_world_scene_get_sector(&scene,(uint32_t)x/16,(uint32_t)y/32)) {
-                        bool seen = p.shroud[(y/8)*128+(x/4)] != 0u;
+                        bool seen = p.shroud[(y/4)*128+(x/4)] != 0u;
                         bool walk_ok = div_world_scene_is_walkable(&scene,x*64+32,y*64+32,bd);
                         color = seen ? (walk_ok ? 0x766c56u : 0x302c26u) : (walk_ok ? 0x26221bu : 0x12100du);
                     }
@@ -1835,7 +1866,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     if (color && x>=0 && x<cols && y>=0 && y<rows) fill(&p.game,l+12+(int)x*cell,t+36+(int)y*cell,cell,cell,color,255);
                 }
                 fill(&p.game,l+12+(cols/2)*cell,t+36+(rows/2)*cell,cell,cell,0x4080ffu,255);
-                snprintf(line,sizeof line,"(%" PRId64 ", %" PRId64 ") roofs=%u automap=%ux%u",tx,ty,p.retail_gfx.roofs.count,p.retail_gfx.automap.width,p.retail_gfx.automap.height);
+                snprintf(line,sizeof line,"(%" PRId64 ", %" PRId64 ") explored=%u roofs=%u automap=%ux%u",tx,ty,sim.shroud_explored_count,p.retail_gfx.roofs.count,p.retail_gfx.automap.width,p.retail_gfx.automap.height);
                 (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-20,line,0xffffffffu,1);
             } else if (p.modal==5) {
                 /* Double-beveled bronze ornamental portrait frame badge. */
