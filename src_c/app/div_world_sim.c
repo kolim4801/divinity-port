@@ -716,7 +716,12 @@ void div_world_sim_apply_enemy_damage(div_world_sim_t *s,div_story_runtime_t *st
              s->entities[farthest]=s->entities[--s->entity_count];
      }
  }
- add_entity(s,DIV_ENT_LOOT,"Loot Bag",loot_x,loot_y,0,0,0,0,0,0);div_world_sim_spawn_fx(s,DIV_FX_SPARK,loot_x,loot_y,0xffd860u,0.5f);if(story)div_story_runtime_on_enemy_killed(story,npc);}
+ add_entity(s,DIV_ENT_LOOT,"Loot Bag",loot_x,loot_y,0,0,0,0,0,0);
+ if(s->is_bd && s->current_map_or_act<=1u && !strcmp(e->name,"Imp Jailer")) {
+     div_world_sim_add_item(s,DIV_ITEM_KEY,"Cell Escape Key",1,0);
+     div_world_sim_add_popup(s,loot_x,loot_y-28,0xffe060u,"CELL KEY!");
+ }
+ div_world_sim_spawn_fx(s,DIV_FX_SPARK,loot_x,loot_y,0xffd860u,0.5f);if(story)div_story_runtime_on_enemy_killed(story,npc);}
 static bool walk(div_world_sim_t *s,div_world_scene_t *scene,double x,double y){for(uint32_t i=0;i<s->entity_count;i++){div_sim_entity_t *e=&s->entities[i];if(e->kind==DIV_ENT_DOOR&&!e->open&&dist(x,y,e->x,e->y)<28.0)return false;}return !scene||div_world_scene_is_walkable(scene,(int64_t)x,(int64_t)y,s->is_bd);}
 void div_world_sim_tick(div_world_sim_t *s,div_world_scene_t *scene,div_story_runtime_t *story,float dt,double dx,double dy,bool *foot,bool *hit){
  if(foot){*foot=false;}if(hit){*hit=false;}if(!s||!isfinite(dt)||dt<=0)return;

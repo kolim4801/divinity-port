@@ -1787,7 +1787,10 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 CHARACTER_LINE("Kills %u  Stat Points %d%s",sim.kills,sim.hero.stat_points,sim.hero.stat_points>0?" [1-4] alloc":"");
                 CHARACTER_LINE("Ruleset %u  Render %s",cfg->rules,p.hd2d?"HD-2D":"classic");
                 CHARACTER_LINE("Audio RMS %.4f",p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0);
-                if (bd) CHARACTER_LINE("Soul-Forge: %s",sim.dk_joined?"active":"inactive");
+                if (bd) {
+                    CHARACTER_LINE("Soul-Forge: %s  DK HP %d/%d  MP %d/%d",sim.dk_joined?"active":"inactive",sim.dk_hero.hp,sim.dk_hero.max_hp,sim.dk_hero.mp,sim.dk_hero.max_mp);
+                    if (sim.dk_joined) CHARACTER_LINE("DK ATK %d  DEF %d  Active: %s",sim.dk_hero.atk,sim.dk_hero.def,sim.party_active?"Death Knight":"Hero");
+                }
 #undef CHARACTER_LINE
             } else if (p.modal==4) {
                 int cell=4, cols=(w-24)/cell, rows=(h-64)/cell;

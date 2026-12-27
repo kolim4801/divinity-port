@@ -100,6 +100,20 @@ static void test_bd_doll_battlefield_soulforge(void)
     div_world_sim_respawn(&sim);
     CHECK(!sim.game_over && sim.hero.hp > 0 && sim.dk_hero.hp > 0);
     div_world_sim_free(&sim);
+
+    /* BD Act 1 Imp Jailer drops Cell Escape Key */
+    div_world_sim_init(&sim, true, false, 172 * 64.0, 586 * 64.0);
+    for (uint32_t i = 0; i < sim.entity_count; ++i) {
+        if (strcmp(sim.entities[i].name, "Imp Jailer") == 0) {
+            div_world_sim_apply_enemy_damage(&sim, NULL, &sim.entities[i], 999);
+            break;
+        }
+    }
+    bool has_cell_key = false;
+    for (uint32_t i = 0; i < sim.item_count; ++i)
+        if (sim.items[i].kind == DIV_ITEM_KEY && strcmp(sim.items[i].name, "Cell Escape Key") == 0) has_cell_key = true;
+    CHECK(has_cell_key);
+    div_world_sim_free(&sim);
 }
 
 static void test_traps_levers_and_v4_save(void)
