@@ -219,6 +219,7 @@ typedef struct {
 } div_text_entry_t;
 
 typedef struct {
+    uint32_t section_id;
     uint32_t count;
     div_text_entry_t *entries;
 } div_text_section_t;
@@ -231,6 +232,7 @@ typedef struct {
 
 div_status_t div_text_cmp_parse(const uint8_t *buf, size_t len, div_text_cmp_t *out_table);
 void div_text_cmp_free(div_text_cmp_t *table);
+/* section matches the stored on-disk section_id. */
 const char *div_text_cmp_lookup(const div_text_cmp_t *table, uint32_t section, uint32_t id);
 
 typedef struct {
