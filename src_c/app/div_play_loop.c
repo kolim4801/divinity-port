@@ -1061,6 +1061,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
     }
     case DIV_UI_ACT_INV_USE_OR_EQUIP:
         if (idx >= 0) {
+            p->retail_ui.selected_idx = (uint32_t)idx;
             if (sim->paused) { div_world_sim_queue_cmd(sim, DIV_CMD_USE_ITEM, (uint32_t)idx, 0, 0); set_toast(p, "PAUSED - COMMAND QUEUED"); }
             else sfx = div_world_sim_use_item(sim, (uint32_t)idx, msg, sizeof msg);
         }

@@ -659,12 +659,14 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
             draw_btn(fb, layout, l + 324, iy, w - 340, 20, line, it->equipped);
         }
         if (view->item_count > 0u) {
-            const div_retail_ui_item_t *tip = &view->items[0];
-            for (uint32_t i = 0; i < view->item_count; ++i)
-                if (view->items[i].equipped) { tip = &view->items[i]; break; }
-            snprintf(line, sizeof line, "GEAR: %s | PWR %d (+%u charm) | DUR %d/%d | WT %d | VAL %dg",
+            uint32_t tip_idx = ui->selected_idx < view->item_count ? ui->selected_idx : 0u;
+            const div_retail_ui_item_t *tip = &view->items[tip_idx];
+            uint32_t dur_col = (tip->max_durability > 0 && tip->durability < tip->max_durability / 3) ? 0xff6050ffu
+                             : (tip->max_durability > 0 && tip->durability < (tip->max_durability * 2) / 3) ? 0xffd060ffu
+                             : 0xd8c898ffu;
+            snprintf(line, sizeof line, "ITEM: %s | PWR %d (+%u charm) | DUR %d/%d | WT %d | VAL %dg",
                      tip->name, tip->power, (unsigned)tip->charm_bonus, tip->durability, tip->max_durability, tip->weight, tip->value);
-            (void)div_ui_draw_text(fb, layout, l + 16, t + h - 40, line, 0xd8c898ffu, 1);
+            (void)div_ui_draw_text(fb, layout, l + 16, t + h - 40, line, dur_col, 1);
         }
         if (view->book_count > 0u) {
             snprintf(line, sizeof line, "LORE BOOKS: %u loaded (active #%u)", view->book_count, view->active_book_id);
@@ -753,6 +755,8 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         }
         snprintf(line, sizeof line, "REPAIR ALL (%dg)", view->repair_all_cost);
         draw_btn(fb, layout, l + 16, t + h - 46, 190, 28, line, view->repair_all_cost > 0 && view->gold >= view->repair_all_cost);
+        snprintf(line, sizeof line, "BARTER: SELL %d%% / BUY %d%%", view->barter_sell_pct, view->barter_buy_pct);
+        (void)div_ui_draw_text(fb, layout, l + w - 220, t + h - 36, line, 0xc8b488ffu, 1);
         if (view->status_line[0])
             (void)div_ui_draw_text(fb, layout, l + 220, t + h - 36, view->status_line, 0xfff0a0ffu, 1);
     }
