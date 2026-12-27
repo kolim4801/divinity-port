@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef DIVINITY_FORMATS_H
 #define DIVINITY_FORMATS_H
 
@@ -226,6 +227,35 @@ typedef struct div_world_scene {
     struct div_world_scene_state *state;
 } div_world_scene_t;
 
+typedef enum {
+    DIV_OBJ_CLASS_PROP = 0,
+    DIV_OBJ_CLASS_CONTAINER = 1,
+    DIV_OBJ_CLASS_DOOR = 2,
+    DIV_OBJ_CLASS_PORTAL = 3,
+    DIV_OBJ_CLASS_BARREL = 4,
+    DIV_OBJ_CLASS_PICKUP = 5,
+    DIV_OBJ_CLASS_ACTOR_ANCHOR = 6
+} div_world_obj_class_t;
+
+typedef struct {
+    uint32_t instance_id, static_def_id, sprite_id;
+    int64_t world_x, world_y;
+    int32_t tile_x, tile_y, z;
+    uint32_t world_w0, world_w1;
+    uint32_t static_w0, static_w1;
+    uint32_t rec_w0, rec_w5, rec_w6;
+    uint8_t obj_class;
+} div_world_scene_object_record_t;
+
+typedef struct {
+    bool valid, is_bd;
+    uint32_t act_or_map;
+    uint32_t data000_size, items000_size, objects_count, mapflag_count;
+    int32_t shroud_tx, shroud_ty;
+    bool has_shroud_center;
+    char banner[96];
+} div_world_retail_save_info_t;
+
 typedef struct {
     int64_t world_x, world_y, foot_sort_y;
     uint32_t bank, sprite_id;
@@ -237,13 +267,24 @@ typedef struct {
  * save_dir may be NULL. Calls on the same scene must be serialized. */
 div_status_t div_world_scene_open(div_world_scene_t *scene, const char *data_dir,
                                    bool is_beyond_divinity, const char *save_dir);
+div_status_t div_world_scene_open_map(div_world_scene_t *scene, const char *data_dir,
+                                      bool is_bd, uint32_t map_or_act, const char *save_dir);
 void div_world_scene_close(div_world_scene_t *scene);
+uint32_t div_world_scene_current_map(const div_world_scene_t *scene);
+size_t div_world_scene_object_count(const div_world_scene_t *scene);
+size_t div_world_scene_collect_dynamic_objects(div_world_scene_t *scene,
+    int64_t center_wx, int64_t center_wy, int64_t radius_px, bool is_bd,
+    div_world_scene_object_record_t *out_objs, size_t max_objs);
+div_status_t div_world_retail_save_load(const char *save_dir, bool is_bd,
+                                        div_world_retail_save_info_t *out_info);
 /* Borrowed until eviction from the twelve-sector LRU or scene close. */
 const div_world_sector_t *div_world_scene_get_sector(div_world_scene_t *scene,
                                                       uint32_t sx, uint32_t sy);
 /* Borrowed until eviction or close. Banks 0, 1, 2, 3, 8 and 12 are supported. */
 const div_sprite_rgba_t *div_world_scene_sprite(div_world_scene_t *scene,
                                                  uint32_t bank_idx, uint32_t sprite_id);
+uint32_t div_world_scene_dd1_anim_sprite(div_world_scene_t *scene, uint32_t base_sprite_id,
+                                        uint8_t dir8, uint8_t anim_state, float anim_time);
 bool div_world_scene_find_densest_sector(div_world_scene_t *scene, uint32_t *out_sx,
                                          uint32_t *out_sy, uint32_t *out_obj_count);
 bool div_world_scene_find_shroud_center(div_world_scene_t *scene, int32_t *out_tx, int32_t *out_ty);
@@ -263,6 +304,8 @@ div_status_t div_world_scene_render_px(div_world_scene_t *scene, uint8_t *fb_rgb
 bool div_world_scene_is_walkable(div_world_scene_t *scene, int64_t world_x,
                                  int64_t world_y, bool is_bd);
 bool div_world_scene_is_indoor_tile(div_world_scene_t *scene, int64_t wx, int64_t wy);
+bool div_world_scene_has_los(div_world_scene_t *scene, int64_t x0, int64_t y0,
+                             int64_t x1, int64_t y1, bool is_bd);
 void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb,
                                         uint32_t w, uint32_t h, size_t stride,
                                         int64_t cam_x, int64_t cam_y, float roof_alpha);

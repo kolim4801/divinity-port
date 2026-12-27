@@ -1,10 +1,13 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "divinity/formats.h"
 
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #ifndef _WIN32
 #include <dirent.h>
 #endif
@@ -12,10 +15,27 @@
 #define PATH_CAP 4096
 #define SECTORS 1024u
 #define TILES 512u
+#define SHROUD_SIZE (1u + 513u * 1025u)
+#define OBJECT_ID_LIMIT (1u << 20)
+#define MAX_WORLD_SIZE (256ULL * 1024ULL * 1024ULL)
+#define MAX_SHROUD_SIZE (4ULL * 1024ULL * 1024ULL)
+#define MAX_OBJECTS_SIZE ((uint64_t)OBJECT_ID_LIMIT * sizeof(world_object_disk_t))
+#define MAX_META_SIZE (16ULL * 1024ULL * 1024ULL)
+enum { WORLD_WIDTH = 512 * 64, WORLD_HEIGHT = 1024 * 64 };
+enum { STATIC_GROUND_LAYER = 0x01000000u, WORLD_OBJECT_HIDDEN = 0x20000000u };
+enum layer_kind { LAYER_WORLD, LAYER_SHROUD, LAYER_OBJECTS };
+
+/* Seven little-endian words, decoded independently of host layout. */
+typedef struct { uint8_t words[7][4]; } world_object_disk_t;
 
 struct div_world_scene_state {
     uint8_t *world;
     uint8_t *shroud;
+    uint8_t *objects_raw, *objects_seen;
+    size_t objects_len, objects_count;
+    bool has_objects_layer;
+    uint32_t current_map_or_act;
+    bool is_bd;
     size_t world_len;
     size_t row_offset[1024], row_size[1024];
     div_cpacked_bank_t banks[6];
@@ -31,6 +51,54 @@ struct div_world_scene_state {
 static uint16_t u16(const uint8_t *p) { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
 static uint32_t u32(const uint8_t *p) { return (uint32_t)u16(p) | (uint32_t)u16(p + 2) << 16; }
 static int16_t i16(const uint8_t *p) { uint16_t v = u16(p); return v <= INT16_MAX ? (int16_t)v : (int16_t)((int32_t)v - 65536); }
+
+static bool valid_world_buffer(const uint8_t *buf, size_t len, struct div_world_scene_state *s)
+{
+    enum { MIN_ROW_SIZE = 512 * 2 + 16 };
+    size_t row_off[1024] = {0}, row_sz[1024] = {0}, sorted[1024];
+    if (len < 4096u) return false;
+    size_t nrows = 0;
+    for (size_t i = 0; i < 1024u; ++i) {
+        size_t offset = u32(buf + i * 4u);
+        if (!offset) continue;
+        if (len < 4096u + MIN_ROW_SIZE || offset < 4096u ||
+            offset > len - MIN_ROW_SIZE) return false;
+        row_off[i] = offset;
+        size_t j = nrows++;
+        while (j && sorted[j - 1] > offset) { sorted[j] = sorted[j - 1]; --j; }
+        sorted[j] = offset;
+    }
+    if (!nrows) {
+        /* All-zero row table represents a valid empty map; non-zero junk fails row/tile checks. */
+        if (s) {
+            memset(s->row_offset, 0, sizeof s->row_offset);
+            memset(s->row_size, 0, sizeof s->row_size);
+        }
+        return true;
+    }
+    for (size_t i = 1; i < nrows; ++i)
+        if (sorted[i] != sorted[i - 1] && sorted[i] - sorted[i - 1] < MIN_ROW_SIZE) return false;
+    for (size_t y = 0; y < 1024u; ++y) {
+        size_t base = row_off[y];
+        if (!base) continue;
+        size_t i = 0;
+        while (i < nrows && sorted[i] <= base) ++i;
+        size_t rsz = (i < nrows ? sorted[i] : len) - base;
+        row_sz[y] = rsz;
+        if (rsz < 1024u) return false;
+        for (size_t x = 0; x < 512u; ++x) {
+            size_t rel = u16(buf + base + x * 2u);
+            if (rel > rsz - 1024u || rsz - 1024u - rel < 16u) return false;
+            size_t pos = base + 1024u + rel;
+            if ((size_t)buf[pos + 6u] > (base + rsz - (pos + 16u)) / 8u) return false;
+        }
+    }
+    if (s) {
+        memcpy(s->row_offset, row_off, sizeof row_off);
+        memcpy(s->row_size, row_sz, sizeof row_sz);
+    }
+    return true;
+}
 
 /* Resolve each component separately, preserving the spelling on disk. */
 static bool resolve(char out[PATH_CAP], const char *root, const char *rel)
@@ -72,13 +140,14 @@ static bool resolve(char out[PATH_CAP], const char *root, const char *rel)
     return true;
 }
 
-static bool read_file(const char *path, uint8_t **out, size_t *len)
+static bool read_file(const char *path, uint8_t **out, size_t *len, uint64_t max_bytes)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
     long size = ftell(f);
-    if (size < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
+    if (size < 0 || (uint64_t)size > max_bytes || (uintmax_t)size > SIZE_MAX ||
+        fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
     uint8_t *p = malloc(size ? (size_t)size : 1u);
     if (!p) { fclose(f); return false; }
     bool ok = fread(p, 1, (size_t)size, f) == (size_t)size;
@@ -93,60 +162,176 @@ void div_world_scene_close(div_world_scene_t *scene)
     struct div_world_scene_state *s = scene->state;
     for (size_t i = 0; i < 12; ++i) free(s->sectors[i].obj_pool);
     for (size_t i = 0; i < 6; ++i) div_cpacked_bank_close(&s->banks[i]);
+    free(s->objects_seen); free(s->objects_raw);
     free(s->st_w0); free(s->st_w1); free(s->shroud); free(s->world); free(s); scene->state = NULL;
 }
 
-static bool load_shroud(struct div_world_scene_state *s, const char *root, const char *rel)
+static bool layer_file_size(const char *dir, const char *name, char path[PATH_CAP], uint64_t *size)
+{
+    if (!resolve(path, dir, name)) return false;
+#ifndef _WIN32
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+#else
+    struct _stat64 st;
+    if (_stat64(path, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG || st.st_size < 0) return false;
+#endif
+    *size = (uint64_t)st.st_size;
+    return true;
+}
+
+static bool layer_size_valid(enum layer_kind kind, uint64_t size)
+{
+    switch (kind) {
+    case LAYER_WORLD: return size >= 4096u && size <= MAX_WORLD_SIZE;
+    case LAYER_SHROUD: return size >= SHROUD_SIZE && size <= MAX_SHROUD_SIZE;
+    case LAYER_OBJECTS: return size <= MAX_OBJECTS_SIZE && size % sizeof(world_object_disk_t) == 0u;
+    }
+    return false;
+}
+
+static uint64_t layer_max_size(enum layer_kind kind)
+{
+    switch (kind) {
+    case LAYER_WORLD: return MAX_WORLD_SIZE;
+    case LAYER_SHROUD: return MAX_SHROUD_SIZE;
+    case LAYER_OBJECTS: return MAX_OBJECTS_SIZE;
+    }
+    return 0;
+}
+
+static bool read_layer(const char *root, const char *rel, struct div_world_scene_state *world,
+                       uint8_t **out, size_t *len, enum layer_kind kind)
 {
     char path[PATH_CAP];
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (!resolve(path, root, rel) || !read_file(path, &data, &len)) return false;
-    if (len < 525826u || data[0] != 1u) { free(data); return false; }
-    s->shroud = data;
+    uint64_t size;
+    if (!layer_file_size(root, rel, path, &size) || !layer_size_valid(kind, size) ||
+        !read_file(path, out, len, layer_max_size(kind))) return false;
+    if (!layer_size_valid(kind, *len) ||
+        (kind == LAYER_WORLD && !valid_world_buffer(*out, *len, world)) ||
+        (kind == LAYER_SHROUD && (*out)[0] != 1u)) {
+        free(*out);
+        *out = NULL;
+        *len = 0;
+        return false;
+    }
     return true;
+}
+
+static bool try_layer(const char *root, const char *dir, const char *file,
+                      struct div_world_scene_state *world, uint8_t **out,
+                      size_t *len, enum layer_kind kind)
+{
+    char rel[128];
+    int n = snprintf(rel, sizeof(rel), "%s%s%s", dir, *dir ? "/" : "", file);
+    if (n < 0 || (size_t)n >= sizeof(rel) ||
+        !read_layer(root, rel, world, out, len, kind)) return false;
+    return true;
+}
+
+static bool load_world_layer(struct div_world_scene_state *s, const char *data_dir,
+                             const char *save_dir, char out_root[PATH_CAP], char out_dir[128],
+                             bool *out_world_from_save, bool *out_save_world_rejected)
+{
+    char file[32], dirs[5][128];
+    const char *roots[5];
+    size_t count = 0, save_count;
+    *out_world_from_save = false;
+    *out_save_world_rejected = false;
+    (void)snprintf(file, sizeof(file), "world.x%u", s->is_bd ? 0u : (unsigned)s->current_map_or_act);
+    if (save_dir && *save_dir) {
+        if (s->is_bd) {
+            roots[count] = save_dir;
+            (void)snprintf(dirs[count++], sizeof(dirs[0]), "Act%u", (unsigned)s->current_map_or_act);
+            roots[count] = save_dir;
+            (void)snprintf(dirs[count++], sizeof(dirs[0]), "Act%u/Dynamic", (unsigned)s->current_map_or_act);
+        }
+        if (!s->is_bd || s->current_map_or_act == 1u) {
+            roots[count] = save_dir;
+            dirs[count++][0] = '\0';
+        }
+    }
+    save_count = count;
+    if (s->is_bd) {
+        roots[count] = data_dir;
+        (void)snprintf(dirs[count++], sizeof(dirs[0]), "savegames/BD_ACT%u_START", (unsigned)s->current_map_or_act);
+        roots[count] = data_dir;
+        (void)snprintf(dirs[count++], sizeof(dirs[0]), "Acts/Act%u/Dynamic", (unsigned)s->current_map_or_act);
+    } else {
+        roots[count] = data_dir;
+        (void)snprintf(dirs[count++], sizeof(dirs[0]), "main/startup");
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (try_layer(roots[i], dirs[i], file, s, &s->world, &s->world_len, LAYER_WORLD)) {
+            size_t dlen = strlen(dirs[i]);
+            if (dlen >= 128u || strlen(roots[i]) >= PATH_CAP) return false;
+            memcpy(out_root, roots[i], strlen(roots[i]) + 1u);
+            memcpy(out_dir, dirs[i], dlen + 1u);
+            *out_world_from_save = i < save_count;
+            return true;
+        }
+        if (i < save_count) {
+            char rel[128], path[PATH_CAP];
+            int n = snprintf(rel, sizeof(rel), "%s%s%s", dirs[i], *dirs[i] ? "/" : "", file);
+            if (n >= 0 && (size_t)n < sizeof(rel) && resolve(path, roots[i], rel))
+                *out_save_world_rejected = true;
+        }
+    }
+    return false;
 }
 
 div_status_t div_world_scene_open(div_world_scene_t *scene, const char *data_dir,
                                    bool is_bd, const char *save_dir)
 {
+    return div_world_scene_open_map(scene, data_dir, is_bd, 0, save_dir);
+}
+
+div_status_t div_world_scene_open_map(div_world_scene_t *scene, const char *data_dir,
+                                      bool is_bd, uint32_t map_or_act, const char *save_dir)
+{
     if (!scene) return DIV_ERR_INVALID;
     scene->state = NULL;
-    if (!data_dir || !*data_dir) return DIV_ERR_INVALID;
+    if (!data_dir || !*data_dir || map_or_act > (is_bd ? 5u : 4u)) return DIV_ERR_INVALID;
     struct div_world_scene_state *s = calloc(1, sizeof(*s));
     if (!s) return DIV_ERR_INTERNAL;
     scene->state = s;
     char path[PATH_CAP], idx[PATH_CAP], blob[PATH_CAP], rel[128];
-    bool loaded = false;
-    if (is_bd && save_dir && *save_dir && resolve(path, save_dir, "world.x0"))
-        loaded = read_file(path, &s->world, &s->world_len);
-    const char *worlds[] = { "main/startup/world.x0", "savegames/BD_ACT1_START/world.x0", "Acts/Act1/Dynamic/world.x0" };
-    for (size_t i = is_bd ? 1u : 0u; !loaded && i < (is_bd ? 3u : 1u); ++i)
-        if (resolve(path, data_dir, worlds[i])) loaded = read_file(path, &s->world, &s->world_len);
-    if (!loaded) { div_world_scene_close(scene); return DIV_ERR_INVALID; }
-    if (is_bd) {
-        bool shroud_loaded = save_dir && *save_dir && load_shroud(s, save_dir, "shroud.x0");
-        if (!shroud_loaded) shroud_loaded = load_shroud(s, data_dir, "savegames/BD_ACT1_START/shroud.x0");
-        if (!shroud_loaded) (void)load_shroud(s, data_dir, "Acts/Act1/Dynamic/shroud.x0");
+    char world_root[PATH_CAP], world_dir[128];
+    char file[32];
+    bool world_from_save, save_world_rejected;
+    s->is_bd = is_bd;
+    s->current_map_or_act = is_bd && !map_or_act ? 1u : map_or_act;
+    /* Objects always match the winning world dir. Shroud matches the winning world dir (no stock shroud on saved worlds), except exploration-only saves with no save world file may supply shroud over the startup world. */
+    if (!load_world_layer(s, data_dir, save_dir, world_root, world_dir,
+                          &world_from_save, &save_world_rejected)) {
+        div_world_scene_close(scene);
+        return DIV_ERR_INVALID;
     }
-    if (s->world_len < 4096u) { div_world_scene_close(scene); return DIV_ERR_INVALID; }
-    size_t sorted[1024], nrows = 0;
-    for (size_t y = 0; y < 1024; ++y) {
-        size_t off = u32(s->world + y * 4u);
-        if (off && (off < 4096u || off > s->world_len)) {
-            div_world_scene_close(scene); return DIV_ERR_INVALID;
+    size_t shroud_len;
+    (void)snprintf(file, sizeof(file), "shroud.x%u", s->is_bd ? 0u : (unsigned)s->current_map_or_act);
+    if (!world_from_save && !save_world_rejected && save_dir && *save_dir) {
+        if (s->is_bd) {
+            (void)snprintf(rel, sizeof(rel), "Act%u", (unsigned)s->current_map_or_act);
+            (void)try_layer(save_dir, rel, file, NULL, &s->shroud, &shroud_len, LAYER_SHROUD);
+            if (!s->shroud) {
+                (void)snprintf(rel, sizeof(rel), "Act%u/Dynamic", (unsigned)s->current_map_or_act);
+                (void)try_layer(save_dir, rel, file, NULL, &s->shroud, &shroud_len, LAYER_SHROUD);
+            }
         }
-        s->row_offset[y] = off;
-        if (off) {
-            size_t i = nrows++;
-            while (i && sorted[i - 1] > off) { sorted[i] = sorted[i - 1]; --i; }
-            sorted[i] = off;
-        }
+        if (!s->shroud && (!s->is_bd || s->current_map_or_act == 1u))
+            (void)try_layer(save_dir, "", file, NULL, &s->shroud, &shroud_len, LAYER_SHROUD);
     }
-    for (size_t y = 0; y < 1024; ++y) if (s->row_offset[y]) {
-        size_t i = 0;
-        while (i < nrows && sorted[i] <= s->row_offset[y]) ++i;
-        s->row_size[y] = (i < nrows ? sorted[i] : s->world_len) - s->row_offset[y];
+    if (!s->shroud)
+        (void)try_layer(world_root, world_dir, file, NULL, &s->shroud, &shroud_len, LAYER_SHROUD);
+    (void)snprintf(file, sizeof(file), "objects.x%u", s->is_bd ? 0u : (unsigned)s->current_map_or_act);
+    if (try_layer(world_root, world_dir, file, NULL, &s->objects_raw, &s->objects_len, LAYER_OBJECTS)) {
+        s->has_objects_layer = true;
+        s->objects_count = s->objects_len / sizeof(world_object_disk_t);
+        size_t ids = s->objects_count < OBJECT_ID_LIMIT ? s->objects_count : OBJECT_ID_LIMIT;
+        if (ids) {
+            s->objects_seen = malloc((ids + 7u) / 8u);
+            if (!s->objects_seen) { div_world_scene_close(scene); return DIV_ERR_INTERNAL; }
+        }
     }
     static const unsigned ids[] = {0, 1, 2, 3, 8, 12};
     static const size_t limits[] = {16u << 20, 16u << 20, 8u << 20, 4u << 20, 4u << 20, 4u << 20};
@@ -159,22 +344,34 @@ div_status_t div_world_scene_open(div_world_scene_t *scene, const char *data_dir
         if (status != DIV_OK) { div_world_scene_close(scene); return status; }
         s->bank_loaded[i] = true;
     }
-uint8_t *defs = NULL; size_t defs_len = 0;
-if (resolve(path, data_dir, "static/objects.000") && read_file(path, &defs, &defs_len)) {
-    s->obj_def_count = defs_len / 148u;
-    if (s->obj_def_count) {
-        s->st_w0 = calloc(s->obj_def_count, sizeof(*s->st_w0));
-        s->st_w1 = calloc(s->obj_def_count, sizeof(*s->st_w1));
-        if (!s->st_w0 || !s->st_w1) { free(defs); div_world_scene_close(scene); return DIV_ERR_INTERNAL; }
-        for (size_t i = 0; i < s->obj_def_count; ++i) {
-            s->st_w0[i] = u32(defs + i * 148u);
-            s->st_w1[i] = u32(defs + i * 148u + 4u);
+    uint8_t *defs = NULL;
+    size_t defs_len = 0;
+    uint64_t defs_sz;
+    if (layer_file_size(data_dir, "static/objects.000", path, &defs_sz) &&
+        defs_sz <= MAX_META_SIZE && read_file(path, &defs, &defs_len, MAX_META_SIZE)) {
+        s->obj_def_count = defs_len / 148u;
+        if (s->obj_def_count) {
+            s->st_w0 = calloc(s->obj_def_count, sizeof(*s->st_w0));
+            s->st_w1 = calloc(s->obj_def_count, sizeof(*s->st_w1));
+            if (!s->st_w0 || !s->st_w1) { free(defs); div_world_scene_close(scene); return DIV_ERR_INTERNAL; }
+            for (size_t i = 0; i < s->obj_def_count; ++i) {
+                s->st_w0[i] = u32(defs + i * 148u);
+                s->st_w1[i] = u32(defs + i * 148u + 4u);
+            }
         }
+        free(defs);
     }
-    free(defs);
+    return DIV_OK;
 }
-return DIV_OK;
 
+uint32_t div_world_scene_current_map(const div_world_scene_t *scene)
+{
+    return scene && scene->state ? scene->state->current_map_or_act : 0;
+}
+
+size_t div_world_scene_object_count(const div_world_scene_t *scene)
+{
+    return scene && scene->state ? scene->state->objects_count : 0;
 }
 
 /* An absent row contributes empty tiles; malformed present records are rejected. */
@@ -248,12 +445,154 @@ const div_world_sector_t *div_world_scene_get_sector(div_world_scene_t *scene, u
     sector->loaded = true; s->ages[slot] = ++s->clock; return sector;
 }
 
+static bool sector_range(int64_t center, int64_t radius, int64_t span,
+                         uint32_t *first, uint32_t *last)
+{
+    int64_t low = center < INT64_MIN + radius ? INT64_MIN : center - radius;
+    int64_t high = center > INT64_MAX - radius ? INT64_MAX : center + radius;
+    if (high < 0 || low >= span * 32) return false;
+    *first = low < 0 ? 0u : (uint32_t)(low / span);
+    *last = high >= span * 32 ? 31u : (uint32_t)(high / span);
+    return true;
+}
+
+static bool classify_dynamic_object(div_world_scene_object_record_t *obj)
+{
+    uint32_t flags = obj->static_w0;
+    if (flags & 0x00000002u) obj->obj_class = DIV_OBJ_CLASS_DOOR;
+    else if (flags & 0x00000004u) obj->obj_class = DIV_OBJ_CLASS_CONTAINER;
+    else if (flags & 0x00000010u) obj->obj_class = DIV_OBJ_CLASS_PORTAL;
+    else if (flags & 0x00000040u) obj->obj_class = DIV_OBJ_CLASS_BARREL;
+    else if (flags & 0x00000200u) obj->obj_class = DIV_OBJ_CLASS_PICKUP;
+    else if (flags & 0x00000800u) obj->obj_class = DIV_OBJ_CLASS_PROP;
+    else if ((flags & 0x00000001u) && obj->rec_w0 && obj->rec_w0 != UINT32_MAX)
+        obj->obj_class = DIV_OBJ_CLASS_ACTOR_ANCHOR;
+    else return false;
+    return true;
+}
+
+typedef struct { uint64_t hi, lo; } u128_t;
+
+static u128_t mul_u64(uint64_t a, uint64_t b)
+{
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p0 = a0 * b0, p1 = a0 * b1, p2 = a1 * b0, p3 = a1 * b1;
+    uint64_t middle = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    return (u128_t){p3 + (p1 >> 32) + (p2 >> 32) + (middle >> 32),
+                    (middle << 32) | (uint32_t)p0};
+}
+
+static bool dist_sq_gt(uint64_t dx, uint64_t dy, uint64_t r)
+{
+    u128_t x2 = mul_u64(dx, dx), y2 = mul_u64(dy, dy), r2 = mul_u64(r, r);
+    uint64_t lo = x2.lo + y2.lo;
+    uint64_t carry = lo < x2.lo;
+    if (x2.hi > UINT64_MAX - y2.hi ||
+        (x2.hi + y2.hi == UINT64_MAX && carry)) return true;
+    uint64_t hi = x2.hi + y2.hi + carry;
+    return hi > r2.hi || (hi == r2.hi && lo > r2.lo);
+}
+
+size_t div_world_scene_collect_dynamic_objects(div_world_scene_t *scene,
+    int64_t center_wx, int64_t center_wy, int64_t radius_px, bool is_bd,
+    div_world_scene_object_record_t *out_objs, size_t max_objs)
+{
+    (void)is_bd;
+    if (!scene || !scene->state || radius_px < 0 || !out_objs || !max_objs) return 0;
+    uint32_t sx0, sx1, sy0, sy1;
+    if (!sector_range(center_wx, radius_px, WORLD_WIDTH / 32, &sx0, &sx1) ||
+        !sector_range(center_wy, radius_px, WORLD_HEIGHT / 32, &sy0, &sy1)) return 0;
+
+    struct div_world_scene_state *s = scene->state;
+    if (s->has_objects_layer && s->objects_count == 0) return 0;
+    size_t ids = OBJECT_ID_LIMIT;
+    if (s->objects_raw && s->objects_count < ids) ids = s->objects_count;
+    if (!ids || !s->obj_def_count) return 0;
+    size_t seen_bytes = (ids + 7u) / 8u;
+    if (!s->objects_seen) s->objects_seen = malloc(seen_bytes);
+    if (!s->objects_seen) return 0;
+    memset(s->objects_seen, 0, seen_bytes);
+
+    size_t count = 0;
+    for (uint32_t sy = sy0; sy <= sy1; ++sy) for (uint32_t sx = sx0; sx <= sx1; ++sx) {
+        const div_world_sector_t *sector = div_world_scene_get_sector(scene, sx, sy);
+        if (!sector) continue;
+        for (size_t i = 0; i < TILES; ++i) {
+            const div_world_tile_t *tile = &sector->tiles[i];
+            for (size_t j = 0; j < tile->obj_count; ++j) {
+                const div_world_obj_ref_t *ref = &tile->objs[j];
+                uint32_t id = ref->instance_id;
+                if ((ref->w1 & WORLD_OBJECT_HIDDEN) || id >= ids) continue;
+                uint8_t mask = (uint8_t)(1u << (id % 8u));
+                if (s->objects_seen[id / 8u] & mask) continue;
+
+                div_world_scene_object_record_t obj = {
+                    .instance_id = id, .static_def_id = ref->sprite_id, .sprite_id = ref->sprite_id,
+                    .world_x = (int64_t)ref->tile_x * 64 + ref->local_dx,
+                    .world_y = (int64_t)ref->tile_y * 64 + ref->local_dy,
+                    .tile_x = ref->tile_x, .tile_y = ref->tile_y, .z = ref->z,
+                    .world_w0 = ref->w0, .world_w1 = ref->w1,
+                };
+                uint64_t dx = obj.world_x >= center_wx ? (uint64_t)obj.world_x - (uint64_t)center_wx
+                                                       : (uint64_t)center_wx - (uint64_t)obj.world_x;
+                uint64_t dy = obj.world_y >= center_wy ? (uint64_t)obj.world_y - (uint64_t)center_wy
+                                                       : (uint64_t)center_wy - (uint64_t)obj.world_y;
+                uint64_t radius = (uint64_t)radius_px;
+                if (dx > radius || dy > radius || dist_sq_gt(dx, dy, radius)) continue;
+                if (s->objects_raw) {
+                    const uint8_t *r = s->objects_raw + id * sizeof(world_object_disk_t);
+                    obj.rec_w0 = u32(r);
+                    obj.rec_w5 = u32(r + 20);
+                    obj.rec_w6 = u32(r + 24);
+                    obj.static_def_id = obj.rec_w6 >> 16;
+                }
+                if (obj.static_def_id >= s->obj_def_count) continue;
+                obj.static_w0 = s->st_w0[obj.static_def_id];
+                obj.static_w1 = s->st_w1[obj.static_def_id];
+                if (!classify_dynamic_object(&obj)) continue;
+                if (obj.obj_class == DIV_OBJ_CLASS_PROP || obj.obj_class == DIV_OBJ_CLASS_ACTOR_ANCHOR) continue;
+                s->objects_seen[id / 8u] |= mask;
+                out_objs[count++] = obj;
+                if (count == max_objs) return count;
+            }
+        }
+    }
+    return count;
+}
+
 const div_sprite_rgba_t *div_world_scene_sprite(div_world_scene_t *scene, uint32_t bank, uint32_t id)
 {
     if (!scene || !scene->state) return NULL;
     static const uint32_t ids[] = {0, 1, 2, 3, 8, 12};
     for (size_t i = 0; i < 6; ++i) if (ids[i] == bank && scene->state->bank_loaded[i]) return div_cpacked_bank_get(&scene->state->banks[i], id);
     return NULL;
+}
+
+uint32_t div_world_scene_dd1_anim_sprite(div_world_scene_t *scene, uint32_t base_sprite_id,
+                                        uint8_t dir8, uint8_t anim_state, float anim_time)
+{
+    dir8 &= 7u;
+    double time = isfinite(anim_time) && anim_time > 0.0f ? anim_time : 0.0;
+    uint32_t offset = dir8 * 5u;
+    if (anim_state == 1u || anim_state == 2u) {
+        double frames = time * (anim_state == 1u ? 8.0 : 10.0);
+        offset += (uint32_t)fmod(frames, 5.0);
+    } else if (anim_state == 3u) {
+        double frames = time * 10.0;
+        offset = 40u + (frames >= 2.0 ? 2u : (uint32_t)frames);
+    }
+    if (base_sprite_id <= UINT32_MAX - offset) {
+        uint32_t candidate = base_sprite_id + offset;
+        const div_sprite_rgba_t *sprite = div_world_scene_sprite(scene, 1, candidate);
+        if (sprite && sprite->width && sprite->height) return candidate;
+    }
+    if (base_sprite_id <= UINT32_MAX - dir8) {
+        uint32_t candidate = base_sprite_id + dir8;
+        const div_sprite_rgba_t *sprite = div_world_scene_sprite(scene, 1, candidate);
+        if (sprite && sprite->width && sprite->height) return candidate;
+    }
+    return base_sprite_id;
 }
 
 bool div_world_scene_find_densest_sector(div_world_scene_t *scene, uint32_t *sx, uint32_t *sy, uint32_t *count)
@@ -270,10 +609,9 @@ bool div_world_scene_find_densest_sector(div_world_scene_t *scene, uint32_t *sx,
     *sx = s->dense_x; *sy = s->dense_y; *count = s->dense_count; return true;
 }
 
-bool div_world_scene_find_shroud_center(div_world_scene_t *scene, int32_t *out_tx, int32_t *out_ty)
+static bool shroud_center(const uint8_t *shroud, int32_t *out_tx, int32_t *out_ty)
 {
-    if (!scene || !scene->state || !scene->state->shroud || !out_tx || !out_ty) return false;
-    const uint8_t *shroud = scene->state->shroud + 1;
+    ++shroud;
     uint64_t sum_x = 0, sum_y = 0, count = 0;
     for (uint32_t y = 0; y <= 1024; ++y) for (uint32_t x = 0; x <= 512; ++x) {
         if ((shroud[y * 513u + x] & 0x0fu) >= 15u) continue;
@@ -283,6 +621,132 @@ bool div_world_scene_find_shroud_center(div_world_scene_t *scene, int32_t *out_t
     *out_tx = (int32_t)(sum_x / count);
     *out_ty = (int32_t)(sum_y / count);
     return true;
+}
+
+bool div_world_scene_find_shroud_center(div_world_scene_t *scene, int32_t *out_tx, int32_t *out_ty)
+{
+    if (!scene || !scene->state || !scene->state->shroud || !out_tx || !out_ty) return false;
+    return shroud_center(scene->state->shroud, out_tx, out_ty);
+}
+
+static bool find_save_layer(const char *save_dir, bool is_bd, uint32_t act_or_map,
+                            const char *layer, enum layer_kind kind, char path[PATH_CAP], uint64_t *size,
+                            unsigned *match_idx, const unsigned *only_idx)
+{
+    char file[32], name[128];
+    (void)snprintf(file, sizeof file, "%s.x%u", layer, is_bd ? 0u : (unsigned)act_or_map);
+    unsigned candidates = is_bd ? (act_or_map == 1u ? 3u : 2u) : 1u;
+    for (unsigned i = 0; i < candidates; ++i) {
+        if (only_idx && i != *only_idx) continue;
+        if (is_bd && i == 0u)
+            (void)snprintf(name, sizeof name, "Act%u/%s", (unsigned)act_or_map, file);
+        else if (is_bd && i == 1u)
+            (void)snprintf(name, sizeof name, "Act%u/Dynamic/%s", (unsigned)act_or_map, file);
+        else
+            (void)snprintf(name, sizeof name, "%s", file);
+        uint64_t sz;
+        if (!layer_file_size(save_dir, name, path, &sz) || !layer_size_valid(kind, sz)) continue;
+        if (kind == LAYER_WORLD) {
+            uint8_t *tmp;
+            size_t tmp_len;
+            if (!read_file(path, &tmp, &tmp_len, MAX_WORLD_SIZE)) continue;
+            bool valid = valid_world_buffer(tmp, tmp_len, NULL);
+            free(tmp);
+            if (!valid) continue;
+            sz = tmp_len;
+        } else if (kind == LAYER_SHROUD) {
+            FILE *f = fopen(path, "rb");
+            if (!f) continue;
+            int ch = fgetc(f);
+            fclose(f);
+            if (ch != 1) continue;
+        }
+        *size = sz;
+        if (match_idx) *match_idx = i;
+        return true;
+    }
+    return false;
+}
+
+static uint32_t save_info_count(uint64_t value)
+{
+    return value > UINT32_MAX ? UINT32_MAX : (uint32_t)value;
+}
+
+div_status_t div_world_retail_save_load(const char *save_dir, bool is_bd,
+                                        div_world_retail_save_info_t *out_info)
+{
+    if (!out_info) return DIV_ERR_INVALID;
+    *out_info = (div_world_retail_save_info_t){.is_bd = is_bd, .act_or_map = is_bd ? 1u : 0u};
+    if (!save_dir || !*save_dir) { memset(out_info, 0, sizeof *out_info); return DIV_ERR_INVALID; }
+
+    char path[PATH_CAP];
+    uint64_t size;
+    bool has_data000 = layer_file_size(save_dir, "data.000", path, &size);
+    if (has_data000) {
+        out_info->data000_size = save_info_count(size);
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            int ch = EOF;
+            size_t scanned = 0;
+            while (scanned < 4096u && (ch = fgetc(f)) != EOF) {
+                ++scanned;
+                if (ch >= 0x20 && ch <= 0x7e) break;
+            }
+            for (size_t i = 0; i < sizeof(out_info->banner) - 1u && ch >= 0x20 && ch <= 0x7e; ++i) {
+                out_info->banner[i] = (char)ch;
+                ch = scanned < 4096u ? fgetc(f) : EOF;
+                ++scanned;
+            }
+            fclose(f);
+        }
+    }
+    uint64_t world_len = 0;
+    unsigned world_cand = 0;
+    bool has_world = false;
+    for (unsigned map = is_bd ? 1u : 0u; map <= (is_bd ? 5u : 4u); ++map) {
+        if (find_save_layer(save_dir, is_bd, map, "world", LAYER_WORLD, path, &world_len,
+                            &world_cand, NULL)) {
+            out_info->act_or_map = map;
+            has_world = true;
+            break;
+        }
+    }
+    if (!has_world) {
+        memset(out_info, 0, sizeof *out_info);
+        return DIV_ERR_INVALID;
+    }
+    out_info->valid = true;
+
+    if (layer_file_size(save_dir, "items.000", path, &size))
+        out_info->items000_size = save_info_count(size);
+    /* Contract: report objects and shroud only from the selected valid save world's directory. */
+    if (find_save_layer(save_dir, is_bd, out_info->act_or_map, "objects", LAYER_OBJECTS, path, &size,
+                        NULL, &world_cand))
+        out_info->objects_count = save_info_count(size / sizeof(world_object_disk_t));
+    uint8_t *buf;
+    size_t len;
+    if (layer_file_size(save_dir, "mapflags.000", path, &size) && size <= MAX_META_SIZE &&
+        read_file(path, &buf, &len, MAX_META_SIZE)) {
+        div_mapflag_list_t flags;
+        if (div_mapflags_parse(buf, len, &flags) == DIV_OK) {
+            out_info->mapflag_count = flags.count;
+            div_mapflags_free(&flags);
+        }
+        free(buf);
+    }
+    if (find_save_layer(save_dir, is_bd, out_info->act_or_map, "shroud", LAYER_SHROUD, path, &size,
+                        NULL, &world_cand)) {
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            buf = malloc(SHROUD_SIZE);
+            if (buf && fread(buf, 1, SHROUD_SIZE, f) == SHROUD_SIZE && buf[0] == 1u)
+                out_info->has_shroud_center = shroud_center(buf, &out_info->shroud_tx, &out_info->shroud_ty);
+            free(buf);
+            fclose(f);
+        }
+    }
+    return DIV_OK;
 }
 
 bool div_world_scene_is_marker_object(div_world_scene_t *scene, uint32_t id)
@@ -684,6 +1148,57 @@ void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb, 
     }
 }
 
+static bool ground_walkable(int16_t g0, uint8_t flags1, bool is_bd)
+{
+    return g0 >= 0 && !(is_bd && g0 == 274) && (flags1 & 0x50u) == 0;
+}
+
+bool div_world_scene_has_los(div_world_scene_t *scene, int64_t x0, int64_t y0,
+                             int64_t x1, int64_t y1, bool is_bd)
+{
+    if (!scene || !scene->state || x0 < 0 || x0 >= WORLD_WIDTH || y0 < 0 || y0 >= WORLD_HEIGHT ||
+        x1 < 0 || x1 >= WORLD_WIDTH || y1 < 0 || y1 >= WORLD_HEIGHT) return false;
+    if (x0 > x1 || (x0 == x1 && y0 > y1)) {
+        int64_t tmp = x0; x0 = x1; x1 = tmp;
+        tmp = y0; y0 = y1; y1 = tmp;
+    }
+    int32_t tx = (int32_t)(x0 / 64), ty = (int32_t)(y0 / 64);
+    int32_t end_tx = (int32_t)(x1 / 64), end_ty = (int32_t)(y1 / 64);
+    const struct div_world_scene_state *s = scene->state;
+    size_t start_pos = 0, end_pos = 0;
+    if (!tile_pos(s, (uint32_t)tx, (uint32_t)ty, &start_pos) || !start_pos ||
+        !ground_walkable(i16(s->world + start_pos), s->world[start_pos + 7u], is_bd) ||
+        !tile_pos(s, (uint32_t)end_tx, (uint32_t)end_ty, &end_pos) || !end_pos ||
+        !ground_walkable(i16(s->world + end_pos), s->world[end_pos + 7u], is_bd))
+        return false;
+    if (tx == end_tx && ty == end_ty) return true;
+    int64_t adx = x1 - x0, ady = llabs(y1 - y0);
+    int32_t sy = y1 >= y0 ? 1 : -1;
+    for (unsigned step = 0; step < 2048u; ++step) {
+        uint64_t lhs = tx < end_tx ? (uint64_t)((int64_t)(tx + 1) * 64 - x0) * (uint64_t)ady : UINT64_MAX;
+        uint64_t rhs = ty != end_ty ? (uint64_t)(sy > 0 ? (int64_t)(ty + 1) * 64 - y0 : y0 - (int64_t)ty * 64) * (uint64_t)adx : UINT64_MAX;
+        if (adx == 0) ty += sy;
+        else if (ady == 0) ++tx;
+        else if (lhs < rhs) ++tx;
+        else if (rhs < lhs) ty += sy;
+        else {
+            int32_t cx[2] = {tx + 1, tx}, cy[2] = {ty, ty + sy};
+            for (unsigned i = 0; i < 2; ++i) {
+                if (cx[i] == end_tx && cy[i] == end_ty) continue;
+                size_t pos;
+                if (!tile_pos(s, (uint32_t)cx[i], (uint32_t)cy[i], &pos) || !pos ||
+                    !ground_walkable(i16(s->world + pos), s->world[pos + 7u], is_bd)) return false;
+            }
+            ++tx; ty += sy;
+        }
+        if (tx == end_tx && ty == end_ty) return true;
+        size_t pos;
+        if (!tile_pos(s, (uint32_t)tx, (uint32_t)ty, &pos) || !pos ||
+            !ground_walkable(i16(s->world + pos), s->world[pos + 7u], is_bd)) return false;
+    }
+    return false;
+}
+
 static bool tile_walkable(div_world_scene_t *scene, int64_t wx, int64_t wy, bool is_bd)
 {
     if (!scene || !scene->state || wx < 0 || wy < 0 || wx >= 512 * 64 || wy >= 1024 * 64) return false;
@@ -691,7 +1206,7 @@ static bool tile_walkable(div_world_scene_t *scene, int64_t wx, int64_t wy, bool
     const div_world_sector_t *sector = div_world_scene_get_sector(scene, tx / 16, ty / 32);
     if (!sector) return false;
     const div_world_tile_t *tile = &sector->tiles[(ty % 32) * 16 + tx % 16];
-    if (tile->g0 < 0 || (is_bd && tile->g0 == 274) || (tile->flags1 & 0x50u) != 0) return false;
+    if (!ground_walkable(tile->g0, tile->flags1, is_bd)) return false;
     for (size_t i = 0; i < tile->obj_count; ++i) {
         const div_world_obj_ref_t *o = &tile->objs[i];
         uint32_t flags = o->sprite_id < scene->state->obj_def_count ? scene->state->st_w0[o->sprite_id] : 0;
