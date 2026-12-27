@@ -447,3 +447,246 @@ const char *div_text_fallback(div_lang_code_t lang, const char *localized, const
     if (en_fallback != NULL && en_fallback[0] != '\0') return en_fallback;
     return localized != NULL ? localized : "";
 }
+
+void div_dd1_dialog_ids_free(div_dd1_dialog_ids_t *ids)
+{
+    if (ids == NULL) return;
+    free(ids->flags); free(ids->dialogs); memset(ids, 0, sizeof(*ids));
+}
+
+static div_status_t dd1_names(const uint8_t *buf, size_t len, size_t *pos,
+                              uint32_t *count, div_dd1_named_id_t **items)
+{
+    if (!read_u32(buf, len, pos, count) || *count > DIV_MAX_TEXT_ENTRIES ||
+        (size_t)*count > (len - *pos) / 8u) return DIV_ERR_BOUNDS;
+    if (*count != 0u) {
+        *items = calloc(*count, sizeof(**items));
+        if (*items == NULL) return DIV_ERR_INTERNAL;
+    }
+    for (uint32_t i = 0; i < *count; ++i) {
+        uint32_t n;
+        if (!read_u32(buf, len, pos, &n) || n >= DIV_MAX_NAME_LEN ||
+            (size_t)n > len - *pos || memchr(buf + *pos, 0, n) != NULL) return DIV_ERR_BOUNDS;
+        memcpy((*items)[i].name, buf + *pos, n); *pos += n;
+        if (!read_u32(buf, len, pos, &(*items)[i].id)) return DIV_ERR_BOUNDS;
+    }
+    return DIV_OK;
+}
+
+div_status_t div_dd1_dialog_ids_parse(const uint8_t *buf, size_t len, div_dd1_dialog_ids_t *out_ids)
+{
+    if (out_ids == NULL) return DIV_ERR_INVALID;
+    memset(out_ids, 0, sizeof(*out_ids));
+    if (buf == NULL) return DIV_ERR_INVALID;
+    size_t pos = 0;
+    div_status_t status = DIV_ERR_BOUNDS;
+    if (!read_u32(buf, len, &pos, &out_ids->version)) goto fail;
+    status = dd1_names(buf, len, &pos, &out_ids->flag_count, &out_ids->flags);
+    if (status != DIV_OK) goto fail;
+    status = dd1_names(buf, len, &pos, &out_ids->dialog_count, &out_ids->dialogs);
+    if (status != DIV_OK) goto fail;
+    if (pos == len) return DIV_OK;
+    status = DIV_ERR_BOUNDS;
+fail:
+    div_dd1_dialog_ids_free(out_ids); return status;
+}
+
+static const char *dd1_find_name(const div_dd1_named_id_t *items, uint32_t count, uint32_t id)
+{
+    for (uint32_t i = 0; i < count; ++i) if (items[i].id == id) return items[i].name;
+    return NULL;
+}
+const char *div_dd1_dialog_ids_find_dialog(const div_dd1_dialog_ids_t *ids, uint32_t dialog_id)
+{ return ids == NULL ? NULL : dd1_find_name(ids->dialogs, ids->dialog_count, dialog_id); }
+const char *div_dd1_dialog_ids_find_flag(const div_dd1_dialog_ids_t *ids, uint32_t flag_id)
+{ return ids == NULL ? NULL : dd1_find_name(ids->flags, ids->flag_count, flag_id); }
+
+void div_dd1_dialog_txt_free(div_dd1_dialog_txt_t *txt)
+{
+    if (txt == NULL) return;
+    free(txt->entries); free(txt->pool); memset(txt, 0, sizeof(*txt));
+}
+div_status_t div_dd1_dialog_txt_parse(const uint8_t *buf, size_t len, div_dd1_dialog_txt_t *out_txt)
+{
+    if (out_txt == NULL) return DIV_ERR_INVALID;
+    memset(out_txt, 0, sizeof(*out_txt));
+    if (buf == NULL) return DIV_ERR_INVALID;
+    size_t pos = 0;
+    div_status_t status = DIV_ERR_BOUNDS;
+    if (!read_u32(buf, len, &pos, &out_txt->version) ||
+        !read_u32(buf, len, &pos, &out_txt->language) ||
+        !read_u32(buf, len, &pos, &out_txt->count) || out_txt->count > DIV_MAX_TEXT_ENTRIES ||
+        (size_t)out_txt->count > (len - pos) / 8u) goto fail;
+    out_txt->pool_size = len - pos - (size_t)out_txt->count * 8u;
+    if (out_txt->count != 0u) {
+        out_txt->entries = calloc(out_txt->count, sizeof(*out_txt->entries));
+        if (out_txt->entries == NULL) { status = DIV_ERR_INTERNAL; goto fail; }
+    }
+    for (uint32_t i = 0; i < out_txt->count; ++i) {
+        div_dd1_dialog_txt_entry_t *e = &out_txt->entries[i];
+        if (!read_u32(buf, len, &pos, &e->byte_offset) || !read_u32(buf, len, &pos, &e->byte_length) ||
+            (e->byte_length % 2u) != 0u || (size_t)e->byte_offset > out_txt->pool_size ||
+            (size_t)e->byte_length > out_txt->pool_size - (size_t)e->byte_offset) goto fail;
+    }
+    out_txt->pool = malloc(out_txt->pool_size != 0u ? out_txt->pool_size : 1u);
+    if (out_txt->pool == NULL) { status = DIV_ERR_INTERNAL; goto fail; }
+    memcpy(out_txt->pool, buf + pos, out_txt->pool_size);
+    return DIV_OK;
+fail:
+    div_dd1_dialog_txt_free(out_txt); return status;
+}
+
+static uint16_t dd1_unit(const uint8_t *p)
+{ return (uint16_t)(((uint32_t)p[0] | ((uint32_t)p[1] << 8)) - 1u); }
+
+div_status_t div_dd1_dialog_txt_get(const div_dd1_dialog_txt_t *txt, uint32_t global_node_idx,
+                                     char *out_utf8, size_t out_cap)
+{
+    if (out_cap == 0u) return DIV_ERR_BOUNDS;
+    if (out_utf8 == NULL) return DIV_ERR_INVALID;
+    out_utf8[0] = '\0';
+    if (txt == NULL) return DIV_ERR_INVALID;
+    if (global_node_idx >= txt->count) return DIV_ERR_BOUNDS;
+    const div_dd1_dialog_txt_entry_t *e = &txt->entries[global_node_idx];
+    if (txt->pool == NULL || (e->byte_length % 2u) != 0u ||
+        (size_t)e->byte_offset > txt->pool_size ||
+        (size_t)e->byte_length > txt->pool_size - (size_t)e->byte_offset) return DIV_ERR_BOUNDS;
+    const uint8_t *p = txt->pool + e->byte_offset;
+    size_t used = 0;
+    for (size_t i = 0; i < e->byte_length; i += 2u) {
+        uint32_t c = dd1_unit(p + i);
+        if (c == 0u) break;
+        if (c >= 0xd800u && c <= 0xdbffu) {
+            if (i + 2u < e->byte_length) {
+                uint32_t low = dd1_unit(p + i + 2u);
+                if (low >= 0xdc00u && low <= 0xdfffu) {
+                    c = 0x10000u + ((c - 0xd800u) << 10) + (low - 0xdc00u); i += 2u;
+                } else c = 0xfffdu;
+            } else c = 0xfffdu;
+        } else if (c >= 0xdc00u && c <= 0xdfffu) c = 0xfffdu;
+        size_t n = c < 0x80u ? 1u : c < 0x800u ? 2u : c < 0x10000u ? 3u : 4u;
+        if (n > out_cap - 1u - used) return DIV_ERR_BOUNDS;
+        if (n == 1u) out_utf8[used++] = (char)c;
+        else {
+            out_utf8[used++] = (char)((n == 2u ? 0xc0u : n == 3u ? 0xe0u : 0xf0u) | (c >> (6u * (n - 1u))));
+            for (size_t j = n - 1u; j > 0u; --j)
+                out_utf8[used++] = (char)(0x80u | ((c >> (6u * (j - 1u))) & 0x3fu));
+        }
+        out_utf8[used] = '\0';
+    }
+    return DIV_OK;
+}
+
+void div_dd1_dialogs_div_free(div_dd1_dialogs_div_t *div)
+{
+    if (div == NULL) return;
+    free(div->dialogs); free(div->nodes); free(div->links); free(div->flag_pool);
+    memset(div, 0, sizeof(*div));
+}
+
+static void *dd1_grow(void *ptr, size_t *capacity, size_t need, size_t element_size, div_status_t *status)
+{
+    *status = DIV_OK;
+    if (need <= *capacity) return ptr;
+    size_t next = *capacity != 0u ? *capacity : 1u;
+    while (next < need) {
+        if (next > SIZE_MAX / 2u / element_size) { *status = DIV_ERR_BOUNDS; return ptr; }
+        next *= 2u;
+    }
+    if (next > SIZE_MAX / element_size) { *status = DIV_ERR_BOUNDS; return ptr; }
+    void *p = realloc(ptr, next * element_size);
+    if (p == NULL) { *status = DIV_ERR_INTERNAL; return ptr; }
+    *capacity = next;
+    return p;
+}
+
+static div_status_t dd1_list(const uint8_t *buf, size_t len, size_t *pos,
+                              div_dd1_dialogs_div_t *div, size_t *capacity,
+                              div_dd1_u32_span_t *span)
+{
+    uint32_t count;
+    if (!read_u32(buf, len, pos, &count)) return DIV_ERR_BOUNDS;
+    if (count == 0xcdcdcdcdu) count = 0u;
+    if (count > 500u || count > UINT32_MAX - div->flag_pool_count ||
+        (size_t)count > (len - *pos) / 4u) return DIV_ERR_BOUNDS;
+    span->offset = div->flag_pool_count; span->count = count;
+    div_status_t status;
+    uint32_t *flag_pool = dd1_grow(div->flag_pool, capacity,
+                                   (size_t)div->flag_pool_count + count, sizeof(*div->flag_pool), &status);
+    if (status != DIV_OK) return status;
+    div->flag_pool = flag_pool;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!read_u32(buf, len, pos, &div->flag_pool[div->flag_pool_count++])) return DIV_ERR_BOUNDS;
+    return DIV_OK;
+}
+
+div_status_t div_dd1_dialogs_div_parse(const uint8_t *buf, size_t len, div_dd1_dialogs_div_t *out_div)
+{
+    if (out_div == NULL) return DIV_ERR_INVALID;
+    memset(out_div, 0, sizeof(*out_div));
+    if (buf == NULL) return DIV_ERR_INVALID;
+    size_t pos = 0, node_cap = 0, link_cap = 0, flag_cap = 0;
+    div_status_t status = DIV_ERR_BOUNDS;
+    if (!read_u32(buf, len, &pos, &out_div->version) ||
+        !read_u32(buf, len, &pos, &out_div->h1) || !read_u32(buf, len, &pos, &out_div->h2) ||
+        !read_u32(buf, len, &pos, &out_div->dialog_count) ||
+        out_div->dialog_count > DIV_MAX_TEXT_ENTRIES ||
+        (size_t)out_div->dialog_count > (len - pos) / 8u) goto fail;
+    if (out_div->dialog_count != 0u) {
+        out_div->dialogs = calloc(out_div->dialog_count, sizeof(*out_div->dialogs));
+        if (out_div->dialogs == NULL) { status = DIV_ERR_INTERNAL; goto fail; }
+    }
+    for (uint32_t d = 0; d < out_div->dialog_count; ++d) {
+        div_dd1_dialog_tree_t *tree = &out_div->dialogs[d];
+        if (!read_u32(buf, len, &pos, &tree->dialog_id) ||
+            !read_u32(buf, len, &pos, &tree->node_count) || tree->node_count > DIV_MAX_TEXT_ENTRIES ||
+            tree->node_count > UINT32_MAX - out_div->node_count ||
+            (size_t)tree->node_count > (len - pos) / 64u) goto fail;
+        tree->node_offset = out_div->node_count;
+        div_dd1_dialog_node_t *nodes = dd1_grow(out_div->nodes, &node_cap,
+                          (size_t)out_div->node_count + tree->node_count, sizeof(*out_div->nodes), &status);
+        if (status != DIV_OK) goto fail;
+        out_div->nodes = nodes;
+        status = DIV_ERR_BOUNDS;
+        for (uint32_t n = 0; n < tree->node_count; ++n) {
+            div_dd1_dialog_node_t *node = &out_div->nodes[out_div->node_count];
+            memset(node, 0, sizeof(*node));
+            uint32_t label_len, pad0, pad1;
+            if (!read_u32(buf, len, &pos, &node->tag) || (node->tag >> 16) != tree->dialog_id ||
+                !read_u32(buf, len, &pos, &node->global_index) || node->global_index != out_div->node_count ||
+                !read_u32(buf, len, &pos, &node->is_root) || !read_u32(buf, len, &pos, &label_len)) goto fail;
+            if (label_len == 0xcdcdcdcdu) label_len = 0u;
+            if (label_len >= sizeof node->label || (size_t)label_len > len - pos) goto fail;
+            size_t copy = label_len < sizeof(node->label) - 1u ? label_len : sizeof(node->label) - 1u;
+            memcpy(node->label, buf + pos, copy); pos += label_len;
+            if (!read_u32(buf, len, &pos, &pad0) || !read_u32(buf, len, &pos, &pad1) ||
+                (pad0 != 0u && pad0 != 0xcdcdcdcdu) || (pad1 != 0u && pad1 != 0xcdcdcdcdu)) goto fail;
+            div_dd1_u32_span_t *spans[] = { &node->cond_flags, &node->set_flags, &node->clear_flags, &node->action_ids };
+            for (size_t i = 0; i < 4u; ++i) {
+                status = dd1_list(buf, len, &pos, out_div, &flag_cap, spans[i]);
+                if (status != DIV_OK) goto fail;
+            }
+            status = DIV_ERR_BOUNDS;
+            if (!read_u32(buf, len, &pos, &node->flag7) || node->flag7 > 1u ||
+                !read_u32(buf, len, &pos, &node->z1) || !read_u32(buf, len, &pos, &node->z2) ||
+                !read_u32(buf, len, &pos, &node->text_or_voice_id) || !read_u32(buf, len, &pos, &node->mode) ||
+                !read_u32(buf, len, &pos, &node->link_count) || node->link_count > 500u ||
+                node->link_count > UINT32_MAX - out_div->link_count ||
+                (size_t)node->link_count > (len - pos) / 8u) goto fail;
+            node->link_offset = out_div->link_count;
+            div_dd1_dialog_link_t *links = dd1_grow(out_div->links, &link_cap,
+                              (size_t)out_div->link_count + node->link_count, sizeof(*out_div->links), &status);
+            if (status != DIV_OK) goto fail;
+            out_div->links = links;
+            status = DIV_ERR_BOUNDS;
+            for (uint32_t i = 0; i < node->link_count; ++i) {
+                div_dd1_dialog_link_t *link = &out_div->links[out_div->link_count++];
+                if (!read_u32(buf, len, &pos, &link->kind) || !read_u32(buf, len, &pos, &link->target_tag)) goto fail;
+            }
+            ++out_div->node_count;
+        }
+    }
+    if (pos == len) return DIV_OK;
+fail:
+    div_dd1_dialogs_div_free(out_div); return status;
+}

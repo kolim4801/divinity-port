@@ -447,6 +447,54 @@ typedef enum div_lang_code {
 const char *div_text_fallback(div_lang_code_t lang, const char *localized,
                               const char *en_fallback);
 
+typedef struct { uint32_t id; char name[DIV_MAX_NAME_LEN]; } div_dd1_named_id_t;
+typedef struct {
+    uint32_t version, flag_count;
+    div_dd1_named_id_t *flags;
+    uint32_t dialog_count;
+    div_dd1_named_id_t *dialogs;
+} div_dd1_dialog_ids_t;
+/* Pass an uninitialized or zeroed output; free it before reuse. Errors zero it. */
+div_status_t div_dd1_dialog_ids_parse(const uint8_t *buf, size_t len, div_dd1_dialog_ids_t *out_ids);
+void div_dd1_dialog_ids_free(div_dd1_dialog_ids_t *ids);
+/* Return the first matching name, or NULL. */
+const char *div_dd1_dialog_ids_find_dialog(const div_dd1_dialog_ids_t *ids, uint32_t dialog_id);
+const char *div_dd1_dialog_ids_find_flag(const div_dd1_dialog_ids_t *ids, uint32_t flag_id);
+
+typedef struct { uint32_t byte_offset, byte_length; } div_dd1_dialog_txt_entry_t;
+typedef struct {
+    uint32_t version, language, count;
+    div_dd1_dialog_txt_entry_t *entries;
+    uint8_t *pool;
+    size_t pool_size;
+} div_dd1_dialog_txt_t;
+/* Pass an uninitialized or zeroed output; free it before reuse. Errors zero it. */
+div_status_t div_dd1_dialog_txt_parse(const uint8_t *buf, size_t len, div_dd1_dialog_txt_t *out_txt);
+void div_dd1_dialog_txt_free(div_dd1_dialog_txt_t *txt);
+/* Decode UTF-16LE raw-minus-one into NUL-terminated UTF-8. */
+div_status_t div_dd1_dialog_txt_get(const div_dd1_dialog_txt_t *txt, uint32_t global_node_idx,
+                                     char *out_utf8, size_t out_cap);
+
+typedef struct { uint32_t offset, count; } div_dd1_u32_span_t;
+typedef struct { uint32_t kind, target_tag; } div_dd1_dialog_link_t;
+typedef struct {
+    uint32_t tag, global_index, is_root;
+    char label[16];
+    div_dd1_u32_span_t cond_flags, set_flags, clear_flags, action_ids;
+    uint32_t flag7, z1, z2, text_or_voice_id, mode, link_offset, link_count;
+} div_dd1_dialog_node_t;
+typedef struct { uint32_t dialog_id, node_offset, node_count; } div_dd1_dialog_tree_t;
+typedef struct {
+    uint32_t version, h1, h2, dialog_count, node_count, link_count, flag_pool_count;
+    div_dd1_dialog_tree_t *dialogs;
+    div_dd1_dialog_node_t *nodes;
+    div_dd1_dialog_link_t *links;
+    uint32_t *flag_pool;
+} div_dd1_dialogs_div_t;
+/* Pass an uninitialized or zeroed output; free it before reuse. Errors zero it. */
+div_status_t div_dd1_dialogs_div_parse(const uint8_t *buf, size_t len, div_dd1_dialogs_div_t *out_div);
+void div_dd1_dialogs_div_free(div_dd1_dialogs_div_t *div);
+
 /* World, sectors, and persistent state */
 
 typedef struct {
