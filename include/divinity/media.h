@@ -229,6 +229,99 @@ div_status_t div_mp2_decode_ps_audio(const uint8_t *ps_data, size_t ps_size,
 div_status_t div_bink_probe_summary(const uint8_t *data, size_t data_size,
                                     div_bink_header_t *out_hdr, uint32_t *out_keyframes);
 
+#define DIV_BINK_AUD_MAX_LEN 2048u
+#define DIV_BINK_AUD_MAX_OVERLAP 128u
+#define DIV_BINK_AUD_MAX_CH 2u
+
+typedef struct {
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t frame_len;
+    uint32_t overlap_len;
+    uint32_t block_size;
+    uint32_t num_bands;
+    uint32_t bands[26];
+    float root;
+    float quant_table[96];
+    float previous[DIV_BINK_AUD_MAX_CH][DIV_BINK_AUD_MAX_OVERLAP];
+    bool uses_dct;
+    bool version_b;
+    bool first;
+    bool initialized;
+} div_bink_audio_decoder_t;
+
+void div_bink_audio_decoder_init(div_bink_audio_decoder_t *dec);
+void div_bink_audio_decoder_reset(div_bink_audio_decoder_t *dec);
+div_status_t div_bink_audio_decoder_configure(div_bink_audio_decoder_t *dec,
+                                              const div_bink_header_t *hdr,
+                                              uint32_t track_index);
+div_status_t div_bink_audio_decode_packet(div_bink_audio_decoder_t *dec,
+                                          const uint8_t *pkt_data, size_t pkt_size,
+                                          int16_t **out_pcm, size_t *out_frames);
+div_status_t div_bink_decode_audio_all(const uint8_t *data, size_t data_size,
+                                       uint32_t track_index, size_t max_out_frames,
+                                       int16_t **out_pcm, size_t *out_frames,
+                                       uint32_t *out_sample_rate, uint32_t *out_channels);
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint8_t *rgba;
+    size_t rgba_size;
+    uint32_t frame_index;
+    bool has_alpha;
+} div_bink_video_frame_t;
+
+typedef struct {
+    int vlc_num;
+    uint8_t syms[16];
+} div_bink_tree_t;
+
+typedef struct {
+    int len;
+    div_bink_tree_t tree;
+    uint8_t *data;
+    uint8_t *data_end;
+    uint8_t *cur_dec;
+    uint8_t *cur_ptr;
+} div_bink_bundle_t;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t y_stride;
+    uint32_t uv_stride;
+    uint32_t y_alloc_h;
+    uint32_t uv_alloc_h;
+    char revision;
+    bool has_alpha;
+    bool swap_planes;
+    bool is_full_range;
+    bool has_prev;
+    bool initialized;
+    uint32_t frame_num;
+    uint8_t *cur_y, *cur_u, *cur_v, *cur_a;
+    uint8_t *prev_y, *prev_u, *prev_v, *prev_a;
+    uint8_t *bundle_arena;
+    div_bink_bundle_t bundle[10];
+    div_bink_tree_t col_high[16];
+    int col_lastval;
+} div_bink_video_decoder_t;
+
+void div_bink_video_decoder_init(div_bink_video_decoder_t *dec);
+void div_bink_video_decoder_free(div_bink_video_decoder_t *dec);
+void div_bink_video_decoder_reset(div_bink_video_decoder_t *dec);
+div_status_t div_bink_video_decoder_configure(div_bink_video_decoder_t *dec,
+                                              const div_bink_header_t *hdr);
+div_status_t div_bink_video_decode_packet(div_bink_video_decoder_t *dec,
+                                          const uint8_t *pkt_data, size_t pkt_size,
+                                          uint32_t frame_index,
+                                          div_bink_video_frame_t *out_frame);
+div_status_t div_bink_decode_frame_n(const uint8_t *data, size_t data_size,
+                                     uint32_t target_frame,
+                                     div_bink_video_frame_t *out_frame);
+void div_bink_video_frame_free(div_bink_video_frame_t *frame);
+
 #ifdef __cplusplus
 }
 #endif

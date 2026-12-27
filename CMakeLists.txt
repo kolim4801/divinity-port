@@ -93,6 +93,7 @@ add_library(div_audio STATIC
     src_c/audio/div_soundtrack.c)
 add_library(div_media STATIC
     src_c/media/div_bink1.c
+    src_c/media/div_bink1_codec.c
     src_c/media/div_mpeg1.c
     src_c/media/div_mpeg1_video.c
     src_c/media/div_mpeg1_audio.c)
