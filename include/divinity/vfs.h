@@ -28,6 +28,8 @@ typedef struct {
     char overridden_label[DIV_VFS_MAX_LABEL];
     int32_t winner_priority;
     int32_t overridden_priority;
+    size_t winner_layer_index;
+    size_t overridden_layer_index;
 } div_vfs_conflict_t;
 
 typedef struct {
@@ -35,6 +37,9 @@ typedef struct {
     size_t layer_count;
     div_vfs_conflict_t conflicts[DIV_VFS_MAX_CONFLICTS];
     size_t conflict_count;
+    size_t total_conflict_count;
+    uint32_t layer_conflicts_won[DIV_VFS_MAX_LAYERS];
+    uint32_t layer_conflicts_lost[DIV_VFS_MAX_LAYERS];
 } div_vfs_t;
 
 void div_vfs_init(div_vfs_t *vfs);
