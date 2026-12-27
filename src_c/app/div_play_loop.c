@@ -882,6 +882,7 @@ static void interact(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story
 }
 static void save_game(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story, const char *path)
 {
+    sim->day_phase = p->day_phase;
     bool ok=div_world_sim_save_file(sim,story,path)==DIV_OK;
     if (ok) ++sim->saves_done;
     set_toast(p,ok?"Quicksaved":"Save failed");
@@ -924,6 +925,7 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
     }
     if (ok) {
         div_world_sim_free(sim); *sim=loaded_sim;
+        p->day_phase = sim->day_phase;
         if (change_map) { div_world_scene_close(scene); *scene=next_scene; }
         double lax = (sim->dk_joined && sim->party_active) ? sim->dkx : sim->x;
         double lay = (sim->dk_joined && sim->party_active) ? sim->dky : sim->y;

@@ -163,8 +163,10 @@ static void test_traps_levers_and_v4_save(void)
         if (sim.entities[i].kind == DIV_ENT_CHEST && strcmp(sim.entities[i].name, "Secret Stash") == 0) ++stash_count;
     CHECK(stash_count == 1u);
 
-    /* v4 save/load round-trip preserves skills and battlefield state */
+    /* v5 save/load round-trip preserves skills, battlefield state, day_phase & shroud count. */
     CHECK(div_world_sim_learn_skill(&sim, 5u, msg, sizeof msg));
+    sim.day_phase = 0.625f;
+    sim.shroud_explored_count = 42u;
     const char *tmp_dir = getenv("TMPDIR");
     char save_path[512];
     snprintf(save_path, sizeof save_path, "%s/div_test_a4_v4.divs1", (tmp_dir && tmp_dir[0]) ? tmp_dir : ".");
@@ -172,6 +174,8 @@ static void test_traps_levers_and_v4_save(void)
     loaded.is_bd = false;
     CHECK(div_world_sim_load_file(&loaded, NULL, save_path) == DIV_OK);
     CHECK(loaded.skill_levels[5u] == 1u);
+    CHECK(loaded.day_phase > 0.62f && loaded.day_phase < 0.63f);
+    CHECK(loaded.shroud_explored_count == 42u);
     remove(save_path);
     div_world_sim_free(&loaded);
     div_world_sim_free(&sim);

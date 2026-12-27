@@ -69,6 +69,9 @@ typedef struct {
  bool game_over;
  uint32_t active_book_idx;
  float haste_timer, warcry_timer;
+ /* v5 environment/exploration persistence extension */
+ float day_phase;
+ uint32_t shroud_explored_count;
 } div_world_sim_t;
 uint8_t div_world_sim_dir8_from_vec(double, double);
 size_t div_world_sim_stream_dynamic_entities(div_world_sim_t *, div_world_scene_t *, double);

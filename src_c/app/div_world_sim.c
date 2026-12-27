@@ -1106,6 +1106,30 @@ typedef struct {
 static_assert(offsetof(div_world_sim_t, skill_levels) == sizeof(div_world_sim_v3_t), "v3 prefix layout must match");
 
 typedef struct {
+    div_world_sim_v3_t v3;
+    uint8_t skill_levels[DIV_SIM_MAX_SKILLS];
+    float skill_cds[DIV_SIM_MAX_SKILLS];
+    uint32_t skill_hotbar[6];
+    int32_t skill_points;
+    div_sim_hero_t dk_hero;
+    uint8_t doll_class;
+    bool in_battlefield;
+    uint32_t bf_floor, bf_return_map;
+    double bf_return_x, bf_return_y;
+    bool game_over;
+    uint32_t active_book_idx;
+    float haste_timer, warcry_timer;
+} div_world_sim_v4_t;
+typedef struct {
+    div_world_sim_v4_t sim;
+    uint32_t osiris_rules_executed, osiris_goals_completed;
+    uint32_t quest_count;
+    uint32_t quest_ids[DIV_STORY_MAX_QUESTS];
+    uint8_t quest_states[DIV_STORY_MAX_QUESTS];
+} save_payload_v4_t;
+static_assert(offsetof(div_world_sim_t, day_phase) == sizeof(div_world_sim_v4_t), "v4 prefix layout must match");
+
+typedef struct {
     div_world_sim_t sim;
     uint32_t osiris_rules_executed, osiris_goals_completed;
     uint32_t quest_count;
@@ -1177,7 +1201,7 @@ div_status_t div_world_sim_save_file(const div_world_sim_t *s, const div_story_r
         for (uint32_t i=0; i<s->cleared_instance_count[m]; ++i) { put64(extra+offset, s->cleared_instances[m][i]); offset+=8u; }
     uint8_t header[52] = {0};
     memcpy(header, "DIVS1\0\0\0", 8);
-    put32(header + 8, 4);
+    put32(header + 8, 5);
     put32(header + 12, (uint32_t)sizeof p);
     put32(header + 16, (uint32_t)extra_len);
     div_sha256_ctx_t ctx;
@@ -1249,6 +1273,7 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
     save_payload_v1_t p1;
     save_payload_v2_t p2;
     save_payload_v3_t p3;
+    save_payload_v4_t p4;
     const uint8_t *ada_ptr = NULL;
     uint8_t *extra = NULL;
     uint64_t *new_cleared[6] = {0};
@@ -1261,17 +1286,19 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
         (version == 3u && (get32(h + 12) != sizeof p3 || get32(h + 16) < 28u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version == 4u && (get32(h + 12) != sizeof p || get32(h + 16) < 28u ||
+        (version == 4u && (get32(h + 12) != sizeof p4 || get32(h + 16) < 28u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version < 1u || version > 4u)) goto done;
+        (version == 5u && (get32(h + 12) != sizeof p || get32(h + 16) < 28u ||
+         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
+        (version < 1u || version > 5u)) goto done;
     uint32_t extra_len = get32(h + 16);
     extra = malloc(extra_len ? extra_len : 1u);
     if (!extra) {
         status = DIV_ERR_INTERNAL;
         goto done;
     }
-    void *payload = version == 1u ? (void *)&p1 : version == 2u ? (void *)&p2 : version == 3u ? (void *)&p3 : (void *)&p;
-    size_t payload_size = version == 1u ? sizeof p1 : version == 2u ? sizeof p2 : version == 3u ? sizeof p3 : sizeof p;
+    void *payload = version == 1u ? (void *)&p1 : version == 2u ? (void *)&p2 : version == 3u ? (void *)&p3 : version == 4u ? (void *)&p4 : (void *)&p;
+    size_t payload_size = version == 1u ? sizeof p1 : version == 2u ? sizeof p2 : version == 3u ? sizeof p3 : version == 4u ? sizeof p4 : sizeof p;
     if (fread(payload, 1, payload_size, f) != payload_size || fread(extra, 1, extra_len, f) != extra_len ||
         fgetc(f) != EOF || ferror(f))
         goto done;
@@ -1481,7 +1508,7 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
         ada_ptr = extra + 4;
     } else {
     if (version == 3u) {
-        /* Copy identical v3 prefix into p.sim and initialize v4 defaults. */
+        /* Copy identical v3 prefix into p.sim and initialize v4/v5 defaults. */
         memcpy(&p.sim, &p3.sim, sizeof p3.sim);
         p.osiris_rules_executed = p3.osiris_rules_executed;
         p.osiris_goals_completed = p3.osiris_goals_completed;
@@ -1490,7 +1517,17 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
         memcpy(p.quest_states, p3.quest_states, sizeof p.quest_states);
         p.sim.dk_hero = (div_sim_hero_t){115,115,50,50,100,1,0,200,14,9,8,13,0,0,16,7,12,5,0,0,0,0};
         p.sim.skill_points = 3;
+    } else if (version == 4u) {
+        /* Copy identical v4 prefix into p.sim and initialize v5 defaults (0). */
+        memcpy(&p.sim, &p4.sim, sizeof p4.sim);
+        p.osiris_rules_executed = p4.osiris_rules_executed;
+        p.osiris_goals_completed = p4.osiris_goals_completed;
+        p.quest_count = p4.quest_count;
+        memcpy(p.quest_ids, p4.quest_ids, sizeof p.quest_ids);
+        memcpy(p.quest_states, p4.quest_states, sizeof p.quest_states);
     }
+    if (!isfinite(p.sim.day_phase) || p.sim.day_phase < 0.0f || p.sim.day_phase > 1.0f ||
+        p.sim.shroud_explored_count > 128u * 256u) goto done;
     if (p.sim.item_count > DIV_SIM_MAX_ITEMS || p.sim.entity_count > DIV_SIM_MAX_ENTITIES ||
         p.sim.merchant_item_count > DIV_SIM_MAX_MERCHANT_ITEMS ||
         !valid_bool_byte(&p.sim.in_battlefield) || !valid_bool_byte(&p.sim.game_over) ||
