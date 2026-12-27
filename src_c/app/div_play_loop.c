@@ -296,6 +296,7 @@ typedef struct {
     div_sha256_t remote_hash[16];
     div_input_frame_t last_remote_in;
     bool p2_visual_active;
+    bool p2_moving;
     double p2_x, p2_y;
     uint8_t p2_dir8;
 } coop_state_t;
@@ -1542,6 +1543,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             double rdx = (double)coop.last_remote_in.move_x / 100.0;
             double rdy = (double)coop.last_remote_in.move_y / 100.0;
             double rlen = hypot(rdx, rdy);
+            coop.p2_moving = (rlen > 0.05);
             if (rlen > 0.05) {
                 double nrx = coop.p2_x + (rdx / rlen) * 150.0 * fixed_dt;
                 double nry = coop.p2_y + (rdy / rlen) * 150.0 * fixed_dt;
@@ -1641,7 +1643,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         div_world_actor_overlay_t actors[64]; size_t count=0;
         if (!bd) { actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)sim.x,.world_y=(int64_t)sim.y,.foot_sort_y=(int64_t)sim.y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,24000,sim.hero_dir8,sim.hero_anim_state,sim.anim_time),.draw_ring=true,.ring_rgb=0x3048e8u};
             if (coop.active && coop.p2_visual_active && count < 64)
-                actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)coop.p2_x,.world_y=(int64_t)coop.p2_y,.foot_sort_y=(int64_t)coop.p2_y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,24000,coop.p2_dir8,DIV_ANIM_IDLE,sim.anim_time),.draw_ring=true,.ring_rgb=0x30e860u};
+                actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)coop.p2_x,.world_y=(int64_t)coop.p2_y,.foot_sort_y=(int64_t)coop.p2_y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,24000,coop.p2_dir8,coop.p2_moving?DIV_ANIM_WALK:DIV_ANIM_IDLE,sim.anim_time),.draw_ring=true,.ring_rgb=0x30e860u};
             for (uint32_t i=0;i<sim.entity_count && count<64;i++) { div_sim_entity_t *v=&sim.entities[i]; if ((v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_ENEMY) && (v->alive || v->anim_state==DIV_ANIM_DIE) && v->x>=camx-128 && v->x<camx+(int64_t)p.game.width+128 && v->y>=camy-64 && v->y<camy+(int64_t)p.game.height+192) actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)v->x,.world_y=(int64_t)v->y,.foot_sort_y=(int64_t)v->y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,v->sprite_id,v->dir8,v->anim_state,(v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):sim.anim_time))}; } }
         if (div_world_scene_render_px(&scene,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,camx,camy,p.hd2d,false,bd,bd?NULL:actors,count)!=DIV_OK) goto done;
         if (!bd) div_world_scene_render_roof_overlay(&scene,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,camx,camy,sim.roof_alpha);
@@ -1672,10 +1674,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         div_ui_layout_t ui; bool ui_ok=div_ui_layout_init(&ui,p.game.width,p.game.height,1.0f)==DIV_OK;
         bool two_portraits=bd && sim.dk_joined;
         typedef struct { double y; int kind; uint32_t entity_idx; } bd_draw_item_t;
-        bd_draw_item_t bd_items[DIV_SIM_MAX_ENTITIES+2]; size_t bd_count=0;
+        bd_draw_item_t bd_items[DIV_SIM_MAX_ENTITIES+3]; size_t bd_count=0;
         if (bd) {
             bd_items[bd_count++]=(bd_draw_item_t){sim.y,0,0};
             if (sim.dk_joined) bd_items[bd_count++]=(bd_draw_item_t){sim.dky,1,0};
+            if (coop.active && coop.p2_visual_active) bd_items[bd_count++]=(bd_draw_item_t){coop.p2_y,3,0};
         }
         for (uint32_t i=0;i<sim.entity_count;i++) { div_sim_entity_t *v=&sim.entities[i]; double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p.game.width+128 || py< -64 || py>=(double)p.game.height+192) continue; int x=(int)px,y=(int)py;
             if (v->kind==DIV_ENT_DOOR) {
@@ -1731,8 +1734,16 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             bd_draw_item_t *item=&bd_items[i];
             if (item->kind==0) (void)div_bd_render_real_actor(cfg->data_dir,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,(float)(sim.x-camx),(float)(sim.y-camy),0.62f,sim.hero_yaw,bd_hero_anim_path(sim.hero_anim_state),sim.anim_time,false,sim.party_active==0?0x3048e8u:0,p.hd2d);
             else if (item->kind==1) (void)div_bd_render_real_actor(cfg->data_dir,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,(float)(sim.dkx-camx),(float)(sim.dky-camy),0.64f,sim.dk_yaw,bd_hero_anim_path(sim.dk_anim_state),sim.anim_time,true,sim.party_active==1?0x3048e8u:0,p.hd2d);
+            else if (item->kind==3) (void)div_bd_render_real_actor(cfg->data_dir,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,(float)(coop.p2_x-camx),(float)(coop.p2_y-camy),0.62f,(float)coop.p2_dir8*0.785398f,bd_hero_anim_path(coop.p2_moving?DIV_ANIM_WALK:DIV_ANIM_IDLE),sim.anim_time,false,0x30e860u,p.hd2d);
             else { div_sim_entity_t *v=&sim.entities[item->entity_idx]; uint32_t ring_rgb=v->alive?(v->kind==DIV_ENT_ENEMY?0xd44848u:0x4ec468u):0;
                 (void)div_bd_render_creature_actor(cfg->data_dir,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,(float)(v->x-camx),(float)(v->y-camy),0.62f,(float)v->dir8*0.785398f,v->creature_dir[0]?v->creature_dir:"Imp",v->anim_state,(v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):sim.anim_time),ring_rgb,p.hd2d);
+            }
+        }
+        if (coop.active && coop.p2_visual_active && ui_ok) {
+            int p2sx=(int)(coop.p2_x-camx), p2sy=(int)(coop.p2_y-camy)-76;
+            if (p2sx>=14 && p2sy>=10 && p2sx<(int)p.game.width-14 && p2sy<(int)p.game.height-12) {
+                draw_box(&p.game,p2sx-10,p2sy-2,20,11,0x102818u,0x30e860u);
+                (void)div_ui_draw_text(&p.game,&ui,p2sx-6,p2sy, "P2", 0xff80ff98u, 1);
             }
         }
         for (uint32_t i=0;i<sim.entity_count;i++) { div_sim_entity_t *v=&sim.entities[i]; double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p.game.width+128 || py< -64 || py>=(double)p.game.height+192) continue; int x=(int)px,y=(int)py;
