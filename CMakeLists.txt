@@ -230,6 +230,11 @@ target_include_directories(test_l3_media_audio PRIVATE include)
 target_link_libraries(test_l3_media_audio PRIVATE div_audio div_media div_formats m ${CMAKE_DL_LIBS})
 add_test(NAME test_l3_media_audio COMMAND test_l3_media_audio)
 
+add_executable(test_l3_net_script_portable tests/test_l3_net_script_portable.c)
+target_include_directories(test_l3_net_script_portable PRIVATE include)
+target_link_libraries(test_l3_net_script_portable PRIVATE div_net div_platform div_common m ${CMAKE_DL_LIBS})
+add_test(NAME test_l3_net_script_portable COMMAND test_l3_net_script_portable)
+
 add_executable(test_render_hd2d tests/test_render_hd2d.c)
 target_link_libraries(test_render_hd2d PRIVATE div_render div_platform m)
 add_test(NAME test_render_hd2d COMMAND test_render_hd2d)

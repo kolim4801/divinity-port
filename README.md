@@ -1,31 +1,42 @@
-# Divinity Port v1.2.0
+# Divinity Port v2.0.0
 
-Divinity Port v1.2.0 is the stable public release of a unified native port for
-*Divine Divinity* (DD1 v2.0.0.21) and *Beyond Divinity* (BD v1.4.9). It includes
-an isolated Museum Mode for *The Lady, The Mage, and The Knight* (LMK).
+Divinity Port v2.0.0 reaches full L3 clean-room retail parity for
+*Divine Divinity* (DD1 v2.0.0.21) and *Beyond Divinity* (BD v1.4.9), plus an
+isolated Museum Mode for *The Lady, The Mage, and The Knight* (LMK).
 
 [Website](https://goodoldgames.dev/en/page/divinity) ·
 [Public Source Code](https://github.com/kolim4801/divinity-port) ·
-[Releases (v1.2.0)](https://github.com/kolim4801/divinity-port/releases/tag/v1.2.0)
+[Releases (v2.0.0)](https://github.com/kolim4801/divinity-port/releases/tag/v2.0.0)
 
-## v1.2.0
+## v2.0.0
 
-The complete playable clean-room engine includes:
+Highlights of the v2.0.0 L3 retail-parity release:
 
-- An interactive 60 Hz SDL2/SDL3 windowed loop with WASD and 8-directional
-  A* click-to-move, combat, spells, pyramids, barrelmancy, tactical pause,
-  smooth indoor/outdoor roof fade, and `DIVS1` binary save/load via
-  `--save-file`. Branching NPC dialogs and quests use real `story.000`,
-  `text.cmp`, `.qst`, and `.dlg` data and the Ada Osiris VM.
-- Pixel-accurate sprite drawing and sorting, layer-0 floor decals, BD Act 2
-  colossal temple gate culling, aligned Bank 8 HUD bars and button slots,
-  clamped De Boor B-spline Granny2 `.GR2` skeletal animation and cast shadows,
-  and clean bitmap font glyphs.
-- Live PCM WAV and `libvorbisfile` OGG streaming audio with OpenAL/EAX 3.0.
-- A zero-FFmpeg ISO/IEC 11172-2 MPEG-1 cutscene decoder:
-  `--decode-cutscene INPUT.mpg OUTPUT.png`.
-- Exact 4-way SHA-256 parity across `linux-x86_64`, `linux-aarch64` (VIM1S),
-  `win64` (SDL3), and `macos-arm64` (Cocoa SDL2).
+- **World & 3D Creatures:** Multi-map world streaming (`--map`), retail save
+  import (`--import-retail-save`), DDA line-of-sight, DD1 8-directional
+  character animation, and BD LRU 3D `.GR2` creature rendering.
+- **Osiris Story VM & Dialogs:** Exact structural `story.000` parser and live
+  Osiris VM, all 490 DD1 dialog trees (`dialogids.dat`, `dialogtxt.dat`,
+  `dialogs.div`) with `4 + "More options..."` pagination, and recursive BD
+  Act 1–5 quests.
+- **Retail UI & RPG Systems:** Full retail Title / Chargen / Load / Options /
+  Inventory (10 slots) / Skills / Trade screens (`--start-menu`, `--ui-screen`),
+  crafting/alchemy/enchanting, pickpocketing/barter, Poison/Freeze/Stun/Burn
+  status FX, BD Summoning Doll, and `DIVS1` v1/v2→v3 save migration.
+- **Zero-FFmpeg Cutscenes & Retail Audio:** Clean-room ISO/IEC 11172-2 MPEG-1
+  I/P/B video + MP2 audio decoder, clean-room Bink 1 (`BIKi`/`BIKf`) video +
+  both RDFT (`0xE000`) and DCT (`0x7000`) audio decoders, `--decode-cutscene`
+  (with `--frame N`), live `--play-cutscene` player, and retail `music.dat`
+  crossfading, `reverbs.dat`/`reverbregions.dat` EAX presets, and streaming
+  `voice.cmp` NPC voice playback.
+- **Live Co-op, Scripting & Portable Linux:** 2-player non-blocking UDP
+  lockstep co-op (`--host [PORT]` / `--join IP[:PORT]`) with 60-tick SHA-256
+  checkpoint verification, deterministic `--input-script FILE` automation, and
+  portable Linux `DIV_PORTABLE_LINUX_DLOPEN` builds (`dlopen` for SDL2, X11
+  software fallback, and ALSA PCM with zero extra `DT_NEEDED`).
+- **4-Way Deterministic Parity:** Exact `--abi-probe` and `--replay` SHA-256
+  parity across `linux-x86_64`, `linux-aarch64` (VIM1S), `win64` (Wine/SDL3),
+  and `macos-arm64`, verified across 20 synthetic CTests (release + ASan/UBSan).
 
 ## Features
 
