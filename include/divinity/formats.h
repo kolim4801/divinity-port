@@ -432,6 +432,7 @@ typedef struct {
 div_status_t div_lzi_parse_index(const uint8_t *lzi_buf, size_t lzi_len, size_t lzb_len,
                                  div_lzi_index_t *out_index);
 void div_lzi_free(div_lzi_index_t *index);
+/* out_compressed is false when LZBR output was decoded, true for opaque passthrough bytes. */
 div_status_t div_lzb_read_tile(const div_lzi_index_t *index,
                                const uint8_t *lzb_buf, size_t lzb_len, uint32_t tile_index,
                                uint8_t *out_buf, size_t out_cap, size_t *out_size,
