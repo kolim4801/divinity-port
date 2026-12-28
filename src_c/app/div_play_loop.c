@@ -1051,6 +1051,29 @@ static void cb_story_teleport(void *user, const char *target_name)
     ++ctx->callbacks_fired;
 }
 
+static bool play_ci_eq(const char *a, const char *b)
+{
+    while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
+    return *a == *b;
+}
+
+static void cb_story_rete_action(void *user, const char *action_name)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !ctx->story || !ctx->story->has_story_db || !action_name || !action_name[0]) return;
+    const div_osiris_story_db_t *db = &ctx->story->story_db;
+    for (uint32_t i = 0; i < db->quest_event_count; ++i) {
+        const div_osiris_quest_event_bind_t *q = &db->quest_events[i];
+        if (q->event_name[0] && play_ci_eq(q->event_name, action_name))
+            cb_story_quest_update(user, q->quest_name, q->status);
+    }
+}
+
+static void cb_story_rete_action_rt(void *user, const div_osi_rt_action_t *act)
+{
+    if (act && act->action_name[0]) cb_story_rete_action(user, act->action_name);
+}
+
 static div_story_callbacks_t make_story_cbs(void)
 {
     return (div_story_callbacks_t){
@@ -1063,7 +1086,8 @@ static div_story_callbacks_t make_story_cbs(void)
         .on_start_dialog = cb_story_start_dialog,
         .on_set_enemy = cb_story_set_enemy,
         .on_open_door = cb_story_open_door,
-        .on_set_flag = cb_story_set_flag
+        .on_set_flag = cb_story_set_flag,
+        .on_rete_action = cb_story_rete_action
     };
 }
 
@@ -1770,6 +1794,34 @@ static void interact_nearest(play_t *p, div_world_sim_t *sim, div_story_runtime_
     }
 }
 
+static void resolve_streamed_portals(const play_t *p, div_world_sim_t *sim)
+{
+    if (p->retail_data.locations.count > 0u) {
+        for (uint32_t i = 0; i < sim->entity_count; ++i) {
+            div_sim_entity_t *e = &sim->entities[i];
+            if (e->kind != DIV_ENT_PORTAL || e->portal_target_map != UINT32_MAX) continue;
+            const char *oname = e->world_instance_id
+                ? div_retail_world_pop_find_osiris_name(&p->retail_pop, (uint32_t)(e->world_instance_id & 0xFFFFFFFFu))
+                : NULL;
+            const div_location_entry_t *loc = oname ? div_locations_find(&p->retail_data.locations, oname) : NULL;
+            if (!loc && oname && p->retail_data.traps.count > 0u) {
+                for (uint32_t t = 0; t < p->retail_data.traps.count; ++t) {
+                    const div_trap_entry_t *tr = &p->retail_data.traps.entries[t];
+                    if (tr->teleport_target[0] && strstr(oname, tr->teleport_target) != NULL) {
+                        const div_location_entry_t *cand = div_locations_find(&p->retail_data.locations, tr->teleport_target);
+                        if (cand && cand->x > 0 && cand->y > 0) { loc = cand; break; }
+                    }
+                }
+            }
+            if (loc && loc->x > 0 && loc->y > 0) {
+                e->portal_target_map = sim->current_map_or_act;
+                e->portal_tx = loc->x / 64;
+                e->portal_ty = loc->y / 64;
+            }
+        }
+    }
+}
+
 int div_play_run_interactive(const div_play_config_t *cfg)
 {
     if (!cfg || !cfg->data_dir || !cfg->width || !cfg->height) return 1;
@@ -1879,31 +1931,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     }
     (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
     (void)div_world_sim_stream_retail_population(&sim,&p.retail_pop,1536.0);
-    /* Resolve streamed portals using real Osiris names & retail locations (no round-robin fallback). */
-    if (p.retail_data.locations.count > 0u) {
-        for (uint32_t i = 0; i < sim.entity_count; ++i) {
-            div_sim_entity_t *e = &sim.entities[i];
-            if (e->kind != DIV_ENT_PORTAL || e->portal_target_map != UINT32_MAX) continue;
-            const char *oname = e->world_instance_id
-                ? div_retail_world_pop_find_osiris_name(&p.retail_pop, (uint32_t)(e->world_instance_id & 0xFFFFFFFFu))
-                : NULL;
-            const div_location_entry_t *loc = oname ? div_locations_find(&p.retail_data.locations, oname) : NULL;
-            if (!loc && oname && p.retail_data.traps.count > 0u) {
-                for (uint32_t t = 0; t < p.retail_data.traps.count; ++t) {
-                    const div_trap_entry_t *tr = &p.retail_data.traps.entries[t];
-                    if (tr->teleport_target[0] && strstr(oname, tr->teleport_target) != NULL) {
-                        loc = div_locations_find(&p.retail_data.locations, tr->teleport_target);
-                        break;
-                    }
-                }
-            }
-            if (loc && loc->x > 0 && loc->y > 0) {
-                e->portal_target_map = sim.current_map_or_act;
-                e->portal_tx = loc->x / 64;
-                e->portal_ty = loc->y / 64;
-            }
-        }
-    }
+    resolve_streamed_portals(&p, &sim);
     /* When importing a retail save, also pull named items into free inventory slots. */
     if (cfg->import_retail_save && cfg->import_retail_save[0] && p.retail_pop.item_count > 0u) {
         for (uint32_t k = 0; k < p.retail_pop.item_count && div_world_sim_total_items(&sim) < DIV_SIM_TOTAL_ITEMS; ++k) {
@@ -1949,8 +1977,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         story_cb_ctx_t sctx = {&p, &sim, &story, 0};
         div_story_callbacks_t cbs = make_story_cbs();
         (void)div_story_runtime_execute_init_goals(&story, &cbs, &sctx);
-        uint32_t story_start_fired = div_osiris_rt_fire_event(&story.osiris_rt, story.has_story_db ? &story.story_db : NULL,
-                                                             "StoryStarts", NULL, 0, NULL, 0u);
+        uint32_t story_start_fired = div_osiris_rt_fire_event_cb(&story.osiris_rt, story.has_story_db ? &story.story_db : NULL, "StoryStarts", NULL, 0, cb_story_rete_action_rt, &sctx);
         if (story_start_fired == DIV_OSI_RT_FIRE_OOM)
             fprintf(stderr, "osiris rete: out of memory firing StoryStarts\n");
         (void)div_story_runtime_fire_event(&story, DIV_OSI_EV_NEW_HOUR, "Time", 0, 0, &cbs, &sctx);
@@ -2241,6 +2268,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     div_world_scene_set_retail_gfx(&scene, &p.retail_gfx);
                     (void)div_retail_world_pop_load(&p.retail_pop, cfg->data_dir, bd, div_world_scene_current_map(&scene), effective_save_dir);
                     (void)div_world_sim_stream_retail_population(&sim, &p.retail_pop, 1536.0);
+                    resolve_streamed_portals(&p, &sim);
                     memset(p.shroud, 0, sizeof(p.shroud));
                     sim.shroud_explored_count = 0u;
                     stream_x=sim.x; stream_y=sim.y;
@@ -2256,6 +2284,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             if (!sim.paused && hypot(ax-stream_x,ay-stream_y)>320.0) {
                 (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
                 (void)div_world_sim_stream_retail_population(&sim,&p.retail_pop,1536.0);
+                resolve_streamed_portals(&p, &sim);
                 stream_x=ax; stream_y=ay;
             }
             cam_fx+=(ax-p.game.width*0.5-cam_fx)*cam_alpha; cam_fy+=(ay-p.game.height*0.5-cam_fy)*cam_alpha;
