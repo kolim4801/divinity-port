@@ -468,8 +468,11 @@ static void init_default_skills_and_charsel(div_retail_ui_t *ui, bool is_bd)
     copy_str(ui->charsel.allowed_chars, sizeof ui->charsel.allowed_chars,
              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ ");
     ui->charsel.has_allowed = true;
-    ui->charsel.headpic_count = 4u;
-    for (uint32_t i = 0; i < 4u; ++i) ui->charsel.headpic_ids[i] = i;
+    static const uint32_t dd_headpics[] = { 1047u, 1051u, 1053u, 1057u, 1060u, 1064u, 1068u, 1071u };
+    static const uint32_t bd_headpics[] = { 1512u, 1513u, 1514u, 1515u };
+    ui->charsel.headpic_count = is_bd ? 4u : 8u;
+    memcpy(ui->charsel.headpic_ids, is_bd ? bd_headpics : dd_headpics,
+           ui->charsel.headpic_count * sizeof ui->charsel.headpic_ids[0]);
 
     static const char *const k_def_skills[6] = {
         "Sword Expertise", "Augment Damage", "Whirlwind",
@@ -510,6 +513,8 @@ void div_retail_ui_free(div_retail_ui_t *ui)
     div_tga_free(&ui->bg_menu);
     div_ml_font_free(&ui->font_title);
     div_ml_font_free(&ui->font_body);
+    if (ui->has_portrait_bank) div_cpacked_bank_close(&ui->portrait_bank);
+    ui->has_portrait_bank = false;
     ui->has_bg_menu = false;
     ui->has_font_title = ui->has_font_body = false;
 }
@@ -529,6 +534,10 @@ div_status_t div_retail_ui_load_dir(div_retail_ui_t *ui, const char *data_dir, b
     ui->has_bg_menu = load_backdrop(data_dir, is_bd ? bd_menu : dd1_menu, &ui->bg_menu);
     ui->has_font_title = load_font(data_dir, title_fonts, &ui->font_title);
     ui->has_font_body = load_font(data_dir, body_fonts, &ui->font_body);
+    char idx[RETAIL_PATH_CAP], blob[RETAIL_PATH_CAP];
+    if (resolve_ci(idx, data_dir, is_bd ? "Static/ImageLists/CPackedi.3c" : "static/imagelists/CPackedi.3c") &&
+        resolve_ci(blob, data_dir, is_bd ? "Static/ImageLists/CPackedb.3c" : "static/imagelists/CPackedb.3c"))
+        ui->has_portrait_bank = div_cpacked_bank_open(&ui->portrait_bank, idx, blob, 4u << 20) == DIV_OK;
     size_t len = 0;
     char *txt = NULL;
     if (!is_bd) {
@@ -565,16 +574,24 @@ void div_retail_ui_set_screen(div_retail_ui_t *ui, div_ui_screen_t screen)
 
 /* --- Drawing helpers (medieval parchment & bronze palette) --- */
 
-static void blit_tga_scaled(const div_tga_image_t *img, div_framebuffer_t *fb)
+static void blit_rgba_scaled(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
+                             div_framebuffer_t *fb, int64_t left, int64_t top, uint32_t w, uint32_t h)
 {
-    if (!img || !img->rgba || !img->width || !img->height ||
-        !fb || !fb->rgba || !fb->width || !fb->height) return;
-    for (uint32_t y = 0; y < fb->height; ++y) {
-        size_t sy = (uint64_t)y * img->height / fb->height;
-        const uint8_t *row = img->rgba + sy * img->width * 4u;
-        uint8_t *dst = fb->rgba + (size_t)y * fb->stride_bytes;
-        for (uint32_t x = 0; x < fb->width; ++x, dst += 4) {
-            size_t sx = (uint64_t)x * img->width / fb->width;
+    int64_t x0 = left < 0 ? 0 : left, y0 = top < 0 ? 0 : top;
+    int64_t x1 = left + w, y1 = top + h;
+    if (x1 > fb->width) x1 = fb->width;
+    if (y1 > fb->height) y1 = fb->height;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (fb->stride_bytes == 0u || (uint64_t)fb->width * 4u > fb->stride_bytes) return;
+    uint64_t row_end = (uint64_t)x1 * 4u;
+    if (row_end > fb->capacity_bytes ||
+        (uint64_t)(y1 - 1) > (fb->capacity_bytes - row_end) / fb->stride_bytes) return;
+    for (int64_t y = y0; y < y1; ++y) {
+        size_t sy = (uint64_t)(y - top) * src_h / h;
+        const uint8_t *row = rgba + sy * src_w * 4u;
+        uint8_t *dst = fb->rgba + (size_t)y * fb->stride_bytes + (size_t)x0 * 4u;
+        for (int64_t x = x0; x < x1; ++x, dst += 4) {
+            size_t sx = (uint64_t)(x - left) * src_w / w;
             const uint8_t *src = row + sx * 4u;
             uint32_t sa = src[3];
             if (sa == 0u) continue;
@@ -594,6 +611,29 @@ static void blit_tga_scaled(const div_tga_image_t *img, div_framebuffer_t *fb)
             }
         }
     }
+}
+
+static void blit_tga_scaled(const div_tga_image_t *img, div_framebuffer_t *fb)
+{
+    if (!img || !img->rgba || !img->width || !img->height || !fb || !fb->rgba) return;
+    blit_rgba_scaled(img->rgba, img->width, img->height, fb, 0, 0, fb->width, fb->height);
+}
+
+void div_ui_blit_sprite_fit(const div_sprite_rgba_t *sp, div_framebuffer_t *fb,
+                           int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (!sp || !sp->rgba || !sp->width || !sp->height || !fb || !fb->rgba || w <= 0 || h <= 0) return;
+    if ((uint64_t)sp->width * (uint64_t)sp->height > sp->rgba_size / 4u) return;
+    uint32_t dw = (uint32_t)w, dh = (uint32_t)h;
+    if ((uint64_t)dw * sp->height > (uint64_t)dh * sp->width)
+        dw = (uint32_t)((uint64_t)dh * sp->width / sp->height);
+    else
+        dh = (uint32_t)((uint64_t)dw * sp->height / sp->width);
+    if (!dw) dw = 1u;
+    if (!dh) dh = 1u;
+    int64_t left = (int64_t)x + ((uint32_t)w - dw) / 2u;
+    int64_t top = (int64_t)y + ((uint32_t)h - dh) / 2u;
+    blit_rgba_scaled(sp->rgba, sp->width, sp->height, fb, left, top, dw, dh);
 }
 
 static void blend_px(div_framebuffer_t *fb, int32_t x, int32_t y, uint32_t rgb, uint8_t alpha)
@@ -765,10 +805,17 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         (void)div_ui_draw_text(fb, layout, l + 20, t + 48, line, valid_name ? 0xf2e2c2ffu : 0xff6060ffu, 1);
 
         draw_box(fb, l + 20, t + 72, 110, 120, 0x261b10u, 0xc8a056u, 255);
-        snprintf(line, sizeof line, "PORTRAIT #%u", hpic);
-        (void)div_ui_draw_text(fb, layout, l + 32, t + 122, line, 0xe8d0a0ffu, 1);
-        snprintf(line, sizeof line, "%s", lname);
-        (void)div_ui_draw_text(fb, layout, l + 32, t + 140, line, 0xc4aa78ffu, 1);
+        div_cpacked_bank_t bank = ui->portrait_bank;
+        const div_sprite_rgba_t *sp = ui->has_portrait_bank ? div_cpacked_bank_get(&bank, hpic) : NULL;
+        bool has_portrait = sp && sp->rgba && sp->width && sp->height;
+        if (has_portrait) {
+            div_ui_blit_sprite_fit(sp, fb, l + 24, t + 76, 102, 94);
+            fill_rect(fb, l + 22, t + 172, 106, 18, 0x261b10u, 255);
+        } else {
+            snprintf(line, sizeof line, "PORTRAIT #%u", hpic);
+            (void)div_ui_draw_text(fb, layout, l + 32, t + 122, line, 0xe8d0a0ffu, 1);
+        }
+        (void)div_ui_draw_text(fb, layout, l + 32, has_portrait ? t + 174 : t + 140, lname, 0xc4aa78ffu, 1);
         draw_btn(fb, layout, body_font, l + 20, t + 200, 110, 24, "NEXT LOOK", false);
         draw_btn(fb, layout, body_font, l + 20, t + 230, 110, 24, "NEXT FACE", false);
 

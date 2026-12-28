@@ -362,6 +362,8 @@ typedef struct {
     bool has_bg_menu;
     div_ml_font_t font_title, font_body;
     bool has_font_title, has_font_body;
+    div_cpacked_bank_t portrait_bank;
+    bool has_portrait_bank;
 } div_retail_ui_t;
 
 /* Caller owns *ui and must initialize with div_retail_ui_init() before use. */
@@ -380,6 +382,8 @@ void div_ui_text_append(char *buf, size_t cap, const char *text, const div_chars
 void div_ui_text_backspace(char *buf, size_t cap);
 div_status_t div_retail_ui_load_dir(div_retail_ui_t *ui, const char *data_dir, bool is_bd);
 void div_retail_ui_set_screen(div_retail_ui_t *ui, div_ui_screen_t screen);
+void div_ui_blit_sprite_fit(const div_sprite_rgba_t *sp, div_framebuffer_t *fb,
+                           int32_t x, int32_t y, int32_t w, int32_t h);
 div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_view_t *view,
                                 div_framebuffer_t *fb, const div_ui_layout_t *layout);
 div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const div_retail_ui_view_t *view,

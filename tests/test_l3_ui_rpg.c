@@ -260,7 +260,33 @@ static void test_ui_draw_and_hit_test(void)
     div_retail_ui_free(&ui);
 }
 
-static void test_ui_backdrop_reload(void)
+static void test_sprite_fit(void)
+{
+    uint8_t src[] = {255, 0, 0, 255, 200, 100, 50, 128};
+    uint8_t pixels[80] = {0};
+    div_sprite_rgba_t sp = {.width = 2, .height = 1, .rgba = src, .rgba_size = sizeof src};
+    div_framebuffer_t fb = {.width = 4, .height = 4, .stride_bytes = 20, .rgba = pixels,
+                            .capacity_bytes = sizeof pixels};
+    sp.rgba_size = 7u;
+    div_ui_blit_sprite_fit(&sp, &fb, 0, 0, 4, 4);
+    CHECK(memcmp(pixels, (uint8_t[4][20]){{0}}, sizeof pixels) == 0);
+    sp.rgba_size = sizeof src;
+    fb.stride_bytes = SIZE_MAX;
+    div_ui_blit_sprite_fit(&sp, &fb, 0, 0, 4, 4);
+    CHECK(memcmp(pixels, (uint8_t[4][20]){{0}}, sizeof pixels) == 0);
+    fb.stride_bytes = 20;
+    memcpy(pixels + 1u * 20u + 4, (uint8_t[]){40, 20, 10, 128}, 4);
+    div_ui_blit_sprite_fit(&sp, &fb, -1, -1, 4, 4);
+    CHECK(memcmp(pixels + 0u * 20u, src, 8) == 0);
+    CHECK(memcmp(pixels + 1u * 20u + 4, (uint8_t[]){147, 73, 37, 192}, 4) == 0);
+    CHECK(memcmp(pixels + 0u * 20u + 12, (uint8_t[8]){0}, 8) == 0);
+    CHECK(memcmp(pixels + 2u * 20u, (uint8_t[20]){0}, 20) == 0);
+    div_ui_blit_sprite_fit(&sp, &fb, 3, 3, 4, 2);
+    CHECK(memcmp(pixels + 3u * 20u + 12, src, 4) == 0 && *(pixels + 3u * 20u + 16) == 0);
+    div_ui_blit_sprite_fit(&sp, &fb, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX);
+}
+
+static void test_ui_assets_reload(void)
 {
     const char *base = getenv("TMPDIR");
     if (!base || !*base) base = ".";
@@ -282,10 +308,26 @@ static void test_ui_backdrop_reload(void)
     FILE *f = fopen(path, "wb");
     CHECK(f && fwrite(tga, 1, sizeof tga, f) == sizeof tga && fclose(f) == 0);
 
+    char portraits[536], idx[560], blob[560];
+    snprintf(portraits, sizeof portraits, "%s/imagelists", assets);
+    CHECK(make_dir(portraits) == 0);
+    snprintf(idx, sizeof idx, "%s/CPackedi.3c", portraits);
+    snprintf(blob, sizeof blob, "%s/CPackedb.3c", portraits);
+    const uint8_t record[56] = {[4] = 2, [8] = 1};
+    /* A four-byte LZO literal containing two RGB565 pixels. */
+    const uint8_t frame[] = {4, 0, 0, 0, 21, 0, 0xf8, 0xe0, 0x07, 17, 0, 0};
+    f = fopen(idx, "wb");
+    CHECK(f && fwrite(record, 1, sizeof record, f) == sizeof record && fclose(f) == 0);
+    f = fopen(blob, "wb");
+    CHECK(f && fwrite(frame, 1, sizeof frame, f) == sizeof frame && fclose(f) == 0);
+
     div_retail_ui_t ui;
     div_retail_ui_init(&ui, false);
-    for (unsigned i = 0; i < 2; ++i)
-        CHECK(div_retail_ui_load_dir(&ui, root, false) == DIV_OK && ui.has_bg_menu);
+    ui.charsel.headpic_ids[0] = 0u; /* The synthetic bank contains only sprite 0. */
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(div_retail_ui_load_dir(&ui, root, false) == DIV_OK && ui.has_bg_menu && ui.has_portrait_bank);
+        CHECK(div_cpacked_bank_get(&ui.portrait_bank, 0) != NULL);
+    }
     div_framebuffer_t fb = {0};
     div_ui_layout_t layout;
     CHECK(div_fb_init(&fb, 384, 256) == DIV_OK);
@@ -296,14 +338,18 @@ static void test_ui_backdrop_reload(void)
     const uint8_t red[] = {255, 0, 0, 255}, green[] = {0, 128, 0, 255};
     CHECK(memcmp(fb.rgba, red, sizeof red) == 0);
     CHECK(memcmp(fb.rgba + (fb.width - 1u) * 4u, green, sizeof green) == 0);
+    div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_CHARGEN);
+    CHECK(div_retail_ui_draw(&ui, NULL, &fb, &layout) == DIV_OK);
+    CHECK(memcmp(fb.rgba + 120u * fb.stride_bytes + 40u * 4u, red, sizeof red) == 0);
     div_fb_clear(&fb, 40, 80, 120, 255);
     div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_INVENTORY);
     CHECK(div_retail_ui_draw(&ui, NULL, &fb, &layout) == DIV_OK);
     CHECK(memcmp(fb.rgba, (const uint8_t[]){21, 36, 51, 255}, 4) == 0);
     div_fb_free(&fb);
     div_retail_ui_free(&ui);
-    CHECK(!ui.has_bg_menu && !ui.bg_menu.rgba);
+    CHECK(!ui.has_bg_menu && !ui.bg_menu.rgba && !ui.has_portrait_bank && !ui.portrait_bank.state);
     div_retail_ui_free(&ui);
+    CHECK(remove(idx) == 0 && remove(blob) == 0 && remove_dir(portraits) == 0);
     CHECK(remove(path) == 0 && remove_dir(assets) == 0 && remove_dir(root) == 0);
 }
 
@@ -502,7 +548,8 @@ int main(void)
     test_parsers_and_name_rules();
     test_text_input();
     test_ui_draw_and_hit_test();
-    test_ui_backdrop_reload();
+    test_sprite_fit();
+    test_ui_assets_reload();
     test_rpg_mechanics_and_ai();
     test_save_v2_and_v3_roundtrip();
     puts("test_l3_ui_rpg: PASS");

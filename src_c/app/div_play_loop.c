@@ -759,11 +759,55 @@ static void draw_panel(div_framebuffer_t *fb, int x, int y, int w, int h, uint32
     fill(fb,x,y,w,h,border_rgb,alpha); fill(fb,x+2,y+2,w-4,h-4,0x463822u,alpha);
     fill(fb,x+3,y+3,w-6,h-6,bg_rgb,alpha); fill(fb,x+3,y+3,w-6,25,0x2b2319u,alpha);
 }
-static int draw_wrapped_text(div_framebuffer_t *fb, const div_ui_layout_t *ui, int x, int y, int width, int bottom, const char *s)
+static int retail_dialog_line_height(const div_framebuffer_t *fb, const div_ml_font_t *font,
+                                     int w, int h, const char *text)
+{
+    if (!font || !font->raw || fb->stride_bytes > UINT32_MAX) return 0;
+    int height = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if (*p == ' ') continue;
+        if (*p < 32u || *p >= 127u) return 0;
+        const div_ml_glyph_t *g = &font->glyphs[*p];
+        if (!g->width || !g->height || !g->file_offset || g->height > h) return 0;
+        if (g->height > height) height = g->height;
+    }
+    if (!height || div_ml_font_measure(font, text) > w) return 0;
+    return height;
+}
+
+static int draw_retail_dialog_line(div_framebuffer_t *fb, const div_ml_font_t *font,
+                                   int x, int y, int w, int h, const char *text, uint32_t rgb)
+{
+    int height = retail_dialog_line_height(fb, font, w, h, text);
+    if (height)
+        (void)div_ml_font_draw_rgba(font, fb->rgba, fb->width, fb->height,
+                                   (uint32_t)fb->stride_bytes, x, y, text, rgb);
+    return height;
+}
+
+static int draw_wrapped_text(div_framebuffer_t *fb, const div_ui_layout_t *ui, int x, int y,
+                             int width, int bottom, const char *s, const div_ml_font_t *font)
 {
     int limit=width/8; char line[256];
     if (limit<1) return y;
     if (limit>(int)sizeof line-1) limit=(int)sizeof line-1;
+    const char *rem = s;
+    int total_y = y;
+    bool use_retail = font != NULL;
+    while (use_retail && *rem && total_y+8<=bottom) {
+        while (*rem==' ' || *rem=='\n' || *rem=='\r') ++rem;
+        if (!*rem) break;
+        int n=0, last=-1;
+        while (rem[n] && rem[n]!='\n' && rem[n]!='\r' && n<limit) { if (rem[n]==' ') last=n; ++n; }
+        if (n==limit && rem[n] && rem[n]!=' ' && last>0) n=last;
+        memcpy(line,rem,(size_t)n); line[n]='\0';
+        int height = retail_dialog_line_height(fb, font, width, bottom-total_y, line);
+        if (!height) { use_retail = false; break; }
+        total_y += height > 12 ? height + 2 : 14;
+        rem += n;
+    }
+    while (*rem==' ' || *rem=='\n' || *rem=='\r') ++rem;
+    if (*rem || total_y > bottom) use_retail = false;
     while (*s && y+8<=bottom) {
         while (*s==' ' || *s=='\n' || *s=='\r') ++s;
         if (!*s) break;
@@ -771,7 +815,13 @@ static int draw_wrapped_text(div_framebuffer_t *fb, const div_ui_layout_t *ui, i
         while (s[n] && s[n]!='\n' && s[n]!='\r' && n<limit) { if (s[n]==' ') last=n; ++n; }
         if (n==limit && s[n] && s[n]!=' ' && last>0) n=last;
         memcpy(line,s,(size_t)n); line[n]='\0';
-        (void)div_ui_draw_text(fb,ui,x,y,line,0xffffffffu,1); y+=14; s+=n;
+        int height = use_retail ? retail_dialog_line_height(fb, font, width, bottom-y, line) : 0;
+        if (use_retail)
+            (void)div_ml_font_draw_rgba(font, fb->rgba, fb->width, fb->height,
+                                       (uint32_t)fb->stride_bytes, x, y, line, 0xffffffu);
+        else (void)div_ui_draw_text(fb,ui,x,y,line,0xffffffffu,1);
+        y += height > 12 ? height + 2 : 14;
+        s += n;
     }
     return y;
 }
@@ -2003,7 +2053,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     draw_box(&p.game,x,y,sw-4,sh-4,0x29241du,0x9c7b42u);
                     if (i<sim.item_count) {
                         div_sim_item_t *item=&sim.items[i];
-                        (void)draw_wrapped_text(&p.game,&ui,x+4,y+5,sw-12,y+sh-24,item->name);
+                        (void)draw_wrapped_text(&p.game,&ui,x+4,y+5,sw-12,y+sh-24,item->name,NULL);
                         snprintf(line,sizeof line,"%s%s",item->equipped?"*":"",item->qty>1?" x":"");
                         if (item->qty>1) snprintf(line,sizeof line,"%s x%d",item->equipped?"*":"",item->qty);
                         (void)div_ui_draw_text(&p.game,&ui,x+4,y+sh-20,line,0xffffffffu,1);
@@ -2031,11 +2081,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 const div_story_quest_t *selq=div_story_runtime_journal_get(&story,p.journal_sel);
                 y=t+h-92;
                 if (selq && selq->description[0]) {
-                    y=draw_wrapped_text(&p.game,&ui,l+12,y,w-24,t+h-38,selq->description);
+                    y=draw_wrapped_text(&p.game,&ui,l+12,y,w-24,t+h-38,selq->description,NULL);
                 } else {
                     const char *lore[32]; size_t n=collect_text_lines(&story.text_table,lore,32);
                     for (size_t i=0;i<n;i++) if (!strchr(lore[i],'|')) {
-                        y=draw_wrapped_text(&p.game,&ui,l+12,y,w-24,t+h-38,lore[i]); break;
+                        y=draw_wrapped_text(&p.game,&ui,l+12,y,w-24,t+h-38,lore[i],NULL); break;
                     }
                 }
                 if (selq && selq->reward[0]) {
@@ -2166,35 +2216,35 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 snprintf(line,sizeof line,"(%" PRId64 ", %" PRId64 ") explored=%u roofs=%u automap=%ux%u notes=%u",tx,ty,sim.shroud_explored_count,p.retail_gfx.roofs.count,p.retail_gfx.automap.width,p.retail_gfx.automap.height,p.retail_gfx.usernotes.count);
                 (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-20,line,0xffffffffu,1);
             } else if (p.modal==5) {
-                /* Double-beveled bronze ornamental portrait frame badge. */
                 int px=l+12, py=t+34, pw=48, ph=48;
                 uint32_t shash=0u;
                 for (const char *sc=active_dlg.speaker; *sc; ++sc) shash = shash * 33u + (unsigned char)*sc;
-                uint32_t accent = bd
-                    ? ((shash & 1u) ? 0x5078b0u : 0x705898u)
-                    : ((shash & 1u) ? 0xb87838u : 0x508850u);
                 draw_box(&p.game,px-1,py-1,pw+2,ph+2,0x100c08u,0x5c4220u);
                 draw_box(&p.game,px,py,pw,ph,0x1e160eu,0xc8a258u);
-                fill(&p.game,px+4,py+4,pw-8,ph-8,accent,80);
-                fill(&p.game,px+3,py+3,3,3,0xe8c878u,255);
-                fill(&p.game,px+pw-6,py+3,3,3,0xe8c878u,255);
-                fill(&p.game,px+3,py+ph-6,3,3,0xe8c878u,255);
-                fill(&p.game,px+pw-6,py+ph-6,3,3,0xe8c878u,255);
-                char initials[3] = { '?', '\0', '\0' };
-                if (active_dlg.speaker[0]) {
-                    initials[0] = (char)toupper((unsigned char)active_dlg.speaker[0]);
-                    const char *sp = strchr(active_dlg.speaker, ' ');
-                    if (sp && sp[1]) initials[1] = (char)toupper((unsigned char)sp[1]);
-                    else if (active_dlg.speaker[1]) initials[1] = (char)toupper((unsigned char)active_dlg.speaker[1]);
+                {
+                    uint32_t accent = bd
+                        ? ((shash & 1u) ? 0x5078b0u : 0x705898u)
+                        : ((shash & 1u) ? 0xb87838u : 0x508850u);
+                    fill(&p.game,px+4,py+4,pw-8,ph-8,accent,80);
+                    fill(&p.game,px+3,py+3,3,3,0xe8c878u,255);
+                    fill(&p.game,px+pw-6,py+3,3,3,0xe8c878u,255);
+                    fill(&p.game,px+3,py+ph-6,3,3,0xe8c878u,255);
+                    fill(&p.game,px+pw-6,py+ph-6,3,3,0xe8c878u,255);
+                    char initials[3] = { '?', '\0', '\0' };
+                    if (active_dlg.speaker[0]) {
+                        initials[0] = (char)toupper((unsigned char)active_dlg.speaker[0]);
+                        const char *space = strchr(active_dlg.speaker, ' ');
+                        if (space && space[1]) initials[1] = (char)toupper((unsigned char)space[1]);
+                        else if (active_dlg.speaker[1]) initials[1] = (char)toupper((unsigned char)active_dlg.speaker[1]);
+                    }
+                    uint32_t iw = div_ui_measure_text_w(initials, 2);
+                    (void)div_ui_draw_text(&p.game,&ui,px+(pw-(int)iw)/2,py+17,initials,0xffffe8b0u,2);
                 }
-                uint32_t iw = div_ui_measure_text_w(initials, 2);
-                (void)div_ui_draw_text(&p.game,&ui,px+(pw-(int)iw)/2,py+17,initials,0xffffe8b0u,2);
-                /* Speaker header using retail ML_FONT_01 when available. */
+                const div_ml_font_t *font = p.retail_ui.has_font_body ? &p.retail_ui.font_body : NULL;
+                const div_ml_font_t *speaker_fallback = p.retail_gfx.has_font ? &p.retail_gfx.font : NULL;
                 int sx=l+70, sy=t+36;
-                if (p.retail_gfx.has_font && active_dlg.speaker[0] &&
-                    p.retail_gfx.font.glyphs[(unsigned char)active_dlg.speaker[0]].width > 0u)
-                    (void)div_ml_font_draw_rgba(&p.retail_gfx.font,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,sx,sy,active_dlg.speaker,0xffd888u);
-                else
+                if (!draw_retail_dialog_line(&p.game, font, sx, sy, w-82, 18, active_dlg.speaker, 0xffd888u) &&
+                    !draw_retail_dialog_line(&p.game, speaker_fallback, sx, sy, w-82, 18, active_dlg.speaker, 0xffd888u))
                     (void)div_ui_draw_text(&p.game,&ui,sx,sy+2,active_dlg.speaker,0xffffd888u,1);
                 fill(&p.game,sx,t+54,w-82,1,0x9c7b42u,255);
                 if (p.dlg_history_count>0u) {
@@ -2204,7 +2254,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     (void)div_ui_draw_text(&p.game,&ui,sx,t+60,bd?"Beyond Divinity Dialogue":"Divine Divinity Dialogue",0xff908070u,1);
                 }
                 fill(&p.game,l+12,t+88,w-24,1,0x6a5028u,255);
-                (void)draw_wrapped_text(&p.game,&ui,l+12,t+94,w-24,t+h-84,active_dlg.body);
+                (void)draw_wrapped_text(&p.game,&ui,l+12,t+94,w-24,t+h-84,active_dlg.body,font);
                 for (uint32_t i=0;i<active_dlg.choice_count && i<5;i++) {
                     int cy=t+h-76+(int)i*14;
                     draw_box(&p.game,l+12,cy,w-24,13,i==0?0x332618u:0x241c13u,i==0?0xd8b264u:0x7c6034u);
