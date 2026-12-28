@@ -101,6 +101,7 @@ bool div_world_sim_repair_all(div_world_sim_t *, char *, size_t);
 bool div_world_sim_alchemy(div_world_sim_t *, char *, size_t);
 bool div_world_sim_alchemy_recipe(div_world_sim_t *, uint32_t recipe_idx, char *, size_t);
 bool div_world_sim_enchant(div_world_sim_t *, char *, size_t);
+bool div_world_sim_item_is_charm(const div_sim_item_t *it);
 bool div_world_sim_socket_charm(div_world_sim_t *, uint32_t gear_idx, uint32_t charm_idx, char *, size_t);
 int32_t div_world_sim_carry_weight(const div_world_sim_t *);
 int32_t div_world_sim_max_carry_weight(const div_world_sim_t *);

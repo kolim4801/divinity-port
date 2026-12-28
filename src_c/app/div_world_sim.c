@@ -14,6 +14,7 @@
 #endif
 
 #include "div_world_sim.h"
+#include <ctype.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stddef.h>
@@ -273,16 +274,20 @@ static void sync_bd_soulforge(div_world_sim_t *s, bool use_dk) {
  (void)div_ada_campaign_soulforge_sync((uint32_t)hp, (uint32_t)max_hp);
 }
 static void apply_bd_soulforge_damage(div_world_sim_t *s, bool dk_ctrl, int dmg) {
+ if (dmg <= 0) return;
  uint32_t lethal = 0, shp = 0;
  (void)div_ada_campaign_soulforge_damage(dk_ctrl ? 1u : 0u, (uint32_t)dmg, &lethal, &shp);
- int32_t next_hp = (shp > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)shp;
- s->hero.hp = next_hp < s->hero.max_hp ? next_hp : s->hero.max_hp;
- s->dk_hero.hp = next_hp < s->dk_hero.max_hp ? next_hp : s->dk_hero.max_hp;
- if (lethal || next_hp <= 0) {
+ s->hero.hp = dmg >= s->hero.hp ? 0 : s->hero.hp - dmg;
+ s->dk_hero.hp = dmg >= s->dk_hero.hp ? 0 : s->dk_hero.hp - dmg;
+ int32_t max_hp = s->hero.max_hp < s->dk_hero.max_hp ? s->hero.max_hp : s->dk_hero.max_hp;
+ if (max_hp < 1) max_hp = 1;
+ if (lethal || shp == 0u || s->hero.hp <= 0 || s->dk_hero.hp <= 0) {
   s->hero.hp = 0;
   s->dk_hero.hp = 0;
   s->game_over = true;
  }
+ int32_t hp = s->hero.hp < s->dk_hero.hp ? s->hero.hp : s->dk_hero.hp;
+ (void)div_ada_campaign_soulforge_sync((uint32_t)hp, (uint32_t)max_hp);
 }
 /* Caller must pass uninitialized/zeroed storage; call div_world_sim_free() before re-initializing an active sim. */
 void div_world_sim_init(div_world_sim_t *s,bool bd,bool joined,double x,double y) {
@@ -509,11 +514,22 @@ bool div_world_sim_alchemy_recipe(div_world_sim_t *s,uint32_t recipe_idx,char *o
 bool div_world_sim_alchemy(div_world_sim_t *s,char *out,size_t cap){
  return div_world_sim_alchemy_recipe(s,0u,out,cap);
 }
+bool div_world_sim_item_is_charm(const div_sim_item_t *it) {
+ if (!it || it->qty <= 0 || it->kind != DIV_ITEM_MISC) return false;
+ const char *needle = "charm";
+ for (const char *p = it->name; *p; ++p) {
+  if (p != it->name && isalnum((unsigned char)p[-1])) continue;
+  size_t i = 0u;
+  while (needle[i] && p[i] && tolower((unsigned char)p[i]) == needle[i]) ++i;
+  if (!needle[i] && !isalnum((unsigned char)p[i])) return true;
+ }
+ return false;
+}
 bool div_world_sim_socket_charm(div_world_sim_t *s,uint32_t gear_idx,uint32_t charm_idx,char *out,size_t cap){
  if(!s || gear_idx>=div_world_sim_total_items(s) || charm_idx>=div_world_sim_total_items(s)) return false;
  div_sim_item_t *g=div_world_sim_item_at(s, gear_idx), *c=div_world_sim_item_at(s, charm_idx);
  if(g->qty<=0 || (g->kind!=DIV_ITEM_WEAPON && g->kind!=DIV_ITEM_ARMOR)){ msg(out,cap,"Select weapon or armor"); return false; }
- if(c->kind!=DIV_ITEM_MISC || c->qty<=0){ msg(out,cap,"Select a charm"); return false; }
+ if(!div_world_sim_item_is_charm(c)){ msg(out,cap,"Select a charm"); return false; }
  if(g->charm_bonus>=20u){ msg(out,cap,"All charm sockets full"); return false; }
  c->qty--; g->charm_bonus = g->charm_bonus > 15u ? 20u : (uint8_t)(g->charm_bonus + 5u);
  div_world_sim_recalc_stats(s);
@@ -650,7 +666,7 @@ bool div_world_sim_enchant(div_world_sim_t *s,char *out,size_t cap){
  for(uint32_t i=0;i<div_world_sim_total_items(s);i++){
   if(div_world_sim_item_at(s, i)->qty<=0) continue;
   if(div_world_sim_item_at(s, i)->equipped && div_world_sim_item_at(s, i)->kind==DIV_ITEM_WEAPON) widx=(int32_t)i;
-  if(div_world_sim_item_at(s, i)->kind==DIV_ITEM_MISC && div_world_sim_item_at(s, i)->qty>0 && cidx<0) cidx=(int32_t)i;
+  if(div_world_sim_item_is_charm(div_world_sim_item_at(s, i)) && cidx<0) cidx=(int32_t)i;
  }
  if(widx<0){ msg(out,cap,"Equip a weapon first"); return false; }
  if(div_world_sim_item_at(s, widx)->charm_bonus>=20u){ msg(out,cap,"Weapon already at max enchant"); return false; }

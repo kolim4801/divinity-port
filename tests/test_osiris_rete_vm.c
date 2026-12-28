@@ -9,6 +9,40 @@
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "CHECK failed at line %d: %s\n", __LINE__, #expr); abort(); } } while (0)
 
 typedef struct {
+    div_osiris_runtime_t *rt;
+    const div_osiris_story_db_t *db;
+    uint32_t calls;
+} reentrant_ctx_t;
+
+static void reentrant_action(void *user, const div_osi_rt_action_t *act)
+{
+    reentrant_ctx_t *ctx = user;
+    ++ctx->calls;
+    if (act->rule_node_id == 3u)
+        (void)div_osiris_rt_fire_event(ctx->rt, ctx->db, "Fact", NULL, 0, NULL, 0);
+}
+
+typedef struct {
+    div_osiris_story_db_t *db;
+    uint32_t calls;
+    char first[48], second[48];
+} free_graph_ctx_t;
+
+static void free_graph_action(void *user, const div_osi_rt_action_t *act)
+{
+    free_graph_ctx_t *ctx = user;
+    if (ctx->calls++ == 0u) {
+        memcpy(ctx->first, act->action_name, sizeof(ctx->first));
+        free(ctx->db->rete_graph);
+        ctx->db->rete_graph = NULL;
+        ctx->db->parsed_rete_count = 0u;
+    } else {
+        memcpy(ctx->second, act->action_name, sizeof(ctx->second));
+    }
+}
+
+
+typedef struct {
     uint8_t *data;
     size_t len, cap;
 } buf_t;
@@ -150,17 +184,23 @@ static void build_synthetic_story(buf_t *b)
 }
 
 typedef struct {
-    int hp_calls, dlg_calls, tr_calls, quest_calls, flag_calls;
+    int hp_calls, dlg_calls, tr_calls, quest_calls, flag_calls, enemy_calls, rete_calls;
     int last_hp, last_gold, last_qstat;
+    char last_hp_target[48];
+    char last_flag[48];
+    char last_action[48];
+    int32_t last_flag_value;
 } cb_log_t;
 
-static void cb_hp(void *u, const char *n, int32_t hp) { cb_log_t *l = u; (void)n; l->hp_calls++; l->last_hp = hp; }
+static void cb_hp(void *u, const char *n, int32_t hp) { cb_log_t *l = u; l->hp_calls++; l->last_hp = hp; (void)snprintf(l->last_hp_target, sizeof(l->last_hp_target), "%s", n); }
 static void cb_dlg(void *u, const char *n, const char *d) { cb_log_t *l = u; (void)n; (void)d; l->dlg_calls++; }
 static void cb_tr(void *u, const char *n, const char *t, int32_t b, int32_t s, int32_t g) {
     cb_log_t *l = u; (void)n; (void)t; (void)b; (void)s; l->tr_calls++; l->last_gold = g;
 }
 static void cb_q(void *u, const char *q, int32_t st) { cb_log_t *l = u; (void)q; l->quest_calls++; l->last_qstat = st; }
-static void cb_flag(void *u, const char *f, int32_t v) { cb_log_t *l = u; (void)f; (void)v; l->flag_calls++; }
+static void cb_flag(void *u, const char *f, int32_t v) { cb_log_t *l = u; l->flag_calls++; l->last_flag_value = v; (void)snprintf(l->last_flag, sizeof(l->last_flag), "%s", f); }
+static void cb_enemy(void *u, const char *n, const char *a) { cb_log_t *l = u; (void)n; (void)a; l->enemy_calls++; }
+static void cb_rete(void *u, const char *a) { cb_log_t *l = u; l->rete_calls++; (void)snprintf(l->last_action, sizeof(l->last_action), "%s", a); }
 
 int main(void)
 {
@@ -196,7 +236,8 @@ int main(void)
     cb_log_t log = {0};
     div_story_callbacks_t cbs = {
         .on_set_hp = cb_hp, .on_start_dialog = cb_dlg,
-        .on_set_trader = cb_tr, .on_quest_update = cb_q, .on_set_flag = cb_flag
+        .on_set_trader = cb_tr, .on_quest_update = cb_q, .on_set_flag = cb_flag,
+        .on_set_enemy = cb_enemy, .on_rete_action = cb_rete
     };
     uint32_t disp = div_story_runtime_execute_init_goals(&rt, &cbs, &log);
     CHECK(disp >= 4u);
@@ -223,6 +264,137 @@ int main(void)
     CHECK(div_story_runtime_fire_event(&rt, DIV_OSI_EV_GLOBAL_FLAG_SET, "FL_Syn", 1, 0, &cbs, &log) == 1u);
     CHECK(log.flag_calls == 1);
 
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_name = "SetHitpoints" }
+        };
+        div_story_runtime_t bridge = {0};
+        bridge.has_story_db = true;
+        bridge.story_db.rete_graph = nodes;
+        bridge.story_db.parsed_rete_count = 2u;
+        CHECK(div_story_runtime_fire_event(&bridge, DIV_OSI_EV_NEW_HOUR, "Hero", 42, 0, &cbs, &log) == 1u);
+        CHECK(log.rete_calls == 1 && strcmp(log.last_action, "SetHitpoints") == 0);
+        CHECK(log.hp_calls == 1 && log.last_hp == 120 && log.enemy_calls == 0 && log.flag_calls == 1);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "GlobalFlagSet" },
+            { .id = 2u, .node_type = 7u, .action_name = "GlobalClearFlag" }
+        };
+        div_story_runtime_t bridge = {0};
+        int32_t value = -1;
+        bridge.has_story_db = true;
+        bridge.story_db.rete_graph = nodes;
+        bridge.story_db.parsed_rete_count = 2u;
+        CHECK(div_story_runtime_fire_event(&bridge, DIV_OSI_EV_GLOBAL_FLAG_SET, "GlobalClearFlag", 42, 0, NULL, NULL) == 2u);
+        CHECK(div_osiris_rt_get_flag(&bridge.osiris_rt, "GlobalClearFlag", &value) && value == 42);
+        cb_log_t flag_log = {0};
+        CHECK(div_story_runtime_fire_event(&bridge, DIV_OSI_EV_NEW_HOUR, "Hero", 42, 0, &cbs, &flag_log) == 0u);
+        (void)snprintf(nodes[0].name, sizeof(nodes[0].name), "%s", "NewHour");
+        CHECK(div_story_runtime_fire_event(&bridge, DIV_OSI_EV_NEW_HOUR, "Hero", 42, 0, &cbs, &flag_log) == 1u);
+        CHECK(flag_log.rete_calls == 1 && strcmp(flag_log.last_action, "GlobalClearFlag") == 0);
+        CHECK(flag_log.flag_calls == 0 && flag_log.hp_calls == 0 && flag_log.enemy_calls == 0);
+        CHECK(div_osiris_rt_get_flag(&bridge.osiris_rt, "GlobalClearFlag", &value) && value == 42);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 3u, .name = "First" },
+            { .id = 2u, .node_type = 1u, .target_id = 3u, .name = "Fact" },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "And" },
+            { .id = 5u, .node_type = 2u, .target_id = 6u, .name = "Check" },
+            { .id = 6u, .node_type = 5u, .left_id = 5u, .right_id = 2u, .target_id = 7u },
+            { .id = 7u, .node_type = 7u, .action_name = "NotAnd" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 7u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[4];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "Alice", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fact", "Alice", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "Bob", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", "Bob", 0, acts, 4) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fact", "\x80", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "\x81", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", " ", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "\x80", 0, acts, 4) == 1u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fact", "\x01", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "\x01", 0, acts, 4) == 1u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", "alice", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "alice", 0, acts, 4) == 1u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", NULL, 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "", 0, acts, 4) == 1u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "Bob", 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "Alice", 1, acts, 4) == 0u);
+        const char *long_subject = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-long-subject-A";
+        const char *other_subject = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-long-subject-B";
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fact", long_subject, 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", long_subject, 0, acts, 4) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", long_subject, 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", other_subject, 0, acts, 4) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", other_subject, 0, acts, 4) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 1u, .target_id = 4u, .name = "DB1" },
+            { .id = 2u, .node_type = 1u, .target_id = 4u, .name = "DB2" },
+            { .id = 3u, .node_type = 1u, .target_id = 5u, .name = "DB3" },
+            { .id = 4u, .node_type = 4u, .left_id = 1u, .right_id = 2u },
+            { .id = 5u, .node_type = 4u, .left_id = 4u, .right_id = 3u, .target_id = 6u },
+            { .id = 6u, .node_type = 7u, .action_name = "Joined" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 6u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB1", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB2", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB3", NULL, 0, NULL, 0) == 1u);
+        div_osiris_rt_init(&ort);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB3", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB1", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB2", NULL, 0, NULL, 0) == 1u);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 1u, .name = "Fact" },
+            { .id = 2u, .node_type = 2u, .target_id = 3u, .name = "Check" },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "Joined" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        for (int32_t i = 0; i < 45; ++i)
+            (void)div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, i, NULL, 0);
+        CHECK(ort.fact_count == 45u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", NULL, 44, acts, 1) == 1u);
+        CHECK(strcmp(acts[0].action_name, "Joined") == 0);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 1u, .target_id = 3u, .name = "Left" },
+            { .id = 2u, .node_type = 1u, .name = "Right" },
+            { .id = 3u, .node_type = 5u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
+            { .id = 4u, .node_type = 4u, .left_id = 3u, .right_id = 5u, .target_id = 6u },
+            { .id = 5u, .node_type = 1u, .target_id = 4u, .name = "Trigger" },
+            { .id = 6u, .node_type = 7u, .action_name = "Rule" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 6u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Left", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Trigger", NULL, 0, NULL, 0) == 1u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Right", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Trigger", NULL, 0, NULL, 0) == 0u);
+    }
+
     /* Exercise compiled RETE graph runtime: Event -> AND join -> Rule action + NOT-AND + flag/defdlg */
     {
         div_osiris_rete_node_t syn_nodes[5];
@@ -238,8 +410,9 @@ int main(void)
         div_osi_rt_action_t acts[8];
         /* Only Time active -> AND does not fire */
         CHECK(div_osiris_rt_fire_event(&ort, &rdb, "Time", NULL, 12, acts, 8) == 0u);
-        /* Now NewHour fires -> AND fires UpdateTime rule! */
-        uint32_t nf = div_osiris_rt_fire_event(&ort, &rdb, "NewHour", NULL, 13, acts, 8);
+        CHECK(div_osiris_rt_fire_event(&ort, &rdb, "NewHour", NULL, 13, acts, 8) == 0u);
+        /* Matching arguments activate the AND join. */
+        uint32_t nf = div_osiris_rt_fire_event(&ort, &rdb, "NewHour", NULL, 12, acts, 8);
         CHECK(nf == 1u && strcmp(acts[0].action_name, "UpdateTime") == 0);
         CHECK(ort.total_rules_fired == 1u && ort.total_steps > 0u && ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
         int32_t fval = 0;
@@ -249,6 +422,658 @@ int main(void)
         const char *dd = div_osiris_rt_get_default_dialog(&ort, "npc_hero");
         CHECK(dd != NULL && strcmp(dd, "DLG_Updated") == 0);
         CHECK(div_osiris_rt_has_fact(&ort, "NewHour"));
+    }
+
+    /* A left-less NOT-AND can be an explicit rule parent. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 1u, .name = "Fact" },
+            { .id = 2u, .node_type = 2u, .target_id = 4u, .name = "Event" },
+            { .id = 3u, .node_type = 5u, .right_id = 1u },
+            { .id = 4u, .node_type = 7u, .left_id = 3u, .action_name = "Allowed" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
+        (void)div_osiris_rt_assert_fact(&ort, "Fact", NULL, 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
+    }
+
+    /* Positive pass-through activation precedes negation. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "Go" },
+            { .id = 2u, .node_type = 2u, .target_id = 3u, .name = "Other" },
+            { .id = 3u, .node_type = 3u },
+            { .id = 4u, .node_type = 5u, .left_id = 1u, .right_id = 3u, .target_id = 5u },
+            { .id = 5u, .node_type = 7u, .action_name = "Blocked" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 5u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Go", NULL, 0, NULL, 0) == 0u);
+    }
+
+    /* Missing left input must exclude the negated incoming DB edge. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 3u, .name = "Event" },
+            { .id = 2u, .node_type = 1u, .target_id = 3u, .name = "Fact" },
+            { .id = 3u, .node_type = 5u, .right_id = 2u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "Action" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
+        (void)div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, 0, NULL, 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
+    }
+
+    /* A direct event can trigger a rule whose explicit DB parent is stored. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 1u, .name = "Fact" },
+            { .id = 2u, .node_type = 2u, .target_id = 3u, .name = "Event" },
+            { .id = 3u, .node_type = 7u, .left_id = 1u, .action_name = "Action" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 3u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
+        (void)div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, 0, NULL, 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
+    }
+
+    /* Rule targets chain within the same event. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "Event" },
+            { .id = 2u, .node_type = 7u, .target_id = 3u, .action_name = "First" },
+            { .id = 3u, .node_type = 7u, .action_name = "Second" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 3u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 2u);
+    }
+
+    /* An event entering either traversal order resolves an incoming-edge cycle. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 3u, .target_id = 2u },
+            { .id = 2u, .node_type = 3u, .target_id = 1u },
+            { .id = 3u, .node_type = 2u, .target_id = 2u, .name = "Event" },
+            { .id = 4u, .node_type = 7u, .left_id = 1u, .action_name = "Action" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
+        div_osiris_rete_node_t swap = nodes[0]; nodes[0] = nodes[1]; nodes[1] = swap;
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
+    }
+
+    /* A 64-node pass-through cycle uses a bounded worklist. */
+    {
+        const uint32_t size = 64u;
+        div_osiris_rete_node_t *nodes = calloc((size_t)size + 2u, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        for (uint32_t i = 0u; i < size; ++i)
+            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 3u, .target_id = (i + 1u) % size + 1u };
+        nodes[size] = (div_osiris_rete_node_t){ .id = size + 1u, .node_type = 2u, .target_id = 1u, .name = "Event" };
+        nodes[size + 1u] = (div_osiris_rete_node_t){ .id = size + 2u, .node_type = 7u, .left_id = size, .action_name = "Rule" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = size + 2u };
+        div_osiris_runtime_t ort = {0};
+        uint32_t fired = div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0);
+        CHECK(fired == 1u && ort.total_steps < 512u);
+        free(nodes);
+    }
+
+    /* A filter preserves BFS action order even with reversed rule storage. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 4u, .node_type = 7u, .action_name = "Second" },
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "Event" },
+            { .id = 3u, .node_type = 6u, .target_id = 4u },
+            { .id = 2u, .node_type = 7u, .target_id = 3u, .action_name = "First" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t actions[2];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, actions, 2u) == 2u &&
+              actions[0].rule_node_id == 2u && actions[1].rule_node_id == 4u);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[142] = {0};
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .target_id = 2u, .name = "Chain140" };
+        for (uint32_t i = 1u; i <= 140u; ++i)
+            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 6u, .left_id = i, .target_id = i + 2u };
+        nodes[141] = (div_osiris_rete_node_t){ .id = 142u, .node_type = 7u, .left_id = 141u, .action_name = "End140" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 142u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Chain140", NULL, 0, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "End140") == 0);
+    }
+    {
+        div_osiris_rete_node_t *nodes = calloc(16385u, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .target_id = 2u, .name = "HighIdx" };
+        nodes[16384] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 7u, .action_name = "HighRule" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 16385u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "HighIdx", NULL, 0, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "HighRule") == 0);
+        free(nodes);
+    }
+
+    /* A stored fact satisfies a cycle before a new event enters it. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 3u, .target_id = 2u },
+            { .id = 2u, .node_type = 3u, .target_id = 1u },
+            { .id = 3u, .node_type = 1u, .target_id = 1u, .name = "Fact" },
+            { .id = 4u, .node_type = 2u, .target_id = 2u, .name = "Event" },
+            { .id = 5u, .node_type = 7u, .left_id = 1u, .action_name = "Action" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 5u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        (void)div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, 0, NULL, 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
+    }
+
+    /* Nested events cannot change the outer event's already evaluated rules. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 3u, .name = "Event" },
+            { .id = 2u, .node_type = 1u, .name = "Fact" },
+            { .id = 3u, .node_type = 7u, .action_name = "First" },
+            { .id = 4u, .node_type = 7u, .left_id = 2u, .right_id = 1u, .action_name = "Second" }
+        };
+        div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
+        div_osiris_runtime_t ort = {0};
+        reentrant_ctx_t ctx = { .rt = &ort, .db = &graph };
+        CHECK(div_osiris_rt_fire_event_cb(&ort, &graph, "Event", NULL, 0, reentrant_action, &ctx) == 1u && ctx.calls == 1u);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 16u, .node_type = 5u, .left_id = 1u, .right_id = 15u },
+            { .id = 15u, .node_type = 5u, .left_id = 1u, .right_id = 14u },
+            { .id = 14u, .node_type = 5u, .left_id = 1u, .right_id = 13u },
+            { .id = 13u, .node_type = 5u, .left_id = 1u, .right_id = 12u },
+            { .id = 12u, .node_type = 5u, .left_id = 1u, .right_id = 11u },
+            { .id = 11u, .node_type = 5u, .left_id = 1u, .right_id = 2u },
+            { .id = 1u, .node_type = 2u, .target_id = 20u, .name = "Chain" },
+            { .id = 2u, .node_type = 1u, .name = "Seed" },
+            { .id = 20u, .node_type = 7u, .left_id = 16u, .action_name = "ChainAction" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 9u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Seed", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Chain", NULL, 0, NULL, 0) == 1u);
+    }
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "False" },
+            { .id = 2u, .node_type = 2u, .target_id = 3u, .name = "Trigger" },
+            { .id = 3u, .node_type = 6u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "Unexpected" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Trigger", NULL, 0, NULL, 0) == 0u);
+    }
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Known" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 1u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Known", NULL, 0, NULL, 0) == 0u);
+        uint64_t steps_before = ort.total_steps;
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Unknown", NULL, 0, NULL, 0) == 0u);
+        CHECK(steps_before == ort.total_steps);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Event" },
+            { .id = 2u, .node_type = 6u, .right_id = 1u },
+            { .id = 3u, .node_type = 7u, .left_id = 2u, .action_name = "Rule" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
+    }
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Event" },
+            { .id = 2u, .node_type = 2u, .name = "Event" },
+            { .id = 3u, .node_type = 5u, .left_id = 1u, .right_id = 4u },
+            { .id = 4u, .node_type = 5u, .left_id = 2u, .right_id = 3u },
+            { .id = 5u, .node_type = 7u, .left_id = 3u, .action_name = "Rule" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
+        div_osiris_rete_node_t swap = nodes[2]; nodes[2] = nodes[3]; nodes[3] = swap;
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
+    }
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 3u, .target_id = 2u },
+            { .id = 2u, .node_type = 3u, .target_id = 1u },
+            { .id = 3u, .node_type = 5u, .left_id = 4u, .right_id = 1u, .target_id = 5u },
+            { .id = 4u, .node_type = 2u, .target_id = 3u, .name = "Check" },
+            { .id = 5u, .node_type = 7u, .action_name = "Allowed" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t action = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", NULL, 0, &action, 1u) == 1u);
+        CHECK(strcmp(action.action_name, "Allowed") == 0);
+    }
+    {
+        const uint32_t rules = DIV_OSI_RT_MAX_STEPS + 16u;
+        div_osiris_rete_node_t *nodes = calloc((size_t)rules + 1u, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "Fanout" };
+        for (uint32_t i = 0u; i < rules; ++i)
+            nodes[i + 1u] = (div_osiris_rete_node_t){ .id = i + 2u, .node_type = 7u, .left_id = 1u, .action_name = "Rule" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = rules + 1u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fanout", NULL, 0, NULL, 0) <= DIV_OSI_RT_MAX_STEPS);
+        CHECK(ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
+        free(nodes);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Start", .target_id = 2u },
+            { .id = 2u, .node_type = 2u, .name = "Other", .target_id = 3u },
+            { .id = 3u, .node_type = 7u, .action_name = "Routed" },
+            { .id = 4u, .node_type = 7u, .left_id = 2u, .action_name = "FalseBinding" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t action = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Start", NULL, 0, &action, 1u) == 1u);
+        CHECK(strcmp(action.action_name, "Routed") == 0);
+        div_osiris_rt_set_flag(&ort, "Flag", 1);
+        CHECK(div_osiris_rt_assert_fact(&ort, "Fact", NULL, 0));
+        div_osiris_rt_init(&ort);
+        CHECK(ort.fact_count == 0u && ort.flag_count == 0u && ort.total_steps == 0u);
+        CHECK(!div_osiris_rt_has_fact(&ort, "Fact"));
+    }
+
+    {
+        const char *long_pred_a = "123456789012345678901234567890123456789012345678abcdefghijkl";
+        const char *long_pred_b = "123456789012345678901234567890123456789012345678abcdefghijkm";
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_assert_fact(&ort, long_pred_a, NULL, 0));
+        CHECK(div_osiris_rt_assert_fact(&ort, long_pred_b, NULL, 0));
+        CHECK(ort.fact_count == 2u);
+        CHECK(!div_osiris_rt_assert_fact(&ort, long_pred_a, NULL, 0));
+        CHECK(!div_osiris_rt_assert_fact(&ort, long_pred_b, NULL, 0));
+        CHECK(ort.fact_count == 2u);
+        CHECK(div_osiris_rt_has_fact(&ort, long_pred_a));
+        CHECK(div_osiris_rt_has_fact(&ort, long_pred_b));
+    }
+
+    /* A failed join is retried after its second input activates. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "Go" },
+            { .id = 2u, .node_type = 4u, .left_id = 1u, .right_id = 4u, .target_id = 5u },
+            { .id = 3u, .node_type = 3u, .target_id = 4u },
+            { .id = 4u, .node_type = 3u, .target_id = 2u },
+            { .id = 5u, .node_type = 7u, .action_name = "Joined" },
+            { .id = 6u, .node_type = 2u, .target_id = 3u, .name = "Go" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 6u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Go", NULL, 0, NULL, 0) == 1u);
+    }
+    /* The negated entry edge is outside the positive cycle. */
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 3u, .left_id = 2u },
+            { .id = 2u, .node_type = 3u, .left_id = 1u },
+            { .id = 3u, .node_type = 2u, .target_id = 4u, .name = "Check" },
+            { .id = 4u, .node_type = 5u, .left_id = 3u, .right_id = 1u, .target_id = 5u },
+            { .id = 5u, .node_type = 7u, .action_name = "Allowed" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t action = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", NULL, 0, &action, 1u) == 1u);
+        CHECK(strcmp(action.action_name, "Allowed") == 0);
+    }
+    /* Shared subgraphs must be evaluated once per traversal. */
+    {
+        div_osiris_rete_node_t nodes[66] = {0};
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "Dia" };
+        for (uint32_t level = 0u; level < 32u; ++level) {
+            uint32_t left = level ? 2u * level : 1u;
+            uint32_t right = level ? left + 1u : 1u;
+            for (uint32_t branch = 0u; branch < 2u; ++branch) {
+                uint32_t i = 1u + 2u * level + branch;
+                nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 4u,
+                                                    .left_id = left, .right_id = right };
+            }
+        }
+        nodes[65] = (div_osiris_rete_node_t){ .id = 66u, .node_type = 7u,
+                                               .left_id = 64u, .right_id = 65u, .action_name = "Diamond" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 66u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Dia", NULL, 0, NULL, 0) == 1u);
+        CHECK(ort.total_steps < 256u);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[604] = {0};
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "Fan" };
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 1u, .name = "UnboundFact" };
+        for (uint32_t i = 0u; i < 600u; ++i)
+            nodes[i + 2u] = (div_osiris_rete_node_t){ .id = i + 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u };
+        nodes[602] = (div_osiris_rete_node_t){ .id = 603u, .node_type = 2u, .target_id = 604u, .name = "Fan" };
+        nodes[603] = (div_osiris_rete_node_t){ .id = 604u, .node_type = 7u, .left_id = 603u, .action_name = "Direct" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 604u };
+        div_osiris_runtime_t ort = {0}; div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fan", NULL, 0, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "Direct") == 0);
+    }
+    {
+        div_osiris_rete_node_t *nodes = calloc(17500u, sizeof(*nodes)); CHECK(nodes != NULL);
+        for (uint32_t i = 16384u; i < 17434u; ++i)
+            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 2u, .name = "Many" };
+        nodes[17433].target_id = 17435u;
+        nodes[17434] = (div_osiris_rete_node_t){ .id = 17435u, .node_type = 7u, .left_id = 17434u, .action_name = "LastMany" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 17500u };
+        div_osiris_runtime_t ort = {0}; div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Many", NULL, 0, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "LastMany") == 0);
+        free(nodes);
+    }
+    {
+        div_osiris_rete_node_t nodes[203] = {0};
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "Seed200" };
+        for (uint32_t i = 1u; i <= 200u; ++i)
+            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 6u, .left_id = i };
+        nodes[201] = (div_osiris_rete_node_t){ .id = 202u, .node_type = 7u, .left_id = 201u, .action_name = "Deep200" };
+        nodes[202] = (div_osiris_rete_node_t){ .id = 203u, .node_type = 2u, .target_id = 202u, .name = "Check200" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 203u };
+        div_osiris_runtime_t ort = {0}; div_osi_rt_action_t acts[1];
+        (void)div_osiris_rt_fire_event(&ort, &graph, "Seed200", NULL, 0, NULL, 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check200", NULL, 0, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "Deep200") == 0);
+    }
+
+    {
+        div_osiris_rete_node_t *nodes = calloc(3u, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .target_id = 2u, .name = "FreeEv" };
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 7u, .target_id = 3u, .action_name = "First" };
+        nodes[2] = (div_osiris_rete_node_t){ .id = 3u, .node_type = 7u, .action_name = "Second" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
+        div_osiris_runtime_t ort = {0};
+        free_graph_ctx_t ctx = { .db = &graph };
+        uint32_t fired = div_osiris_rt_fire_event_cb(&ort, &graph, "FreeEv", NULL, 0, free_graph_action, &ctx);
+        CHECK(fired == 2u && ctx.calls == 2u);
+        CHECK(strcmp(ctx.first, "First") == 0 && strcmp(ctx.second, "Second") == 0);
+    }
+    {
+        div_osiris_rete_node_t nodes[53] = {0};
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .target_id = 2u, .name = "CycSeed" };
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 3u, .target_id = 3u };
+        nodes[2] = (div_osiris_rete_node_t){ .id = 3u, .node_type = 3u, .target_id = 2u };
+        nodes[3] = (div_osiris_rete_node_t){ .id = 4u, .node_type = 2u, .target_id = 53u, .name = "CycGo" };
+        uint32_t a = 2u, b = 2u;
+        for (uint32_t k = 0u; k < 24u; ++k) {
+            uint32_t index = 4u + 2u * k;
+            nodes[index] = (div_osiris_rete_node_t){ .id = index + 1u, .node_type = 4u, .left_id = a, .right_id = b };
+            nodes[index + 1u] = (div_osiris_rete_node_t){ .id = index + 2u, .node_type = 4u, .left_id = a, .right_id = b };
+            a = index + 1u; b = index + 2u;
+        }
+        nodes[52] = (div_osiris_rete_node_t){ .id = 53u, .node_type = 7u, .left_id = a, .action_name = "CycEnd" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 53u };
+        div_osiris_runtime_t ort = {0}; div_osi_rt_action_t acts[1];
+        (void)div_osiris_rt_fire_event(&ort, &graph, "CycSeed", NULL, 0, NULL, 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "CycGo", NULL, 0, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "CycEnd") == 0);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 4u, .name = "Order" },
+            { .id = 2u, .node_type = 2u, .target_id = 3u, .name = "Order" },
+            { .id = 3u, .node_type = 7u, .target_id = 5u, .action_name = "First" },
+            { .id = 4u, .node_type = 7u, .left_id = 5u, .action_name = "Second" },
+            { .id = 5u, .node_type = 3u }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t actions[2];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Order", NULL, 0, actions, 2u) == 2u);
+        CHECK(actions[0].rule_node_id == 3u && actions[1].rule_node_id == 4u);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 4u, .name = "Order2" },
+            { .id = 2u, .node_type = 2u, .target_id = 6u, .name = "Order2" },
+            { .id = 6u, .node_type = 3u, .target_id = 3u },
+            { .id = 3u, .node_type = 7u, .target_id = 5u, .action_name = "First" },
+            { .id = 4u, .node_type = 7u, .left_id = 5u, .action_name = "Second" },
+            { .id = 5u, .node_type = 3u }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 6u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t actions[2];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Order2", NULL, 0, actions, 2u) == 2u &&
+              actions[0].rule_node_id == 3u && actions[1].rule_node_id == 4u);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 6u, .name = "CycOrd" },
+            { .id = 2u, .node_type = 2u, .target_id = 3u, .name = "CycOrd" },
+            { .id = 3u, .node_type = 3u, .target_id = 4u },
+            { .id = 4u, .node_type = 3u, .target_id = 3u },
+            { .id = 5u, .node_type = 7u, .left_id = 4u, .target_id = 7u, .action_name = "Up" },
+            { .id = 6u, .node_type = 7u, .left_id = 7u, .action_name = "Down" },
+            { .id = 7u, .node_type = 3u }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 7u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t actions[2];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "CycOrd", NULL, 0, actions, 2u) == 2u &&
+              actions[0].rule_node_id == 5u && actions[1].rule_node_id == 6u);
+    }
+
+    {
+        enum { COUNT = 80, NODE_COUNT = 2 + COUNT * 2 + 1 };
+        div_osiris_rete_node_t *nodes = calloc(NODE_COUNT, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "Ev" };
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 2u, .name = "Never" };
+        for (uint32_t i = 0u; i < COUNT; ++i) {
+            nodes[2u + i] = (div_osiris_rete_node_t){ .id = 3u + i, .node_type = 4u,
+                                                      .left_id = 1u, .right_id = 2u };
+            nodes[2u + COUNT + i] = (div_osiris_rete_node_t){ .id = 3u + COUNT + i,
+                .node_type = 3u, .left_id = i ? 2u + COUNT + i : 1u };
+        }
+        nodes[NODE_COUNT - 1] = (div_osiris_rete_node_t){ .id = 3u + COUNT * 2u,
+            .node_type = 7u, .left_id = 2u + COUNT * 2u, .action_name = "Reached" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Ev", NULL, 0, acts, 1u) == 1u &&
+              strcmp(acts[0].action_name, "Reached") == 0 && ort.total_steps < 500u);
+        free(nodes);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 2u },
+            { .id = 2u, .node_type = 2u, .name = "OtherEv" },
+            { .id = 3u, .node_type = 5u, .right_id = 2u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "BadRule" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Ev", NULL, 0, acts, 1u) == 0u);
+    }
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Tie", .target_id = 2u },
+            { .id = 2u, .node_type = 3u },
+            { .id = 3u, .node_type = 7u, .left_id = 2u, .action_name = "First" },
+            { .id = 4u, .node_type = 7u, .left_id = 2u, .action_name = "Second" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Tie", NULL, 0, acts, 1u) == 2u &&
+              acts[0].rule_node_id == 3u && strcmp(acts[0].action_name, "First") == 0);
+    }
+    {
+        enum { COUNT = 400, NODE_COUNT = 2 + COUNT * 2 };
+        div_osiris_rete_node_t *nodes = calloc(NODE_COUNT, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "Never", .target_id = 3u };
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 2u, .name = "Fan" };
+        for (uint32_t i = 0u; i < COUNT; ++i) {
+            nodes[2u + i] = (div_osiris_rete_node_t){ .id = 3u + i, .node_type = 3u,
+                .target_id = i + 1u < COUNT ? 4u + i : 0u };
+            nodes[2u + COUNT + i] = (div_osiris_rete_node_t){ .id = 3u + COUNT + i,
+                .node_type = 7u, .left_id = 2u, .right_id = 2u + COUNT, .action_name = "Leaf" };
+        }
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fan", NULL, 0, acts, 1u) == 0u);
+        free(nodes);
+    }
+
+    {
+        enum { NODE_COUNT = 4u + 4095u };
+        div_osiris_rete_node_t *nodes = calloc(NODE_COUNT, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 2u };
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 3u, .target_id = 3u };
+        nodes[2] = (div_osiris_rete_node_t){ .id = 3u, .node_type = 7u, .action_name = "TargetWon" };
+        nodes[3] = (div_osiris_rete_node_t){ .id = 4u, .node_type = 1u, .name = "Never" };
+        for (uint32_t i = 0u; i < 4095u; ++i) {
+            nodes[4u + i] = (div_osiris_rete_node_t){ .id = 5u + i, .node_type = 4u,
+                .left_id = 1u, .right_id = 4u };
+        }
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Ev", NULL, 0, acts, 1u) == 1u &&
+              strcmp(acts[0].action_name, "TargetWon") == 0 && ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
+        free(nodes);
+    }
+    {
+        enum { NODE_COUNT = 1002u };
+        div_osiris_rete_node_t *nodes = calloc(NODE_COUNT, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "PChain" };
+        for (uint32_t i = 0u; i < 1000u; ++i) {
+            nodes[1u + i] = (div_osiris_rete_node_t){ .id = 2u + i, .node_type = 3u,
+                .left_id = 1u + i };
+        }
+        nodes[1001] = (div_osiris_rete_node_t){ .id = 1002u, .node_type = 7u,
+            .left_id = 1001u, .action_name = "PChainEnd" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        uint32_t fired = div_osiris_rt_fire_event(&ort, &graph, "PChain", NULL, 0, acts, 1u);
+        CHECK(fired == 1u && strcmp(acts[0].action_name, "PChainEnd") == 0 && ort.total_steps <= 1002u);
+        free(nodes);
+    }
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "RMark", .target_id = 2u },
+            { .id = 2u, .node_type = 2u, .name = "MidEv", .target_id = 3u },
+            { .id = 3u, .node_type = 7u, .action_name = "RMarkDone" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        uint32_t fired = div_osiris_rt_fire_event(&ort, &graph, "RMark", NULL, 0, acts, 1u);
+        CHECK(fired == 1u && (ort.active_node_marks[2u >> 5] & (UINT32_C(1) << (2u & 31u))) != 0u);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 4u },
+            { .id = 2u, .node_type = 1u, .name = "Never" },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u },
+            { .id = 4u, .node_type = 3u, .target_id = 3u }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Ev", NULL, 0, NULL, 0) == 0u && ort.total_steps == 2u);
+    }
+
+    {
+        enum { NODE_COUNT = 5u + 4096u };
+        div_osiris_rete_node_t *nodes = calloc(NODE_COUNT, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "Burst", .target_id = 3u };
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 2u, .name = "Burst", .target_id = 6u };
+        nodes[2] = (div_osiris_rete_node_t){ .id = 3u, .node_type = 5u, .right_id = 5u, .target_id = 4u };
+        nodes[3] = (div_osiris_rete_node_t){ .id = 4u, .node_type = 7u, .action_name = "EarlyNotAnd" };
+        nodes[4] = (div_osiris_rete_node_t){ .id = 5u, .node_type = 1u, .name = "Never" };
+        for (uint32_t i = 0u; i < 4096u; ++i)
+            nodes[5u + i] = (div_osiris_rete_node_t){ .id = 6u + i, .node_type = 3u,
+                .target_id = i + 1u < 4096u ? 7u + i : 0u };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Burst", NULL, 0, acts, 1u) == 1u &&
+              strcmp(acts[0].action_name, "EarlyNotAnd") == 0 && ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
+        free(nodes);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "CycFirst", .target_id = 3u },
+            { .id = 2u, .node_type = 2u, .name = "CycFirst", .target_id = 5u },
+            { .id = 3u, .node_type = 7u, .target_id = 4u, .action_name = "CycleRule" },
+            { .id = 4u, .node_type = 3u, .target_id = 3u },
+            { .id = 5u, .node_type = 7u, .action_name = "LaterRule" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[2];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "CycFirst", NULL, 0, acts, 2u) == 2u &&
+              acts[0].rule_node_id == 3u && acts[1].rule_node_id == 5u);
+    }
+    {
+        div_osiris_rete_node_t *nodes = calloc(42u, sizeof(*nodes));
+        CHECK(nodes != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 5u, .right_id = 2u, .target_id = 42u };
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 4u, .left_id = 3u, .right_id = 4u };
+        for (uint32_t k = 0u; k < 18u; ++k) {
+            uint32_t left = k < 17u ? 2u * (k + 1u) + 3u : 1u;
+            uint32_t right = k < 17u ? 2u * (k + 1u) + 4u : 1u;
+            nodes[2u + 2u * k] = (div_osiris_rete_node_t){ .id = 3u + 2u * k, .node_type = 4u, .left_id = left, .right_id = right };
+            nodes[3u + 2u * k] = (div_osiris_rete_node_t){ .id = 4u + 2u * k, .node_type = 4u, .left_id = left, .right_id = right };
+        }
+        nodes[38] = (div_osiris_rete_node_t){ .id = 39u, .node_type = 2u, .name = "NegDia" };
+        nodes[39] = (div_osiris_rete_node_t){ .id = 40u, .node_type = 1u, .name = "SavedFact", .target_id = 42u };
+        nodes[40] = (div_osiris_rete_node_t){ .id = 41u, .node_type = 7u, .action_name = "SavedRule", .left_id = 39u, .right_id = 42u };
+        nodes[41] = (div_osiris_rete_node_t){ .id = 42u, .node_type = 3u };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 42u };
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t acts[1];
+        (void)div_osiris_rt_fire_event(&ort, &graph, "SavedFact", NULL, 0, NULL, 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "NegDia", NULL, 0, acts, 1u) == 1u &&
+              strcmp(acts[0].action_name, "SavedRule") == 0);
+        free(nodes);
     }
 
     div_story_runtime_free(&rt);

@@ -1215,6 +1215,24 @@ uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div
     return dispatched;
 }
 
+static void dispatch_rete_action(const div_osi_rt_action_t *act,
+                                 const div_story_callbacks_t *cbs, void *user)
+{
+    if (cbs && cbs->on_rete_action && act && act->action_name[0])
+        cbs->on_rete_action(user, act->action_name);
+}
+
+typedef struct {
+    const div_story_callbacks_t *cbs;
+    void *user;
+} rete_dispatch_t;
+
+static void dispatch_rete_action_cb(void *user, const div_osi_rt_action_t *act)
+{
+    rete_dispatch_t *dispatch = user;
+    dispatch_rete_action(act, dispatch->cbs, dispatch->user);
+}
+
 uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine_event_t ev,
                                       const char *subject, int32_t arg0, int32_t arg1,
                                       const div_story_callbacks_t *cbs, void *user)
@@ -1228,11 +1246,15 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
     };
     const char *ev_name = ((uint32_t)ev < sizeof(k_ev_names) / sizeof(k_ev_names[0])) ? k_ev_names[(uint32_t)ev] : "";
     if (rt->has_story_db && ev_name[0]) {
-        div_osi_rt_action_t acts[DIV_OSI_RT_MAX_ACTIONS];
-        uint32_t n_act = div_osiris_rt_fire_event(&rt->osiris_rt, &rt->story_db, ev_name, subject, arg0, acts, DIV_OSI_RT_MAX_ACTIONS);
-        fired += n_act;
         if (ev == DIV_OSI_EV_GLOBAL_FLAG_SET && subject && subject[0])
             div_osiris_rt_set_flag(&rt->osiris_rt, subject, arg0);
+        rete_dispatch_t dispatch = { cbs, user };
+        uint32_t rete_fired = div_osiris_rt_fire_event_cb(&rt->osiris_rt, &rt->story_db, ev_name, subject, arg0,
+                                                         dispatch_rete_action_cb, &dispatch);
+        if (rete_fired == DIV_OSI_RT_FIRE_OOM)
+            fprintf(stderr, "osiris rete: out of memory firing event %s\n", ev_name);
+        else
+            fired += rete_fired;
     }
     if (rt->has_story_db && subject && subject[0]) {
         if (ev == DIV_OSI_EV_DIALOG_STARTED || ev == DIV_OSI_EV_DIALOG_ENDED) {

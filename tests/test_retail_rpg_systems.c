@@ -49,10 +49,23 @@ static void test_alchemy_sockets_encumbrance(void)
     CHECK(sim.hero.atk == atk_before + 1);
 
     /* Charm socketing */
+    div_sim_item_t charm_test = { .kind = DIV_ITEM_MISC, .qty = 1, .name = "Uncharmed Trinket" };
+    CHECK(!div_world_sim_item_is_charm(&charm_test));
+    strcpy(charm_test.name, "Charm Stone");
+    CHECK(div_world_sim_item_is_charm(&charm_test));
+    div_world_sim_add_item(&sim, DIV_ITEM_MISC, "Silver Trinket", 1, 25);
+    uint32_t trinket_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < div_world_sim_total_items(&sim); ++i) {
+        const div_sim_item_t *it = div_world_sim_item_at_const(&sim, i);
+        if (it && strcmp(it->name, "Silver Trinket") == 0) trinket_idx = i;
+    }
+    CHECK(trinket_idx != UINT32_MAX);
+    CHECK(!div_world_sim_socket_charm(&sim, 2u, trinket_idx, msg, sizeof msg));
+    CHECK(strcmp(msg, "Select a charm") == 0 && div_world_sim_item_at_const(&sim, trinket_idx)->qty == 1);
     div_world_sim_add_item(&sim, DIV_ITEM_MISC, "Charm Stone", 1, 25);
     uint32_t charm_idx = UINT32_MAX, gear_idx = 2u;
     for (uint32_t i = 0; i < sim.item_count; ++i)
-        if (sim.items[i].kind == DIV_ITEM_MISC && sim.items[i].qty > 0) charm_idx = i;
+        if (div_world_sim_item_is_charm(&sim.items[i])) charm_idx = i;
     CHECK(charm_idx != UINT32_MAX);
     int32_t atk2 = sim.hero.atk;
     CHECK(div_world_sim_socket_charm(&sim, gear_idx, charm_idx, msg, sizeof msg));
@@ -102,19 +115,21 @@ static void test_bd_doll_battlefield_soulforge(void)
     /* Soul-Forge shared death -> game_over -> respawn */
     CHECK(div_ada_init(DIV_CAMPAIGN_BD, DIV_RULE_CLASSIC, 1u) == DIV_OK);
     div_ada_campaign_reset(DIV_CAMPAIGN_BD);
+    sim.hero.max_hp = sim.hero.hp = 120;
+    sim.dk_hero.max_hp = sim.dk_hero.hp = 115;
+    sim.party_active = 1u;
+    sim.entity_count = 0u;
+    CHECK(div_ada_campaign_soulforge_sync(115u, 115u) == DIV_OK);
+    sim.projs[0] = (div_sim_proj_t){ .active = true, .from_enemy = true, .x = sim.dkx, .y = sim.dky,
+                                    .damage = 4 + sim.dk_hero.def / 2, .ttl = 1.0f };
+    div_world_sim_tick(&sim, NULL, NULL, 0.05f, 0.0, 0.0, NULL, NULL);
+    CHECK(sim.dk_hero.hp == 111 && sim.hero.hp == 116);
+    sim.party_active = 0u;
     sim.hero.hp = 1;
     sim.dk_hero.hp = 1;
     CHECK(div_ada_campaign_soulforge_sync(1u, (uint32_t)sim.hero.max_hp) == DIV_OK);
-    for (uint32_t i = 0; i < sim.entity_count; ++i) {
-        if (sim.entities[i].kind == DIV_ENT_ENEMY) {
-            sim.entities[i].x = sim.x + 10.0;
-            sim.entities[i].y = sim.y;
-            sim.entities[i].attack_cd = 0.0f;
-            sim.entities[i].atk = 50;
-            sim.entities[i].aggro = true;
-            break;
-        }
-    }
+    sim.projs[0] = (div_sim_proj_t){ .active = true, .from_enemy = true, .x = sim.x, .y = sim.y,
+                                    .damage = 50, .ttl = 1.0f };
     div_world_sim_tick(&sim, NULL, NULL, 0.05f, 0.0, 0.0, NULL, NULL);
     CHECK(sim.game_over && sim.hero.hp == 0 && sim.dk_hero.hp == 0);
     div_world_sim_respawn(&sim);

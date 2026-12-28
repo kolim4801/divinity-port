@@ -1661,7 +1661,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
             const div_sim_item_t *it = div_world_sim_item_at_const(sim, i);
             if (!it || it->qty <= 0) continue;
             if (gear == count && it->equipped && (it->kind == DIV_ITEM_WEAPON || it->kind == DIV_ITEM_ARMOR)) gear = i;
-            if (charm == count && it->kind == DIV_ITEM_MISC) charm = i;
+            if (charm == count && div_world_sim_item_is_charm(it)) charm = i;
         }
         if (gear < count && charm < count)
             sfx = div_world_sim_socket_charm(sim, gear, charm, msg, sizeof msg);
@@ -1906,11 +1906,13 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     }
     /* When importing a retail save, also pull named items into free inventory slots. */
     if (cfg->import_retail_save && cfg->import_retail_save[0] && p.retail_pop.item_count > 0u) {
-        for (uint32_t k = 0; k < p.retail_pop.item_count && sim.item_count < DIV_SIM_MAX_ITEMS; ++k) {
+        for (uint32_t k = 0; k < p.retail_pop.item_count && div_world_sim_total_items(&sim) < DIV_SIM_TOTAL_ITEMS; ++k) {
             const div_retail_item_rec_t *ri = &p.retail_pop.items[k];
             bool exists = false;
-            for (uint32_t j = 0; j < sim.item_count; ++j)
-                if (strcmp(sim.items[j].name, ri->name) == 0) { exists = true; break; }
+            for (uint32_t j = 0; j < div_world_sim_total_items(&sim); ++j) {
+                const div_sim_item_t *item = div_world_sim_item_at_const(&sim, j);
+                if (item && strcmp(item->name, ri->name) == 0) { exists = true; break; }
+            }
             if (!exists) div_world_sim_add_item(&sim, ri->kind ? ri->kind : DIV_ITEM_MISC, ri->name, ri->qty > 0 ? ri->qty : 1, ri->value);
         }
     }
@@ -1947,8 +1949,10 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         story_cb_ctx_t sctx = {&p, &sim, &story, 0};
         div_story_callbacks_t cbs = make_story_cbs();
         (void)div_story_runtime_execute_init_goals(&story, &cbs, &sctx);
-        (void)div_osiris_rt_fire_event(&story.osiris_rt, story.has_story_db ? &story.story_db : NULL,
-                                       "StoryStarts", NULL, 0, NULL, 0u);
+        uint32_t story_start_fired = div_osiris_rt_fire_event(&story.osiris_rt, story.has_story_db ? &story.story_db : NULL,
+                                                             "StoryStarts", NULL, 0, NULL, 0u);
+        if (story_start_fired == DIV_OSI_RT_FIRE_OOM)
+            fprintf(stderr, "osiris rete: out of memory firing StoryStarts\n");
         (void)div_story_runtime_fire_event(&story, DIV_OSI_EV_NEW_HOUR, "Time", 0, 0, &cbs, &sctx);
         if (story.has_story_db && story.story_db.xp_table_count > 0u)
             div_world_sim_apply_xp_table(&sim, story.story_db.xp_table, story.story_db.xp_table_count);

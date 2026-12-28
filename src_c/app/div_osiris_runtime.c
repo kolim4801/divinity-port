@@ -1,31 +1,50 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "div_osiris_runtime.h"
+#include "../setup/div_sha256.h"
 
-#include <ctype.h>
-#include <stdio.h>
+#include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
+
+static unsigned char fold(unsigned char c)
+{
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
 
 static bool osi_ci_eq(const char *a, const char *b)
 {
     if (!a || !b) return false;
     while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        ++a; ++b;
+        if (fold((unsigned char)*a++) != fold((unsigned char)*b++)) return false;
     }
-    return *a == '\0' && *b == '\0';
+    return *a == *b;
 }
 
 static void osi_copy(char *dst, size_t cap, const char *src)
 {
     size_t i = 0u;
     if (!cap) return;
-    if (src) {
-        while (src[i] && i + 1u < cap) {
-            unsigned char c = (unsigned char)src[i];
-            dst[i++] = (c >= 32u && c <= 126u) ? (char)c : ' ';
-        }
+    if (src) while (src[i] && i + 1u < cap) {
+        unsigned char c = (unsigned char)src[i];
+        dst[i++] = (c >= 32u && c <= 126u) ? (char)c : ' ';
     }
     dst[i] = '\0';
+}
+
+static void osi_ci_sha256(const char *s, size_t len, uint8_t out[32])
+{
+    div_sha256_ctx_t ctx;
+    uint8_t chunk[64];
+    div_sha256_init(&ctx);
+    for (size_t pos = 0u; pos < len; ) {
+        size_t n = len - pos < sizeof(chunk) ? len - pos : sizeof(chunk);
+        for (size_t i = 0u; i < n; ++i) chunk[i] = fold((unsigned char)s[pos + i]);
+        div_sha256_update(&ctx, chunk, n);
+        pos += n;
+    }
+    div_sha256_t d;
+    div_sha256_final(&ctx, &d);
+    memcpy(out, d.bytes, 32u);
 }
 
 void div_osiris_rt_init(div_osiris_runtime_t *rt)
@@ -90,18 +109,36 @@ const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, con
     return NULL;
 }
 
+static bool fact_active_for(const div_osiris_runtime_t *rt, size_t plen, const uint8_t pdigest[32],
+                            size_t len, const uint8_t digest[32], int32_t arg)
+{
+    for (uint32_t i = 0u; i < rt->fact_count; ++i) {
+        const div_osi_rt_fact_t *f = &rt->facts[i];
+        if (f->active && f->pred_len == plen && memcmp(f->pred_sha256, pdigest, 32u) == 0 && f->iarg0 == arg &&
+            f->sarg0_len == len && memcmp(f->sarg0_sha256, digest, 32u) == 0) return true;
+    }
+    return false;
+}
+
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0)
 {
     if (!rt || !pred || !pred[0]) return false;
-    for (uint32_t i = 0u; i < rt->fact_count; ++i) {
-        if (rt->facts[i].active && osi_ci_eq(rt->facts[i].pred, pred) &&
-            osi_ci_eq(rt->facts[i].sarg0, sarg0 ? sarg0 : "") && rt->facts[i].iarg0 == iarg0)
-            return false;
-    }
-    uint32_t slot = rt->fact_count < DIV_OSI_RT_MAX_FACTS ? rt->fact_count++ : (rt->total_steps % DIV_OSI_RT_MAX_FACTS);
+    size_t plen = strlen(pred);
+    uint8_t pdigest[32];
+    osi_ci_sha256(pred, plen, pdigest);
+    size_t len = sarg0 ? strlen(sarg0) : 0u;
+    uint8_t digest[32];
+    osi_ci_sha256(sarg0, len, digest);
+    if (fact_active_for(rt, plen, pdigest, len, digest, iarg0)) return false;
+    uint32_t slot = rt->fact_count < DIV_OSI_RT_MAX_FACTS ? rt->fact_count++ :
+                    rt->fact_cursor++ % DIV_OSI_RT_MAX_FACTS;
     div_osi_rt_fact_t *f = &rt->facts[slot];
     osi_copy(f->pred, sizeof(f->pred), pred);
+    memcpy(f->pred_sha256, pdigest, 32u);
+    f->pred_len = plen;
     osi_copy(f->sarg0, sizeof(f->sarg0), sarg0 ? sarg0 : "");
+    memcpy(f->sarg0_sha256, digest, 32u);
+    f->sarg0_len = len;
     f->iarg0 = iarg0;
     f->active = 1u;
     return true;
@@ -110,104 +147,656 @@ bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred)
 {
     if (!rt || !pred || !pred[0]) return false;
-    for (uint32_t i = 0u; i < rt->fact_count; ++i) {
-        if (rt->facts[i].active && osi_ci_eq(rt->facts[i].pred, pred))
-            return true;
-    }
+    size_t plen = strlen(pred);
+    uint8_t pdigest[32];
+    osi_ci_sha256(pred, plen, pdigest);
+    for (uint32_t i = 0u; i < rt->fact_count; ++i)
+        if (rt->facts[i].active && rt->facts[i].pred_len == plen &&
+            memcmp(rt->facts[i].pred_sha256, pdigest, 32u) == 0) return true;
     return false;
 }
 
-static inline void mark_node_active(div_osiris_runtime_t *rt, uint32_t id)
+static void bit_set(uint32_t marks[512], size_t bit)
 {
-    uint32_t w = id >> 5;
-    if (w < 512u) rt->active_node_marks[w] |= (1u << (id & 31u));
+    if (bit < 16384u) marks[bit >> 5] |= UINT32_C(1) << (bit & 31u);
 }
+#define DIV_OSI_ORD_CAP 8192u
+#define DIV_OSI_ORD_MASK (DIV_OSI_ORD_CAP - 1u)
+static uint32_t idx_hash(uint32_t idx) { return (idx * UINT32_C(2654435761)) & DIV_OSI_ORD_MASK; }
+enum {
+    F_DONE = 1u << 0, F_MARK = 1u << 1, F_POS_SENT = 1u << 2,
+    F_HAS_CONSUMER = 1u << 3, F_Q_TARGET = 1u << 4, F_Q_JOIN = 1u << 5,
+    F_SKIP_JOIN = 1u << 6
+};
 
-static inline bool is_node_active(const div_osiris_runtime_t *rt, uint32_t id)
+typedef enum { TRI_FALSE = 0, TRI_TRUE = 1, TRI_UNKNOWN = 2 } tri_t;
+typedef struct {
+    uint32_t idx, scan_i, frame_id;
+    uint8_t stage, in_neg, has_in, via_target, lval;
+    uint16_t min_cycle, max_cycle, neg_count;
+} eval_frame_t;
+typedef struct { uint32_t call_id, xc_id; uint16_t mc, xc; uint8_t val, pad[3]; } eval_prov_t;
+typedef struct {
+    uint32_t node_count, id_mask, memo_epoch, eval_call_id;
+    eval_prov_t *prov;
+    uint32_t *id_keys, *id_vals, *in_head, *in_next;
+    uint32_t *pos_head, *pos_dst, *pos_next;
+    uint8_t *flags;
+    uint32_t *target_q, *join_q;
+    uint32_t *memo_tag;
+    uint8_t *memo_val;
+    uint32_t active_list[DIV_OSI_RT_MAX_STEPS];
+    div_osi_rt_action_t pending[DIV_OSI_RT_MAX_STEPS];
+    union {
+        struct {
+            eval_frame_t stack[DIV_OSI_RT_MAX_STEPS];
+        } eval;
+        struct {
+            uint32_t id_keys[DIV_OSI_ORD_CAP];
+            uint16_t id_pos[DIV_OSI_ORD_CAP];
+            uint8_t id_used[DIV_OSI_ORD_CAP];
+            uint32_t head[DIV_OSI_RT_MAX_STEPS];
+            uint32_t next[DIV_OSI_RT_MAX_STEPS * 3u], dst[DIV_OSI_RT_MAX_STEPS * 3u];
+            uint32_t indeg[DIV_OSI_RT_MAX_STEPS], q[DIV_OSI_RT_MAX_STEPS];
+            uint32_t disc[DIV_OSI_RT_MAX_STEPS], low[DIV_OSI_RT_MAX_STEPS], comp[DIV_OSI_RT_MAX_STEPS];
+            uint8_t on_st[DIV_OSI_RT_MAX_STEPS];
+            uint32_t tstack[DIV_OSI_RT_MAX_STEPS], dfs_u[DIV_OSI_RT_MAX_STEPS], dfs_e[DIV_OSI_RT_MAX_STEPS];
+            uint32_t scc_head[DIV_OSI_RT_MAX_STEPS], scc_next[DIV_OSI_RT_MAX_STEPS];
+        } ord;
+    } phase;
+} rete_scratch_t;
+static uint32_t find_rete_index_fast(const rete_scratch_t *sc, uint32_t id)
 {
-    uint32_t w = id >> 5;
-    return w < 512u && ((rt->active_node_marks[w] & (1u << (id & 31u))) != 0u);
-}
-
-static const div_osiris_rete_node_t *find_rete_node(const div_osiris_story_db_t *db, uint32_t id)
-{
-    if (!db || !db->rete_graph || id == 0u) return NULL;
-    if (id <= db->parsed_rete_count && db->rete_graph[id - 1u].id == id)
-        return &db->rete_graph[id - 1u];
-    for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
-        if (db->rete_graph[i].id == id) return &db->rete_graph[i];
+    if (!id) return UINT32_MAX;
+    uint32_t slot = (id * UINT32_C(2654435761)) & sc->id_mask;
+    while (sc->id_vals[slot] != UINT32_MAX) {
+        if (sc->id_keys[slot] == id) return sc->id_vals[slot];
+        slot = (slot + 1u) & sc->id_mask;
     }
-    return NULL;
+    return UINT32_MAX;
+}
+static bool positive_parent(const div_osiris_rete_node_t *c, uint32_t id);
+static void free_scratch(rete_scratch_t *sc)
+{
+    if (!sc) return;
+    free(sc->id_keys); free(sc->id_vals); free(sc->in_head); free(sc->in_next);
+    free(sc->pos_head); free(sc->pos_dst); free(sc->pos_next); free(sc->flags);
+    free(sc->target_q); free(sc->join_q);
+    free(sc->memo_tag); free(sc->memo_val); free(sc->prov); free(sc);
+}
+static void index_id(rete_scratch_t *sc, uint32_t id, uint32_t i)
+{
+    if (!id) return;
+    uint32_t slot = (id * UINT32_C(2654435761)) & sc->id_mask;
+    while (sc->id_vals[slot] != UINT32_MAX && sc->id_keys[slot] != id)
+        slot = (slot + 1u) & sc->id_mask;
+    if (sc->id_vals[slot] == UINT32_MAX) { sc->id_keys[slot] = id; sc->id_vals[slot] = i; }
+}
+static rete_scratch_t *alloc_scratch(const div_osiris_story_db_t *db)
+{
+    uint32_t n = db->parsed_rete_count;
+    if (n == 0u || n > (UINT32_C(1) << 25)) return NULL;
+    rete_scratch_t *sc = calloc(1u, sizeof(*sc));
+    if (!sc) return NULL;
+    uint32_t cap = 16u;
+    while (cap < 2u * n) cap <<= 1u;
+    sc->node_count = n; sc->id_mask = cap - 1u; sc->memo_epoch = 1u;
+    sc->id_keys = malloc((size_t)cap * sizeof(uint32_t));
+    sc->id_vals = malloc((size_t)cap * sizeof(uint32_t));
+    sc->in_head = malloc((size_t)n * sizeof(uint32_t));
+    sc->in_next = malloc((size_t)n * sizeof(uint32_t));
+    sc->pos_head = malloc((size_t)n * sizeof(uint32_t));
+    sc->pos_dst = malloc((size_t)n * 2u * sizeof(uint32_t));
+    sc->pos_next = malloc((size_t)n * 2u * sizeof(uint32_t));
+    sc->flags = calloc(n, sizeof(uint8_t));
+    sc->target_q = malloc((size_t)n * sizeof(uint32_t));
+    sc->join_q = malloc((size_t)n * sizeof(uint32_t));
+    sc->memo_tag = calloc((size_t)n * 2u, sizeof(uint32_t));
+    sc->memo_val = calloc((size_t)n * 2u, sizeof(uint8_t));
+    sc->prov = calloc((size_t)n * 4u, sizeof(eval_prov_t));
+    if (!sc->id_keys || !sc->id_vals || !sc->in_head || !sc->in_next ||
+        !sc->pos_head || !sc->pos_dst || !sc->pos_next || !sc->flags ||
+        !sc->target_q || !sc->join_q ||
+        !sc->memo_tag || !sc->memo_val || !sc->prov) { free_scratch(sc); return NULL; }
+    memset(sc->id_vals, 0xFF, (size_t)cap * sizeof(uint32_t));
+    memset(sc->in_head, 0xFF, (size_t)n * sizeof(uint32_t));
+    memset(sc->in_next, 0xFF, (size_t)n * sizeof(uint32_t));
+    memset(sc->pos_head, 0xFF, (size_t)n * sizeof(uint32_t));
+    for (uint32_t i = 0u; i < n; ++i)
+        if (db->rete_graph[i].id == i + 1u) index_id(sc, i + 1u, i);
+    for (uint32_t i = 0u; i < n; ++i) index_id(sc, db->rete_graph[i].id, i);
+    uint32_t pe = 0u;
+    for (uint32_t i = n; i > 0u; --i) {
+        uint32_t u = i - 1u, t = find_rete_index_fast(sc, db->rete_graph[u].target_id);
+        if (t != UINT32_MAX) { sc->in_next[u] = sc->in_head[t]; sc->in_head[t] = u; }
+        const div_osiris_rete_node_t *c = &db->rete_graph[u];
+        if (c->node_type >= 3u && c->node_type <= 7u) {
+            if (c->right_id && c->right_id != c->left_id && positive_parent(c, c->right_id)) {
+                uint32_t r = find_rete_index_fast(sc, c->right_id);
+                if (r != UINT32_MAX) { sc->pos_dst[pe] = u; sc->pos_next[pe] = sc->pos_head[r]; sc->pos_head[r] = pe++; }
+            }
+            if (c->left_id) {
+                uint32_t l = find_rete_index_fast(sc, c->left_id);
+                if (l != UINT32_MAX) { sc->pos_dst[pe] = u; sc->pos_next[pe] = sc->pos_head[l]; sc->pos_head[l] = pe++; }
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        const div_osiris_rete_node_t *node = &db->rete_graph[i];
+        if (node->target_id) sc->flags[i] |= F_HAS_CONSUMER;
+        uint32_t l = find_rete_index_fast(sc, node->left_id), r = find_rete_index_fast(sc, node->right_id);
+        if (l != UINT32_MAX) sc->flags[l] |= F_HAS_CONSUMER;
+        if (r != UINT32_MAX) sc->flags[r] |= F_HAS_CONSUMER;
+    }
+    return sc;
+}
+static void invalidate_memo(rete_scratch_t *sc)
+{
+    if (++sc->memo_epoch == 0u) {
+        memset(sc->memo_tag, 0, (size_t)sc->node_count * 2u * sizeof(uint32_t));
+        sc->memo_epoch = 1u;
+    }
+}
+static tri_t rete_and(tri_t a, tri_t b)
+{
+    if (a == TRI_FALSE || b == TRI_FALSE) return TRI_FALSE;
+    return a == TRI_TRUE && b == TRI_TRUE ? TRI_TRUE : TRI_UNKNOWN;
+}
+static tri_t negate(tri_t v)
+{
+    return v == TRI_UNKNOWN ? TRI_UNKNOWN : v == TRI_TRUE ? TRI_FALSE : TRI_TRUE;
 }
 
+static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                           uint32_t root, const char *event_name,
+                           size_t len, const uint8_t digest[32], int32_t arg, rete_scratch_t *sc)
+{
+    eval_frame_t *stack = sc->phase.eval.stack;
+    if (++sc->eval_call_id == 0u) {
+        memset(sc->prov, 0, (size_t)sc->node_count * 4u * sizeof(eval_prov_t));
+        sc->eval_call_id = 1u;
+    }
+    uint32_t call_id = sc->eval_call_id, frame_seq = 1u;
+    stack[0] = (eval_frame_t){ .idx = root, .min_cycle = UINT16_MAX, .max_cycle = 0u, .neg_count = 0u, .frame_id = 1u };
+    uint32_t root_key = root << 1u;
+    uint8_t root_state = sc->memo_tag[root_key] == sc->memo_epoch ? sc->memo_val[root_key] : 0u;
+    if (root_state >= 1u && root_state <= 3u) return (tri_t)(root_state - 1u);
+    uint32_t eval_ops = 1u, sp = 1u;
+    tri_t result = TRI_FALSE;
+    sc->memo_tag[root_key] = sc->memo_epoch; sc->memo_val[root_key] = 4u;
+    while (sp) {
+        eval_frame_t *f = &stack[sp - 1u];
+        const div_osiris_rete_node_t *n = &db->rete_graph[f->idx];
+        uint32_t child = 0u;
+        uint8_t child_neg = 0u, child_via = 0u;
+        uint32_t idx = UINT32_MAX;
+        if (f->stage == 0u) {
+            if (n->node_type == 1u || n->node_type == 2u) {
+                size_t plen = strlen(n->name);
+                uint8_t pdigest[32];
+                osi_ci_sha256(n->name, plen, pdigest);
+                bool active = (n->name[0] && osi_ci_eq(n->name, event_name)) ||
+                              (sc->flags[f->idx] & F_MARK) != 0u ||
+                              (n->node_type == 1u && n->name[0] && fact_active_for(rt, plen, pdigest, len, digest, arg));
+                if (active) { result = TRI_TRUE; goto pop_frame; }
+                if (f->via_target) { f->stage = 4u; uint32_t canon_idx = find_rete_index_fast(sc, n->id); f->scan_i = canon_idx != UINT32_MAX ? sc->in_head[canon_idx] : UINT32_MAX; goto scan_incoming; }
+                result = TRI_FALSE;
+                goto pop_frame;
+            } else if (n->node_type >= 3u && n->node_type <= 7u) {
+                if ((sc->flags[f->idx] & F_MARK) != 0u) { result = TRI_TRUE; goto pop_frame; }
+                if ((n->node_type != 5u) && !n->left_id && !n->right_id) {
+                    f->stage = 4u; uint32_t canon_idx = find_rete_index_fast(sc, n->id); f->scan_i = canon_idx != UINT32_MAX ? sc->in_head[canon_idx] : UINT32_MAX; goto scan_incoming;
+                } else if (n->node_type == 5u && !n->left_id) {
+                    f->stage = 4u;
+                    uint32_t canon_idx = find_rete_index_fast(sc, n->id);
+                    f->scan_i = canon_idx != UINT32_MAX ? sc->in_head[canon_idx] : UINT32_MAX;
+                    goto scan_incoming;
+                } else if (n->node_type == 3u || n->node_type == 6u) {
+                    child = n->left_id ? n->left_id : n->right_id;
+                    f->stage = 3u;
+                } else if (n->left_id) {
+                    child = n->left_id;
+                    f->stage = 1u;
+                } else {
+                    f->lval = TRI_TRUE;
+                    if (n->right_id) {
+                        child = n->right_id;
+                        child_neg = n->node_type == 5u;
+                        f->stage = 2u;
+                    } else {
+                        result = TRI_TRUE;
+                    }
+                }
+            } else result = TRI_FALSE;
+            if (!child) goto pop_frame;
+        } else if (f->stage == 1u) {
+            if (result == TRI_FALSE) goto pop_frame;
+            f->lval = result;
+            if (n->right_id) {
+                child = n->right_id;
+                child_neg = n->node_type == 5u;
+                f->stage = 2u;
+            } else {
+                result = rete_and(f->lval, TRI_TRUE);
+                goto pop_frame;
+            }
+        } else if (f->stage == 2u) {
+            result = rete_and(f->lval, n->node_type == 5u ? negate(result) : result);
+            goto pop_frame;
+        } else if (f->stage == 4u) {
+            if (result == TRI_TRUE) {
+                f->min_cycle = UINT16_MAX; f->max_cycle = 0u;
+                f->lval = TRI_TRUE;
+                if (n->node_type != 5u) goto pop_frame;
+                goto eval_right;
+            }
+            if (result == TRI_UNKNOWN && f->lval == TRI_FALSE) f->lval = TRI_UNKNOWN;
+scan_incoming:
+            while (f->scan_i != UINT32_MAX) {
+                uint32_t candidate = f->scan_i;
+                f->scan_i = sc->in_next[candidate];
+                const div_osiris_rete_node_t *in = &db->rete_graph[candidate];
+                if (
+                    !(n->node_type == 5u && in->id == n->right_id)) {
+                    f->has_in = 1u;
+                    idx = candidate;
+                    child_neg = 0u;
+                    child_via = 1u;
+                    goto push_child;
+                }
+            }
+            if (n->node_type != 5u) { result = f->lval; goto pop_frame; }
+            if (!f->has_in) f->lval = TRI_TRUE;
+            if (f->lval == TRI_FALSE) { result = TRI_FALSE; goto pop_frame; }
+eval_right:
+            child = n->right_id;
+            child_neg = 1u;
+            f->stage = 2u;
+            if (!child) { result = rete_and(f->lval, TRI_TRUE); goto pop_frame; }
+        } else {
+            goto pop_frame;
+        }
+        idx = find_rete_index_fast(sc, child);
+push_child:
+        if (idx == UINT32_MAX) { result = TRI_FALSE; continue; }
+        bool is_source = db->rete_graph[idx].node_type == 1u || db->rete_graph[idx].node_type == 2u;
+        uint32_t mkey = (idx << 1u) | (uint32_t)(child_via && is_source);
+        uint8_t state = sc->memo_tag[mkey] == sc->memo_epoch ? sc->memo_val[mkey] : 0u;
+        if (state >= 1u && state <= 3u) { result = (tri_t)(state - 1u); continue; }
+        if (state != 4u) {
+            const eval_prov_t *p0 = &sc->prov[(mkey << 1u) | 0u];
+            const eval_prov_t *p1 = &sc->prov[(mkey << 1u) | 1u];
+            uint16_t child_neg_cnt = (uint16_t)(f->neg_count + child_neg);
+            const eval_prov_t *hit = NULL;
+            if (p0->call_id == call_id && p0->xc < sp && stack[p0->xc].frame_id == p0->xc_id && child_neg_cnt == stack[p0->xc].neg_count) hit = p0;
+            else if (p1->call_id == call_id && p1->xc < sp && stack[p1->xc].frame_id == p1->xc_id && child_neg_cnt > stack[p1->xc].neg_count) hit = p1;
+            if (hit) {
+                if (hit->mc < f->min_cycle) f->min_cycle = hit->mc;
+                if (hit->xc > f->max_cycle) f->max_cycle = hit->xc;
+                result = (tri_t)(hit->val - 1u);
+                continue;
+            }
+        }
+        if (state == 4u) {
+            bool cycle = false;
+            for (uint32_t j = 0u; j < sp; ++j) if (stack[j].idx == idx && (!is_source || stack[j].via_target == child_via)) {
+                if ((uint16_t)j < f->min_cycle) f->min_cycle = (uint16_t)j;
+                if ((uint16_t)j > f->max_cycle) f->max_cycle = (uint16_t)j;
+                bool negative = child_neg != 0u || (f->neg_count > stack[j].neg_count);
+                result = negative ? TRI_UNKNOWN : TRI_FALSE;
+                cycle = true; break;
+            }
+            if (cycle) continue;
+        }
+        if (sp == DIV_OSI_RT_MAX_STEPS || ++eval_ops > DIV_OSI_RT_MAX_STEPS) {
+            invalidate_memo(sc); return TRI_UNKNOWN;
+        }
+        stack[sp++] = (eval_frame_t){ .idx = idx, .in_neg = child_neg, .via_target = child_via, .min_cycle = UINT16_MAX, .max_cycle = 0u, .neg_count = (uint16_t)(f->neg_count + child_neg), .frame_id = ++frame_seq };
+        sc->memo_tag[mkey] = sc->memo_epoch; sc->memo_val[mkey] = 4u;
+        continue;
+pop_frame:;
+        uint16_t depth = (uint16_t)(sp - 1u), mc = f->min_cycle, xc = f->max_cycle;
+        const div_osiris_rete_node_t *fn = &db->rete_graph[f->idx];
+        bool is_source_frame = fn->node_type == 1u || fn->node_type == 2u;
+        uint32_t frame_key = (f->idx << 1u) | (uint32_t)(f->via_target && is_source_frame);
+        if (mc < depth) {
+            sc->memo_tag[frame_key] = 0u;
+            uint16_t c = (xc < depth) ? xc : (uint16_t)(depth - 1u);
+            uint32_t pslot = (frame_key << 1u) | (uint32_t)(f->neg_count > stack[c].neg_count);
+            sc->prov[pslot] = (eval_prov_t){ .call_id = call_id, .xc_id = stack[c].frame_id, .mc = mc, .xc = c, .val = (uint8_t)result + 1u };
+        } else { sc->memo_tag[frame_key] = sc->memo_epoch; sc->memo_val[frame_key] = (uint8_t)result + 1u; }
+        --sp;
+        if (sp && mc < depth) {
+            uint16_t pdepth = (uint16_t)(sp - 1u);
+            if (mc < stack[pdepth].min_cycle) stack[pdepth].min_cycle = mc;
+            if (mc < pdepth) {
+                uint16_t pc = (xc < pdepth) ? xc : (uint16_t)(pdepth - 1u);
+                if (pc > stack[pdepth].max_cycle) stack[pdepth].max_cycle = pc;
+            }
+        }
+    }
+    return result;
+}
+
+typedef struct { uint32_t *buf, cap, head, tail, used; } ring_q_t;
+typedef struct {
+    const div_osiris_story_db_t *db;
+    rete_scratch_t *sc;
+    const char *event_name;
+    ring_q_t target_q, join_q;
+} work_queue_t;
+static bool is_src_match(const div_osiris_rete_node_t *n, const char *event_name)
+{
+    return (n->node_type == 1u || n->node_type == 2u) && n->name[0] && osi_ci_eq(n->name, event_name);
+}
+static bool positive_parent(const div_osiris_rete_node_t *c, uint32_t id)
+{
+    return id && (c->left_id == id || (c->right_id == id &&
+        (c->node_type == 4u || c->node_type == 7u ||
+         ((c->node_type == 3u || c->node_type == 6u) && !c->left_id))));
+}
+static void ring_push(ring_q_t *q, uint32_t idx)
+{
+    q->buf[q->tail] = idx;
+    if (++q->tail == q->cap) q->tail = 0u;
+    ++q->used;
+}
+static uint32_t ring_pop(ring_q_t *q)
+{
+    uint32_t idx = q->buf[q->head];
+    if (++q->head == q->cap) q->head = 0u;
+    --q->used;
+    return idx;
+}
+static void enqueue_idx(work_queue_t *w, uint32_t idx, bool from_target)
+{
+    rete_scratch_t *sc = w->sc;
+    if (idx == UINT32_MAX || (sc->flags[idx] & F_DONE) || is_src_match(&w->db->rete_graph[idx], w->event_name)) return;
+    if (from_target) {
+        if (sc->flags[idx] & F_Q_TARGET) return;
+        sc->flags[idx] |= F_Q_TARGET; ring_push(&w->target_q, idx);
+    } else {
+        if (sc->flags[idx] & F_Q_TARGET) return;
+        if (sc->flags[idx] & F_Q_JOIN) {
+            sc->flags[idx] &= (uint8_t)~F_SKIP_JOIN; return;
+        }
+        sc->flags[idx] |= F_Q_JOIN; ring_push(&w->join_q, idx);
+    }
+}
+static void enqueue_target(work_queue_t *w, uint32_t src_idx)
+{
+    const div_osiris_rete_node_t *src = &w->db->rete_graph[src_idx];
+    uint32_t t = find_rete_index_fast(w->sc, src->target_id);
+    if (t != UINT32_MAX && !(w->db->rete_graph[t].node_type == 5u && w->db->rete_graph[t].right_id == src->id))
+        enqueue_idx(w, t, true);
+}
+static void enqueue_pos_children(work_queue_t *w, uint32_t src_idx)
+{
+    rete_scratch_t *sc = w->sc;
+    uint32_t canon = find_rete_index_fast(sc, w->db->rete_graph[src_idx].id);
+    if (canon == UINT32_MAX || (sc->flags[canon] & F_POS_SENT)) return;
+    sc->flags[canon] |= F_POS_SENT;
+    for (uint32_t e = sc->pos_head[canon]; e != UINT32_MAX; e = sc->pos_next[e])
+        enqueue_idx(w, sc->pos_dst[e], false);
+}
+typedef struct {
+    div_osi_rt_action_t *actions;
+    uint32_t capacity;
+    uint32_t count;
+} action_sink_t;
+
+static void store_action(void *user, const div_osi_rt_action_t *act)
+{
+    action_sink_t *sink = user;
+    if (sink->actions && sink->count < sink->capacity) sink->actions[sink->count] = *act;
+    ++sink->count;
+}
+
+static uint32_t run_rete_bfs(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                             const char *event_name, const uint8_t digest[32], size_t len, int32_t iarg0,
+                             uint32_t *active_list, uint32_t *out_steps, rete_scratch_t *sc)
+{
+    work_queue_t w = { .db = db, .sc = sc, .event_name = event_name,
+        .target_q = { .buf = sc->target_q, .cap = sc->node_count },
+        .join_q = { .buf = sc->join_q, .cap = sc->node_count } };
+    uint32_t active_count = 0u, steps = 0u;
+    bool matched = false;
+    memset(rt->active_node_marks, 0, sizeof(rt->active_node_marks));
+    for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
+        const div_osiris_rete_node_t *n = &db->rete_graph[i];
+        if (is_src_match(n, event_name)) {
+            matched = true; bit_set(rt->active_node_marks, n->id); enqueue_target(&w, i);
+        }
+    }
+    if (!matched) { *out_steps = 0u; return 0u; }
+    for (uint32_t i = 0u; i < db->parsed_rete_count; ++i)
+        if (is_src_match(&db->rete_graph[i], event_name)) enqueue_pos_children(&w, i);
+    while (steps < DIV_OSI_RT_MAX_STEPS) {
+        uint32_t idx;
+        if (w.target_q.used) {
+            idx = ring_pop(&w.target_q);
+            sc->flags[idx] &= (uint8_t)~F_Q_TARGET;
+            if (sc->flags[idx] & F_Q_JOIN) sc->flags[idx] |= F_SKIP_JOIN;
+        } else if (w.join_q.used) {
+            idx = ring_pop(&w.join_q);
+            sc->flags[idx] &= (uint8_t)~F_Q_JOIN;
+            if (sc->flags[idx] & F_SKIP_JOIN) { sc->flags[idx] &= (uint8_t)~F_SKIP_JOIN; continue; }
+        } else break;
+        const div_osiris_rete_node_t *n = &db->rete_graph[idx];
+        if ((sc->flags[idx] & F_DONE) || is_src_match(n, event_name)) continue;
+        ++steps;
+        if (n->node_type == 1u || n->node_type == 2u) {
+            sc->flags[idx] |= F_DONE;
+            if (active_count < DIV_OSI_RT_MAX_STEPS) active_list[active_count++] = idx;
+            bit_set(rt->active_node_marks, n->id);
+            enqueue_target(&w, idx);
+            continue;
+        }
+        bool pass = false;
+        if (n->node_type >= 3u && n->node_type <= 7u)
+            pass = (n->node_type != 5u && !n->left_id && !n->right_id) ||
+                   eval_node_tri(rt, db, idx, event_name, len, digest, iarg0, sc) == TRI_TRUE;
+        if (pass) {
+            if (sc->flags[idx] & F_HAS_CONSUMER) invalidate_memo(sc);
+            sc->flags[idx] |= (F_DONE | F_MARK);
+            if (active_count < DIV_OSI_RT_MAX_STEPS) active_list[active_count++] = idx;
+            bit_set(rt->active_node_marks, n->id);
+            enqueue_target(&w, idx);
+            enqueue_pos_children(&w, idx);
+        }
+    }
+    *out_steps = steps;
+    return active_count;
+}
+
+static bool heap_less(uint32_t a, uint32_t b, const uint32_t *key)
+{
+    return key ? (key[a] < key[b] || (key[a] == key[b] && a < b)) : a < b;
+}
+static void heap_push_pos(uint32_t *heap, uint32_t *len, uint32_t val, const uint32_t *key)
+{
+    uint32_t i = (*len)++;
+    while (i) {
+        uint32_t parent = (i - 1u) / 2u;
+        if (!heap_less(val, heap[parent], key)) break;
+        heap[i] = heap[parent]; i = parent;
+    }
+    heap[i] = val;
+}
+static uint32_t heap_pop_pos(uint32_t *heap, uint32_t *len, const uint32_t *key)
+{
+    uint32_t result = heap[0], val = heap[--*len], i = 0u;
+    while (i * 2u + 1u < *len) {
+        uint32_t child = i * 2u + 1u;
+        if (child + 1u < *len && heap_less(heap[child + 1u], heap[child], key)) ++child;
+        if (!heap_less(heap[child], val, key)) break;
+        heap[i] = heap[child]; i = child;
+    }
+    if (*len) heap[i] = val;
+    return result;
+}
+
+static uint32_t order_pending_actions(const div_osiris_story_db_t *db,
+                                      const uint32_t *active_list, uint32_t active_count,
+                                      div_osi_rt_action_t *pending, rete_scratch_t *sc)
+{
+    if (!active_count) return 0u;
+    uint32_t *id_keys = sc->phase.ord.id_keys;
+    uint16_t *id_pos = sc->phase.ord.id_pos;
+    uint8_t *id_used = sc->phase.ord.id_used;
+    memset(id_used, 0, sizeof(sc->phase.ord.id_used));
+    for (uint32_t pos = 0u; pos < active_count; ++pos) {
+        uint32_t id = db->rete_graph[active_list[pos]].id;
+        uint32_t slot = idx_hash(id);
+        while (id_used[slot] && id_keys[slot] != id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
+        if (!id_used[slot]) { id_used[slot] = 1u; id_keys[slot] = id; id_pos[slot] = (uint16_t)pos; }
+    }
+    uint32_t *head = sc->phase.ord.head, *next = sc->phase.ord.next, *dst = sc->phase.ord.dst;
+    uint32_t edges = 0u;
+    for (uint32_t pos = 0u; pos < active_count; ++pos) head[pos] = UINT32_MAX;
+    for (uint32_t pos = 0u; pos < active_count; ++pos) {
+        const div_osiris_rete_node_t *n = &db->rete_graph[active_list[pos]];
+        if (n->target_id) {
+            uint32_t slot = idx_hash(n->target_id);
+            while (id_used[slot] && id_keys[slot] != n->target_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
+            if (id_used[slot]) {
+                uint32_t tpos = id_pos[slot];
+                const div_osiris_rete_node_t *tn = &db->rete_graph[active_list[tpos]];
+                if (tpos != pos && !(tn->node_type == 5u && tn->right_id == n->id) && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
+                    dst[edges] = tpos; next[edges] = head[pos]; head[pos] = edges++;
+                }
+            }
+        }
+        if (n->node_type >= 3u && n->node_type <= 7u) {
+            if (n->left_id) {
+                uint32_t slot = idx_hash(n->left_id);
+                while (id_used[slot] && id_keys[slot] != n->left_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
+                if (id_used[slot]) {
+                    uint32_t ppos = id_pos[slot];
+                    if (ppos != pos && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
+                        dst[edges] = pos; next[edges] = head[ppos]; head[ppos] = edges++;
+                    }
+                }
+            }
+            if (n->right_id && positive_parent(n, n->right_id)) {
+                uint32_t slot = idx_hash(n->right_id);
+                while (id_used[slot] && id_keys[slot] != n->right_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
+                if (id_used[slot]) {
+                    uint32_t ppos = id_pos[slot];
+                    if (ppos != pos && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
+                        dst[edges] = pos; next[edges] = head[ppos]; head[ppos] = edges++;
+                    }
+                }
+            }
+        }
+    }
+    uint32_t fired = 0u;
+    uint32_t *disc = sc->phase.ord.disc, *low = sc->phase.ord.low, *comp = sc->phase.ord.comp;
+    uint8_t *on_st = sc->phase.ord.on_st;
+    uint32_t *tstack = sc->phase.ord.tstack, *dfs_u = sc->phase.ord.dfs_u, *dfs_e = sc->phase.ord.dfs_e;
+    uint32_t *scc_head = sc->phase.ord.scc_head, *scc_next = sc->phase.ord.scc_next;
+    memset(disc, 0, sizeof(sc->phase.ord.disc));
+    memset(low, 0, sizeof(sc->phase.ord.low));
+    memset(comp, 0, sizeof(sc->phase.ord.comp));
+    memset(on_st, 0, sizeof(sc->phase.ord.on_st));
+    uint32_t timer = 0u, scc_count = 0u, tsp = 0u, sp = 0u;
+    for (uint32_t root = 0u; root < active_count; ++root) {
+        if (disc[root]) continue;
+        disc[root] = low[root] = ++timer;
+        tstack[tsp++] = root; on_st[root] = 1u;
+        dfs_u[sp] = root; dfs_e[sp++] = head[root];
+        while (sp) {
+            uint32_t u = dfs_u[sp - 1u];
+            uint32_t e = dfs_e[sp - 1u];
+            if (e != UINT32_MAX) {
+                dfs_e[sp - 1u] = next[e];
+                uint32_t v = dst[e];
+                if (!disc[v]) {
+                    disc[v] = low[v] = ++timer;
+                    tstack[tsp++] = v; on_st[v] = 1u;
+                    dfs_u[sp] = v; dfs_e[sp++] = head[v];
+                } else if (on_st[v] && disc[v] < low[u]) {
+                    low[u] = disc[v];
+                }
+            } else {
+                --sp;
+                if (sp && low[u] < low[dfs_u[sp - 1u]]) low[dfs_u[sp - 1u]] = low[u];
+                if (low[u] == disc[u]) {
+                    uint32_t w;
+                    do {
+                        w = tstack[--tsp]; on_st[w] = 0u; comp[w] = scc_count;
+                    } while (w != u);
+                    ++scc_count;
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < scc_count; ++i) scc_head[i] = UINT32_MAX;
+    for (uint32_t pos = active_count; pos > 0u; --pos) {
+        uint32_t i = pos - 1u;
+        scc_next[i] = scc_head[comp[i]]; scc_head[comp[i]] = i;
+    }
+    uint32_t *scc_indeg = sc->phase.ord.indeg, *heap = sc->phase.ord.q, qlen = 0u;
+    memset(scc_indeg, 0, (size_t)scc_count * sizeof(*scc_indeg));
+    for (uint32_t u = 0u; u < active_count; ++u) {
+        for (uint32_t e = head[u]; e != UINT32_MAX; e = next[e]) {
+            uint32_t v = dst[e];
+            if (comp[u] != comp[v]) ++scc_indeg[comp[v]];
+        }
+    }
+    for (uint32_t c = 0u; c < scc_count; ++c)
+        if (!scc_indeg[c]) heap_push_pos(heap, &qlen, c, scc_head);
+    while (qlen) {
+        uint32_t c = heap_pop_pos(heap, &qlen, scc_head);
+        for (uint32_t p = scc_head[c]; p != UINT32_MAX; p = scc_next[p]) {
+            const div_osiris_rete_node_t *nu = &db->rete_graph[active_list[p]];
+            if (nu->node_type == 7u && nu->action_name[0] && fired < DIV_OSI_RT_MAX_STEPS) {
+                pending[fired] = (div_osi_rt_action_t){0};
+                osi_copy(pending[fired].action_name, sizeof(pending[fired].action_name), nu->action_name);
+                pending[fired++].rule_node_id = nu->id;
+            }
+        }
+        for (uint32_t p = scc_head[c]; p != UINT32_MAX; p = scc_next[p]) {
+            for (uint32_t e = head[p]; e != UINT32_MAX; e = next[e]) {
+                uint32_t v = dst[e];
+                if (comp[v] != c && --scc_indeg[comp[v]] == 0u)
+                    heap_push_pos(heap, &qlen, comp[v], scc_head);
+            }
+        }
+    }
+    return fired;
+}
+
+uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                     const char *event_name, const char *sarg0, int32_t iarg0,
+                                     void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user)
+{
+    if (!rt || !event_name || !event_name[0]) return 0u;
+    if (!db || !db->rete_graph || !db->parsed_rete_count) {
+        (void)div_osiris_rt_assert_fact(rt, event_name, sarg0, iarg0);
+        return 0u;
+    }
+    rete_scratch_t *sc = alloc_scratch(db);
+    if (!sc) return DIV_OSI_RT_FIRE_OOM;
+    (void)div_osiris_rt_assert_fact(rt, event_name, sarg0, iarg0);
+    size_t len = sarg0 ? strlen(sarg0) : 0u;
+    uint8_t digest[32];
+    osi_ci_sha256(sarg0, len, digest);
+    uint32_t steps = 0u;
+    uint32_t active_count = run_rete_bfs(rt, db, event_name, digest, len, iarg0, sc->active_list, &steps, sc);
+    uint32_t fired = order_pending_actions(db, sc->active_list, active_count, sc->pending, sc);
+    rt->total_steps += steps;
+    for (uint32_t i = 0u; i < fired; ++i) {
+        ++rt->total_rules_fired;
+        if (on_action) on_action(user, &sc->pending[i]);
+    }
+    free_scratch(sc);
+    return fired;
+}
 uint32_t div_osiris_rt_fire_event(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                   const char *event_name, const char *sarg0, int32_t iarg0,
                                   div_osi_rt_action_t *out_actions, uint32_t max_actions)
 {
-    if (!rt || !event_name || !event_name[0]) return 0u;
-    (void)div_osiris_rt_assert_fact(rt, event_name, sarg0, iarg0);
-    if (!db || !db->rete_graph || db->parsed_rete_count == 0u) return 0u;
-
-    /* Fixed stack worklist — zero heap allocations, strictly bounded by DIV_OSI_RT_MAX_STEPS. */
-    uint32_t queue[256];
-    uint32_t qhead = 0u, qtail = 0u;
-    uint32_t fired = 0u, steps = 0u;
-
-    for (uint32_t i = 0u; i < db->parsed_rete_count && qtail < 256u; ++i) {
-        const div_osiris_rete_node_t *n = &db->rete_graph[i];
-        if ((n->node_type == 1u || n->node_type == 2u) && n->name[0] && osi_ci_eq(n->name, event_name)) {
-            mark_node_active(rt, n->id);
-            if (n->target_id != 0u) queue[qtail++] = n->target_id;
-        }
-    }
-
-    while (qhead < qtail && steps < DIV_OSI_RT_MAX_STEPS) {
-        uint32_t nid = queue[qhead++];
-        ++steps;
-        const div_osiris_rete_node_t *n = find_rete_node(db, nid);
-        if (!n) continue;
-
-        bool pass = false;
-        switch (n->node_type) {
-        case 1u:
-        case 2u:
-        case 3u:
-            pass = true;
-            break;
-        case 4u: /* AND join: fire when both parents (when present) are active */
-            pass = (n->left_id == 0u || is_node_active(rt, n->left_id)) &&
-                   (n->right_id == 0u || is_node_active(rt, n->right_id));
-            break;
-        case 5u: /* NOT-AND join: fire when left active and right NOT active */
-            pass = (n->left_id == 0u || is_node_active(rt, n->left_id)) &&
-                   (n->right_id == 0u || !is_node_active(rt, n->right_id));
-            break;
-        case 6u: /* RelOp filter */
-            pass = (n->left_id == 0u || is_node_active(rt, n->left_id));
-            break;
-        case 7u: /* RULE action */
-            mark_node_active(rt, n->id);
-            if (n->action_name[0]) {
-                if (out_actions && fired < max_actions) {
-                    osi_copy(out_actions[fired].action_name, sizeof(out_actions[fired].action_name), n->action_name);
-                    out_actions[fired].rule_node_id = n->id;
-                }
-                ++fired;
-                ++rt->total_rules_fired;
-            }
-            break;
-        default:
-            break;
-        }
-
-        if (pass) {
-            mark_node_active(rt, n->id);
-            if (n->target_id != 0u && qtail < 256u) {
-                queue[qtail++] = n->target_id;
-            }
-        }
-    }
-
-    rt->total_steps += steps;
-    return fired;
+    action_sink_t sink = { out_actions, max_actions, 0u };
+    return div_osiris_rt_fire_event_cb(rt, db, event_name, sarg0, iarg0, store_action, &sink);
 }

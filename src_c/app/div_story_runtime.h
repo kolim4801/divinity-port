@@ -40,6 +40,7 @@ typedef struct {
     void (*on_play_movie)(void *user, const char *movie_name);
     void (*on_open_door)(void *user, const char *obj_name);
     void (*on_set_flag)(void *user, const char *flag_name, int32_t val);
+    void (*on_rete_action)(void *user, const char *action_name);
 } div_story_callbacks_t;
 
 typedef struct {
