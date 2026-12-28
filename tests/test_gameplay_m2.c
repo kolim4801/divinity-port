@@ -23,6 +23,21 @@
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "test_gameplay_m2 FAIL line %d: %s\n", __LINE__, #cond); exit(1); } } while (0)
 
+static void rewrite_save_hash(FILE *f)
+{
+    div_sha256_ctx_t ctx;
+    div_sha256_t hash;
+    uint8_t buf[4096];
+    size_t n;
+    CHECK(fseek(f, 52L, SEEK_SET) == 0);
+    div_sha256_init(&ctx);
+    while ((n = fread(buf, 1, sizeof buf, f)) != 0) div_sha256_update(&ctx, buf, n);
+    CHECK(!ferror(f));
+    div_sha256_final(&ctx, &hash);
+    CHECK(fseek(f, 20L, SEEK_SET) == 0);
+    CHECK(fwrite(hash.bytes, 1, sizeof hash.bytes, f) == sizeof hash.bytes && fflush(f) == 0);
+}
+
 typedef struct { uint8_t bytes[128]; size_t bits; } bit_writer_t;
 
 static void temp_dir(char *out, size_t cap)
@@ -289,8 +304,9 @@ static void test_embedded_thumb(void)
     CHECK(div_world_sim_payload_size(6u) == div_world_sim_payload_size(7u) &&
           div_world_sim_payload_size(7u) == div_world_sim_payload_size(8u) &&
           div_world_sim_payload_size(8u) == div_world_sim_payload_size(9u) &&
+          div_world_sim_payload_size(9u) == div_world_sim_payload_size(10u) &&
           div_world_sim_payload_size(6u) > 0u && div_world_sim_payload_size(0u) == 0u &&
-          div_world_sim_payload_size(10u) == 0u);
+          div_world_sim_payload_size(11u) == div_world_sim_payload_size(10u) && div_world_sim_payload_size(12u) == 0u);
     CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
     bool has_thumb = true;
     CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, NULL, NULL, &has_thumb, NULL) == DIV_OK);
@@ -348,6 +364,45 @@ static void test_embedded_thumb(void)
     CHECK(div_world_sim_probe_save_file(true, NULL, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
     div_story_runtime_t story = {0};
     CHECK(div_story_runtime_init(&story, NULL, false) == DIV_OK);
+    uint8_t *automap = malloc(DIV_SIM_AUTOMAP_SHROUD_BYTES);
+    uint8_t *scene_shroud = malloc(DIV_SIM_SCENE_SHROUD_BYTES);
+    div_world_sim_shroud_t *loaded_shroud = calloc(1u, sizeof *loaded_shroud);
+    CHECK(automap && scene_shroud && loaded_shroud);
+    for (size_t i = 0u; i < DIV_SIM_AUTOMAP_SHROUD_BYTES; ++i) automap[i] = (uint8_t)(i % 3u == 0u);
+    for (size_t i = 0u; i < DIV_SIM_SCENE_SHROUD_BYTES; ++i) scene_shroud[i] = (uint8_t)i;
+    scene_shroud[0] = 1u;
+    CHECK(div_world_sim_save_file_ex(&sim, NULL, path, NULL, 0u, automap, DIV_SIM_AUTOMAP_SHROUD_BYTES, scene_shroud, DIV_SIM_SCENE_SHROUD_BYTES) == DIV_ERR_INVALID);
+    automap[0] = 2u;
+    CHECK(div_world_sim_save_file_ex(&sim, &story, path, NULL, 0u, automap, DIV_SIM_AUTOMAP_SHROUD_BYTES, scene_shroud, DIV_SIM_SCENE_SHROUD_BYTES) == DIV_ERR_INVALID);
+    automap[0] = 1u;
+    scene_shroud[0] = 0u;
+    CHECK(div_world_sim_save_file_ex(&sim, &story, path, NULL, 0u, automap, DIV_SIM_AUTOMAP_SHROUD_BYTES, scene_shroud, DIV_SIM_SCENE_SHROUD_BYTES) == DIV_ERR_INVALID);
+    scene_shroud[0] = 1u;
+    CHECK(div_world_sim_save_file_ex(&sim, &story, path, NULL, 0u, automap, DIV_SIM_AUTOMAP_SHROUD_BYTES, scene_shroud, DIV_SIM_SCENE_SHROUD_BYTES) == DIV_OK);
+    f = fopen(path, "rb");
+    CHECK(f && fread(header, 1, sizeof header, f) == sizeof header && fclose(f) == 0 && header[8] == 11u);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    CHECK(div_world_sim_load_file_with_shroud(&loaded, &story, path, false, NULL, loaded_shroud) == DIV_OK);
+    CHECK(loaded_shroud->has_automap && memcmp(loaded_shroud->automap, automap, DIV_SIM_AUTOMAP_SHROUD_BYTES) == 0);
+    CHECK(loaded_shroud->scene_shroud_len == DIV_SIM_SCENE_SHROUD_BYTES && loaded_shroud->scene_shroud &&
+          memcmp(loaded_shroud->scene_shroud, scene_shroud, DIV_SIM_SCENE_SHROUD_BYTES) == 0);
+    free(loaded_shroud->scene_shroud);
+    free(loaded_shroud);
+    f = fopen(path, "r+b");
+    CHECK(f && fseek(f, -(long)(DIV_SIM_SCENE_SHROUD_BYTES + 4u + DIV_SIM_AUTOMAP_SHROUD_BYTES / 8u + 1u + 8u), SEEK_END) == 0);
+    long shroud_off = ftell(f);
+    CHECK(shroud_off >= 0 && fputc('X', f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+    CHECK(fseek(f, shroud_off, SEEK_SET) == 0 && fputc('D', f) != EOF);
+    CHECK(fseek(f, -(long)DIV_SIM_SCENE_SHROUD_BYTES, SEEK_END) == 0 && fputc(0, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(fclose(f) == 0);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+    free(scene_shroud);
+    free(automap);
     CHECK(div_world_sim_save_file_with_thumb(&sim, &story, path, thumb, sizeof thumb) == DIV_OK);
     uint8_t *before = malloc(1024u * 1024u), *after = malloc(1024u * 1024u);
     CHECK(before != NULL && after != NULL);
@@ -391,7 +446,7 @@ static void test_embedded_thumb(void)
     CHECK(div_world_sim_save_file_with_thumb(&sim, &story, path, thumb, sizeof thumb) == DIV_OK);
     f = fopen(path, "rb");
     CHECK(f != NULL && fread(header, 1, sizeof header, f) == sizeof header && fclose(f) == 0);
-    CHECK(header[8] == 9u);
+    CHECK(header[8] == 10u);
     has_thumb = false;
     CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, preview, &has_thumb, NULL) == DIV_OK);
     CHECK(has_thumb && memcmp(preview, thumb, sizeof thumb) == 0);
@@ -399,7 +454,7 @@ static void test_embedded_thumb(void)
     CHECK(div_world_sim_save_file(&sim, &story, path) == DIV_OK);
     f = fopen(path, "rb");
     CHECK(f != NULL && fread(header, 1, sizeof header, f) == sizeof header && fclose(f) == 0);
-    CHECK(header[8] == 9u);
+    CHECK(header[8] == 10u);
     has_thumb = true;
     CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, &has_thumb, NULL) == DIV_OK);
     CHECK(!has_thumb);
@@ -447,15 +502,29 @@ static void test_embedded_thumb(void)
     CHECK(div_story_runtime_get_dd1_flag(&story, 5u) && !div_story_runtime_get_dd1_flag(&story, 6u));
     f = fopen(path, "r+b");
     CHECK(f != NULL);
-    CHECK(fseek(f, 52L + (long)div_world_sim_payload_size(9u) + 4L + (long)before_len + 24L + 1L, SEEK_SET) == 0);
+    long osi_magic_off = 52L + (long)div_world_sim_payload_size(10u) + 4L + (long)before_len + 24L + 1L;
+    uint8_t osi_magic[8];
+    CHECK(fseek(f, osi_magic_off, SEEK_SET) == 0);
+    CHECK(fread(osi_magic, 1, sizeof osi_magic, f) == sizeof osi_magic && memcmp(osi_magic, "DVOS2\0\0\0", 8u) == 0);
+    CHECK(fseek(f, osi_magic_off + 292L, SEEK_SET) == 0 && fgetc(f) == 3);
+    CHECK(fseek(f, 8L, SEEK_SET) == 0 && fputc(9, f) != EOF);
+    CHECK(fseek(f, osi_magic_off + 4L, SEEK_SET) == 0 && fputc('1', f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+    CHECK(fseek(f, osi_magic_off + 292L, SEEK_SET) == 0 && fputc(1, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);
+    CHECK(fseek(f, 8L, SEEK_SET) == 0 && fputc(10, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+    CHECK(fseek(f, osi_magic_off + 4L, SEEK_SET) == 0 && fputc('2', f) != EOF);
+    CHECK(fseek(f, osi_magic_off, SEEK_SET) == 0);
     CHECK(fgetc(f) == 'D' && fseek(f, -1L, SEEK_CUR) == 0 && fputc('X', f) != EOF);
-    CHECK(fseek(f, 52L, SEEK_SET) == 0);
-    div_sha256_init(&ctx);
-    while ((n = fread(buf, 1, sizeof buf, f)) != 0) div_sha256_update(&ctx, buf, n);
-    CHECK(!ferror(f));
-    div_sha256_final(&ctx, &hash);
-    CHECK(fseek(f, 20L, SEEK_SET) == 0);
-    CHECK(fwrite(hash.bytes, 1, sizeof hash.bytes, f) == sizeof hash.bytes && fclose(f) == 0);
+    rewrite_save_hash(f);
+    CHECK(fclose(f) == 0);
     CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
     CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
     CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
@@ -767,7 +836,7 @@ static void test_bd_save_catalog_independence(void)
     unsigned char header[9];
     FILE *save = fopen(path, "rb");
     CHECK(save != NULL && fread(header, 1u, sizeof header, save) == sizeof header && fclose(save) == 0);
-    CHECK(header[8] == 9u);
+    CHECK(header[8] == 10u);
     bd_story.all_bd_dialogs = calloc(1u, sizeof(*bd_story.all_bd_dialogs));
     CHECK(bd_story.all_bd_dialogs != NULL);
     bd_story.all_bd_dialog_count = bd_story.all_bd_dialog_cap = 1u;

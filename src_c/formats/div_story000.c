@@ -1004,9 +1004,15 @@ static div_status_t parse_rete_graph_section(const uint8_t *buf, size_t start, s
     if (cs && cs->funcs) {
         for (uint32_t i = 0u; i < cs->func_count; ++i) {
             uint32_t nid = cs->funcs[i].node_id;
-            if (cs->funcs[i].func_type == 5u && nid >= 1u && nid <= count &&
-                nodes[nid - 1u].id == nid && nodes[nid - 1u].node_type == 2u) {
-                nodes[nid - 1u].is_proc = 1u;
+            if (nid >= 1u && nid <= count && nodes[nid - 1u].id == nid) {
+                if (nodes[nid - 1u].node_type == 2u) {
+                    if (cs->funcs[i].func_type == 5u)
+                        nodes[nid - 1u].is_proc = 1u;
+                    else
+                        nodes[nid - 1u].arity_kind = (cs->funcs[i].arity == 0u) ? 1u : 2u;
+                } else if (nodes[nid - 1u].node_type == 1u) {
+                    nodes[nid - 1u].arity_kind = (cs->funcs[i].arity == 0u) ? 1u : 2u;
+                }
             }
         }
     }

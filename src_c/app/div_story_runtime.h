@@ -9,7 +9,7 @@
 
 #define DIV_STORY_MAX_QUESTS 16u
 #define DIV_STORY_MAX_ALIASES 1024u
-#define DIV_STORY_MAX_PENDING_DIALOGS 65536u /* Bounded FIFO queue cap (matches DIVS1 v9 limit); pushing a new distinct entry at capacity evicts the oldest unread entry. */
+#define DIV_STORY_MAX_PENDING_DIALOGS 65536u /* Bounded FIFO queue cap (matches DIVS1 v9/v10 limit); pushing a new distinct entry at capacity evicts the oldest unread entry. */
 #define DIV_STORY_PENDING_UNRESOLVED_NPC UINT32_MAX
 
 enum { DIV_QUEST_INACTIVE = 0, DIV_QUEST_ACTIVE = 1, DIV_QUEST_COMPLETED = 2 };

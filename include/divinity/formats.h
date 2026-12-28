@@ -1031,6 +1031,9 @@ const char *div_retail_world_pop_find_osiris_name(const div_retail_world_pop_t *
 const char *div_bd_creature_dir_for_name(const char *name);
 void div_retail_world_pop_free(div_retail_world_pop_t *pop);
 void div_world_scene_reveal_shroud(div_world_scene_t *scene, int64_t wx, int64_t wy, int32_t radius_tiles);
+void div_world_scene_reset_shroud(div_world_scene_t *scene);
+const uint8_t *div_world_scene_get_shroud(const div_world_scene_t *scene, size_t *out_len);
+bool div_world_scene_set_shroud(div_world_scene_t *scene, const uint8_t *buf, size_t len);
 
 #ifdef __cplusplus
 }

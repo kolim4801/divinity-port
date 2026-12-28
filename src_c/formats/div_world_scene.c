@@ -31,6 +31,8 @@ typedef struct { uint8_t words[7][4]; } world_object_disk_t;
 struct div_world_scene_state {
     uint8_t *world;
     uint8_t *shroud;
+    uint8_t *shroud_orig;
+    size_t shroud_len;
     uint8_t *objects_raw, *objects_seen;
     size_t objects_len, objects_count;
     bool has_objects_layer;
@@ -173,7 +175,7 @@ void div_world_scene_close(div_world_scene_t *scene)
     for (size_t i = 0; i < 14; ++i) div_cpacked_bank_close(&s->banks[i]);
     free(s->objects_seen); free(s->objects_raw);
     free(s->roof_cov_bits);
-    free(s->st_w0); free(s->st_w1); free(s->shroud); free(s->world); free(s); scene->state = NULL;
+    free(s->st_w0); free(s->st_w1); free(s->shroud_orig); free(s->shroud); free(s->world); free(s); scene->state = NULL;
 }
 
 static bool layer_file_size(const char *dir, const char *name, char path[PATH_CAP], uint64_t *size)
@@ -333,6 +335,12 @@ div_status_t div_world_scene_open_map(div_world_scene_t *scene, const char *data
     }
     if (!s->shroud)
         (void)try_layer(world_root, world_dir, file, NULL, &s->shroud, &shroud_len, LAYER_SHROUD);
+    if (s->shroud && shroud_len > 0) {
+        s->shroud_orig = malloc(shroud_len);
+        if (!s->shroud_orig) { div_world_scene_close(scene); return DIV_ERR_INTERNAL; }
+        memcpy(s->shroud_orig, s->shroud, shroud_len);
+        s->shroud_len = shroud_len;
+    }
     (void)snprintf(file, sizeof(file), "objects.x%u", s->is_bd ? 0u : (unsigned)s->current_map_or_act);
     if (try_layer(world_root, world_dir, file, NULL, &s->objects_raw, &s->objects_len, LAYER_OBJECTS)) {
         s->has_objects_layer = true;
@@ -716,6 +724,44 @@ void div_world_scene_reveal_shroud(div_world_scene_t *scene, int64_t wx, int64_t
             if (target < cur) *cell = (uint8_t)((*cell & 0xf0u) | target);
         }
     }
+}
+
+void div_world_scene_reset_shroud(div_world_scene_t *scene)
+{
+    if (!scene || !scene->state) return;
+    if (scene->state->shroud && scene->state->shroud_orig && scene->state->shroud_len) {
+        memcpy(scene->state->shroud, scene->state->shroud_orig, scene->state->shroud_len);
+    } else if (!scene->state->shroud_orig) {
+        free(scene->state->shroud);
+        scene->state->shroud = NULL;
+        scene->state->shroud_len = 0u;
+    }
+}
+
+const uint8_t *div_world_scene_get_shroud(const div_world_scene_t *scene, size_t *out_len)
+{
+    if (!scene || !scene->state || !scene->state->shroud || scene->state->shroud_len < SHROUD_SIZE) {
+        if (out_len) *out_len = 0u;
+        return NULL;
+    }
+    if (out_len) *out_len = SHROUD_SIZE;
+    return scene->state->shroud;
+}
+
+bool div_world_scene_set_shroud(div_world_scene_t *scene, const uint8_t *buf, size_t len)
+{
+    if (!scene || !scene->state || !buf || len != SHROUD_SIZE || buf[0] != 1u) return false;
+    if (!scene->state->shroud || scene->state->shroud_len < SHROUD_SIZE) {
+        uint8_t *copy = malloc(SHROUD_SIZE);
+        if (!copy) return false;
+        memcpy(copy, buf, SHROUD_SIZE);
+        free(scene->state->shroud);
+        scene->state->shroud = copy;
+        scene->state->shroud_len = SHROUD_SIZE;
+        return true;
+    }
+    memmove(scene->state->shroud, buf, SHROUD_SIZE);
+    return true;
 }
 
 static bool find_save_layer(const char *save_dir, bool is_bd, uint32_t act_or_map,

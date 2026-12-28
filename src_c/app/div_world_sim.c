@@ -1292,12 +1292,13 @@ size_t div_world_sim_payload_size(uint32_t version)
     case 3u: return sizeof(save_payload_v3_t);
     case 4u: return sizeof(save_payload_v4_t);
     case 5u: return sizeof(save_payload_v5_t);
-    case 6u: case 7u: case 8u: case 9u: return sizeof(save_payload_t);
+    case 6u: case 7u: case 8u: case 9u: case 10u: case 11u: return sizeof(save_payload_t);
     default: return 0u;
     }
 }
 #define ADA_MAX (1024u*1024u)
-#define DIV_SIM_OSI_MAGIC "DVOS1\0\0\0"
+#define DIV_SIM_OSI_MAGIC_V1 "DVOS1\0\0\0"
+#define DIV_SIM_OSI_MAGIC_V2 "DVOS2\0\0\0"
 #define DIV_SIM_ALIAS_MAGIC "DVAL1\0\0\0"
 #define DIV_SIM_ALIAS_REC_BYTES (4u + 4u + 8u + 4u + 512u)
 #define DIV_SIM_PENDING_DLG_MAGIC "DVPD1\0\0\0"
@@ -1308,6 +1309,10 @@ size_t div_world_sim_payload_size(uint32_t version)
      8u + (uint64_t)DIV_SIM_DD1_FLAGS_BYTES + 4u + (uint64_t)DIV_OSI_RT_MAX_SERIAL_BYTES + \
      8u + 4u + (uint64_t)DIV_STORY_MAX_ALIASES * DIV_SIM_ALIAS_REC_BYTES + \
      8u + 4u + (uint64_t)DIV_STORY_MAX_PENDING_DIALOGS * DIV_SIM_PENDING_DLG_REC_BYTES)
+#define DIV_SIM_SHROUD_MAGIC "DVSH1\0\0\0"
+#define DIV_SIM_AUTOMAP_BITS_BYTES (DIV_SIM_AUTOMAP_SHROUD_BYTES / 8u)
+#define DIV_SIM_MAX_V11_EXTRA_BYTES \
+    (DIV_SIM_MAX_V9_EXTRA_BYTES + 8u + 1u + (uint64_t)DIV_SIM_AUTOMAP_BITS_BYTES + 4u + (uint64_t)DIV_SIM_SCENE_SHROUD_BYTES)
 #define DIV_SIM_DD1_FLAGS_BYTES (32u * 8u)
 static void put32(uint8_t *p,uint32_t n){p[0]=(uint8_t)n;p[1]=(uint8_t)(n>>8);p[2]=(uint8_t)(n>>16);p[3]=(uint8_t)(n>>24);}
 static uint32_t get32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -1451,9 +1456,18 @@ static div_status_t canonicalize_dedup_pending_dialogs(const div_story_runtime_t
     return DIV_OK;
 }
 
-div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const div_story_runtime_t *story,
-                                                const char *path, const uint8_t *thumb_rgb, size_t thumb_len)
+div_status_t div_world_sim_save_file_ex(const div_world_sim_t *s, const div_story_runtime_t *story,
+    const char *path, const uint8_t *thumb_rgb, size_t thumb_len,
+    const uint8_t *automap_shroud, size_t automap_len, const uint8_t *scene_shroud, size_t scene_shroud_len)
 {
+    if ((automap_shroud && automap_len != DIV_SIM_AUTOMAP_SHROUD_BYTES) || (!automap_shroud && automap_len != 0u) ||
+        (scene_shroud && (scene_shroud_len != DIV_SIM_SCENE_SHROUD_BYTES || scene_shroud[0] != 1u)) ||
+        (!scene_shroud && scene_shroud_len != 0u)) return DIV_ERR_INVALID;
+    if (automap_shroud) {
+        for (size_t i = 0u; i < automap_len; ++i) if (automap_shroud[i] > 1u) return DIV_ERR_INVALID;
+    }
+    bool has_shroud_block = automap_shroud != NULL || scene_shroud != NULL;
+    if (has_shroud_block && !story) return DIV_ERR_INVALID;
     if ((thumb_rgb && thumb_len != DIV_SIM_THUMB_BYTES) || (!thumb_rgb && thumb_len != 0u)) return DIV_ERR_INVALID;
     if (!s || !path || (story && story->quest_count > DIV_STORY_MAX_QUESTS)) return DIV_ERR_INVALID;
     if (story) {
@@ -1528,10 +1542,11 @@ div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const 
     uint64_t alias_extra = story ? 8u + 4u + (uint64_t)story->alias_count * DIV_SIM_ALIAS_REC_BYTES : 0u;
     uint64_t pending_extra = story ? 8u + 4u + (uint64_t)story->pending_dialog_count * DIV_SIM_PENDING_DLG_REC_BYTES : 0u;
     uint64_t extra_size = 4u + (uint64_t)len + 24u + cleared_total * 8u;
-    const uint64_t extra_parts[] = {thumb_extra, osi_extra, alias_extra, pending_extra};
+    uint64_t shroud_extra = has_shroud_block ? 8u + 1u + (automap_shroud ? (uint64_t)DIV_SIM_AUTOMAP_BITS_BYTES : 0u) + 4u + (uint64_t)scene_shroud_len : 0u;
+    const uint64_t extra_parts[] = {thumb_extra, osi_extra, alias_extra, pending_extra, shroud_extra};
     for (size_t i = 0u; i < sizeof(extra_parts) / sizeof(extra_parts[0]); ++i) {
-        if (extra_size > DIV_SIM_MAX_V9_EXTRA_BYTES ||
-            extra_parts[i] > DIV_SIM_MAX_V9_EXTRA_BYTES - extra_size) { free(ada); return DIV_ERR_BOUNDS; }
+        if (extra_size > DIV_SIM_MAX_V11_EXTRA_BYTES ||
+            extra_parts[i] > DIV_SIM_MAX_V11_EXTRA_BYTES - extra_size) { free(ada); return DIV_ERR_BOUNDS; }
         extra_size += extra_parts[i];
     }
     if (extra_size > UINT32_MAX || extra_size > SIZE_MAX) { free(ada); return DIV_ERR_BOUNDS; }
@@ -1553,7 +1568,7 @@ div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const 
         offset += DIV_SIM_THUMB_BYTES;
     }
     if (story) {
-        memcpy(extra + offset, DIV_SIM_OSI_MAGIC, 8u); offset += 8u;
+        memcpy(extra + offset, DIV_SIM_OSI_MAGIC_V2, 8u); offset += 8u;
         for (uint32_t i = 0u; i < 32u; ++i) { put64(extra + offset, story->dd1_flags[i]); offset += 8u; }
         put32(extra + offset, (uint32_t)osi_len); offset += 4u;
         size_t written = 0u;
@@ -1586,9 +1601,22 @@ div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const 
             memcpy(extra + offset, d->dialog_name, strlen(d->dialog_name)); offset += 64u;
         }
     }
+    if (has_shroud_block) {
+        memcpy(extra + offset, DIV_SIM_SHROUD_MAGIC, 8u); offset += 8u;
+        extra[offset++] = automap_shroud ? 1u : 0u;
+        if (automap_shroud) {
+            uint8_t *bits = extra + offset;
+            memset(bits, 0, DIV_SIM_AUTOMAP_BITS_BYTES);
+            for (size_t i = 0u; i < DIV_SIM_AUTOMAP_SHROUD_BYTES; ++i)
+                if (automap_shroud[i]) bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
+            offset += DIV_SIM_AUTOMAP_BITS_BYTES;
+        }
+        put32(extra + offset, (uint32_t)scene_shroud_len); offset += 4u;
+        if (scene_shroud) { memcpy(extra + offset, scene_shroud, scene_shroud_len); offset += scene_shroud_len; }
+    }
     uint8_t header[52] = {0};
     memcpy(header, "DIVS1\0\0\0", 8);
-    put32(header + 8, story ? 9u : (thumb_rgb ? 7u : 6u));
+    put32(header + 8, story ? (has_shroud_block ? 11u : 10u) : (thumb_rgb ? 7u : 6u));
     put32(header + 12, (uint32_t)sizeof p);
     put32(header + 16, (uint32_t)extra_len);
     div_sha256_ctx_t ctx;
@@ -1645,6 +1673,9 @@ done:
     free(extra);
     return ok ? DIV_OK : DIV_ERR_INVALID;
 }
+div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const div_story_runtime_t *story,
+    const char *path, const uint8_t *thumb_rgb, size_t thumb_len)
+{ return div_world_sim_save_file_ex(s, story, path, thumb_rgb, thumb_len, NULL, 0u, NULL, 0u); }
 div_status_t div_world_sim_save_file(const div_world_sim_t *s, const div_story_runtime_t *story, const char *path)
 { return div_world_sim_save_file_with_thumb(s, story, path, NULL, 0u); }
 static bool valid_coord(double v) { return isfinite(v) && fabs(v) <= 1e7; }
@@ -1653,7 +1684,7 @@ static bool valid_f32(float v) { return isfinite(v) && fabsf(v) <= 1e7f; }
 static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *story_mut,
     const div_story_runtime_t *story_ro, const char *path, bool allow_symlink, bool probe_only,
     const div_save_file_id_t *skip_ids, size_t skip_id_count, div_save_file_id_t *out_file_id,
-    uint8_t *out_thumb_rgb, bool *out_has_thumb, uint8_t out_sha256[32], const uint8_t expected_sha256[32])
+    uint8_t *out_thumb_rgb, bool *out_has_thumb, uint8_t out_sha256[32], const uint8_t expected_sha256[32], div_world_sim_shroud_t *out_shroud)
 {
     if (out_has_thumb) *out_has_thumb = false;
     if (!s || !path) return DIV_ERR_INVALID;
@@ -1701,6 +1732,9 @@ static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *
     f = fdopen(fd, "rb");
     if (!f) { close(fd); return DIV_ERR_INVALID; }
 #endif
+    uint8_t *new_automap = NULL, *new_scene_shroud = NULL;
+    size_t new_scene_shroud_len = 0u;
+    bool new_has_automap = false;
     uint64_t thumb_base = 0u;
     div_osiris_runtime_t *new_osi = NULL;
     div_story_alias_t *new_aliases = NULL;
@@ -1724,7 +1758,7 @@ static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *
     div_status_t status = DIV_ERR_INVALID;
     if (fread(h, 1, sizeof h, f) != sizeof h || memcmp(h, "DIVS1\0\0\0", 8)) goto done;
     uint32_t version = get32(h + 8);
-    if (version < 1u || version > 9u || get32(h + 12) != div_world_sim_payload_size(version) ||
+    if (version < 1u || version > 11u || get32(h + 12) != div_world_sim_payload_size(version) ||
         (version == 1u && get32(h + 16) > ADA_MAX) ||
         (version >= 2u && version <= 6u && (get32(h + 16) < 28u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
@@ -1732,8 +1766,10 @@ static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u + 8u + DIV_SIM_THUMB_BYTES)) ||
         (version == 8u && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u + 1u + 8u + DIV_SIM_THUMB_BYTES + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + DIV_OSI_RT_MAX_SERIAL_BYTES)) ||
-        (version == 9u && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + 8u + 4u + 8u + 4u ||
-         (uint64_t)get32(h + 16) > DIV_SIM_MAX_V9_EXTRA_BYTES))) goto done;
+        ((version == 9u || version == 10u) && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + 8u + 4u + 8u + 4u ||
+         (uint64_t)get32(h + 16) > DIV_SIM_MAX_V9_EXTRA_BYTES)) ||
+        (version == 11u && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + 8u + 4u + 8u + 4u + 8u + 1u + 4u ||
+         (uint64_t)get32(h + 16) > DIV_SIM_MAX_V11_EXTRA_BYTES))) goto done;
     uint32_t extra_len = get32(h + 16);
     uint64_t body_len = (uint64_t)get32(h + 12) + (uint64_t)extra_len;
     if (file_size < 52u || body_len != file_size - 52u) goto done;
@@ -1992,7 +2028,7 @@ if (version >= 3u && version <= 5u) {
     for (uint32_t i = 0; i < p.sim.item_count && i < DIV_SIM_MAX_ITEMS; ++i)
         if (p.sim.items[i].charm_bonus > 20u) p.sim.items[i].charm_bonus = 20u;
 }
-if (version >= 6u && version <= 9u) {
+if (version >= 6u && version <= 11u) {
     if (!valid_v6_inventory(&p.sim)) goto done;
 }
     if (!isfinite(p.sim.day_phase) || p.sim.day_phase < 0.0f || p.sim.day_phase > 1.0f ||
@@ -2041,7 +2077,7 @@ if (version >= 6u && version <= 9u) {
         if ((version <= 6u && extra_len != base_extra) ||
             (version == 7u && (extra_len != base_extra + 8u + DIV_SIM_THUMB_BYTES ||
              memcmp(extra + base_extra, DIV_SIM_THUMB_MAGIC, 8u) != 0))) goto done;
-        if (version == 8u || version == 9u) {
+        if (version >= 8u && version <= 11u) {
             if (!story_ro || base_extra + 1u > extra_len) goto done;
             uint8_t ht = extra[base_extra];
             if (ht > 1u) goto done;
@@ -2053,8 +2089,9 @@ if (version >= 6u && version <= 9u) {
                 v8_has_thumb = true;
                 cur += 8u + DIV_SIM_THUMB_BYTES;
             }
+            const char *expected_osi_magic = version >= 10u ? DIV_SIM_OSI_MAGIC_V2 : DIV_SIM_OSI_MAGIC_V1;
             if (extra_len - cur < 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u ||
-                memcmp(extra + cur, DIV_SIM_OSI_MAGIC, 8u) != 0) goto done;
+                memcmp(extra + cur, expected_osi_magic, 8u) != 0) goto done;
             cur += 8u;
             for (uint32_t i = 0u; i < 32u; ++i) { new_dd1_flags[i] = get64(extra + cur); cur += 8u; }
             uint32_t osi_len = get32(extra + cur); cur += 4u;
@@ -2064,8 +2101,9 @@ if (version >= 6u && version <= 9u) {
                 new_osi = calloc(1u, sizeof(*new_osi));
                 if (!new_osi) { status = DIV_ERR_INTERNAL; goto done; }
             }
-            if (div_osiris_rt_deserialize(probe_only ? NULL : new_osi, extra + cur, osi_len) != DIV_OK) goto done;
-            if (version == 9u) {
+            if ((version >= 10u ? div_osiris_rt_deserialize(probe_only ? NULL : new_osi, extra + cur, osi_len) :
+                 div_osiris_rt_deserialize_v1(probe_only ? NULL : new_osi, extra + cur, osi_len)) != DIV_OK) goto done;
+            if (version >= 9u) {
                 cur += osi_len;
                 if (extra_len - cur < 12u || memcmp(extra + cur, DIV_SIM_ALIAS_MAGIC, 8u) != 0) goto done;
                 uint32_t ac = get32(extra + cur + 8u); cur += 12u;
@@ -2096,7 +2134,7 @@ if (version >= 6u && version <= 9u) {
                 uint32_t pc = get32(extra + cur + 8u); cur += 12u;
                 if (pc > DIV_STORY_MAX_PENDING_DIALOGS ||
                     pc > (extra_len - cur) / DIV_SIM_PENDING_DLG_REC_BYTES ||
-                    extra_len - cur != (uint64_t)pc * DIV_SIM_PENDING_DLG_REC_BYTES) goto done;
+                    (version != 11u && extra_len - cur != (uint64_t)pc * DIV_SIM_PENDING_DLG_REC_BYTES)) goto done;
                 if (pc) {
                     new_pending = calloc(pc, sizeof *new_pending);
                     if (!new_pending) { status = DIV_ERR_INTERNAL; goto done; }
@@ -2115,6 +2153,35 @@ if (version >= 6u && version <= 9u) {
                         !memchr(dialog_name, '\0', 64u)) goto done;
                     memcpy(d->npc_name, npc_name, 512u);
                     memcpy(d->dialog_name, dialog_name, 64u);
+                }
+                if (version == 11u) {
+                    if (extra_len - cur < 8u + 1u + 4u || memcmp(extra + cur, DIV_SIM_SHROUD_MAGIC, 8u) != 0) goto done;
+                    cur += 8u;
+                    uint8_t has_am = extra[cur++];
+                    if (has_am > 1u) goto done;
+                    if (has_am) {
+                        if (extra_len - cur < DIV_SIM_AUTOMAP_BITS_BYTES) goto done;
+                        if (!probe_only && out_shroud) {
+                            new_automap = calloc(1u, DIV_SIM_AUTOMAP_SHROUD_BYTES);
+                            if (!new_automap) { status = DIV_ERR_INTERNAL; goto done; }
+                            for (size_t i = 0u; i < DIV_SIM_AUTOMAP_SHROUD_BYTES; ++i)
+                                new_automap[i] = (uint8_t)((extra[cur + (i >> 3)] >> (i & 7u)) & 1u);
+                            new_has_automap = true;
+                        }
+                        cur += DIV_SIM_AUTOMAP_BITS_BYTES;
+                    }
+                    if (extra_len - cur < 4u) goto done;
+                    uint32_t slen = get32(extra + cur); cur += 4u;
+                    if ((slen != 0u && slen != DIV_SIM_SCENE_SHROUD_BYTES) || extra_len - cur != slen) goto done;
+                    if (slen) {
+                        if (extra[cur] != 1u) goto done;
+                        if (!probe_only && out_shroud) {
+                            new_scene_shroud = malloc(slen);
+                            if (!new_scene_shroud) { status = DIV_ERR_INTERNAL; goto done; }
+                            memcpy(new_scene_shroud, extra + cur, slen);
+                            new_scene_shroud_len = slen;
+                        }
+                    }
                 }
                 div_status_t pd_st = validate_pending_dialogs(new_pending, pc);
                 if (pd_st != DIV_OK) { status = pd_st; goto done; }
@@ -2213,7 +2280,7 @@ if (version >= 6u && version <= 9u) {
     if (probe_only) {
         if (len && div_ada_validate_snapshot(ada_ptr, len) != DIV_OK) goto done;
         status = DIV_OK;
-        if (version == 7u || ((version == 8u || version == 9u) && v8_has_thumb)) {
+        if (version == 7u || (version >= 8u && v8_has_thumb)) {
             if (out_thumb_rgb) memcpy(out_thumb_rgb, extra + thumb_base + 8u, DIV_SIM_THUMB_BYTES);
             if (out_has_thumb) *out_has_thumb = true;
         }
@@ -2224,14 +2291,14 @@ if (version >= 6u && version <= 9u) {
     *s = p.sim;
     for (uint32_t m=0; m<6u; ++m) { s->cleared_instances[m]=new_cleared[m]; s->cleared_instance_cap[m]=counts[m]; new_cleared[m]=NULL; }
     if (story_mut) {
-        if (version == 8u || version == 9u) {
+        if (version >= 8u) {
             story_mut->osiris_rt = *new_osi;
             memcpy(story_mut->dd1_flags, new_dd1_flags, sizeof(story_mut->dd1_flags));
         } else {
             div_osiris_rt_init(&story_mut->osiris_rt);
             memset(story_mut->dd1_flags, 0, sizeof(story_mut->dd1_flags));
         }
-        if (version == 9u) {
+        if (version >= 9u) {
             free(story_mut->aliases);
             story_mut->aliases = new_aliases;
             story_mut->alias_count = new_alias_count;
@@ -2263,12 +2330,23 @@ if (version >= 6u && version <= 9u) {
             }
         }
     }
+    if (!probe_only && out_shroud) {
+        out_shroud->has_automap = new_has_automap;
+        if (new_has_automap && new_automap) memcpy(out_shroud->automap, new_automap, DIV_SIM_AUTOMAP_SHROUD_BYTES);
+        else memset(out_shroud->automap, 0, DIV_SIM_AUTOMAP_SHROUD_BYTES);
+        free(out_shroud->scene_shroud);
+        out_shroud->scene_shroud = new_scene_shroud;
+        out_shroud->scene_shroud_len = new_scene_shroud_len;
+        new_scene_shroud = NULL;
+    }
     sync_bd_soulforge_ada_only(s);
     status = DIV_OK;
 done:
     if (probe_only && status == DIV_OK && out_file_id) *out_file_id = fid;
     if (probe_only && status == DIV_OK && out_sha256 != NULL) memcpy(out_sha256, hash.bytes, 32u);
     for (uint32_t m=0; m<6u; ++m) free(new_cleared[m]);
+    free(new_scene_shroud);
+    free(new_automap);
     free(new_osi);
     free(new_aliases);
     free(new_pending);
@@ -2278,7 +2356,11 @@ done:
 }
 
 div_status_t div_world_sim_load_file_ex(div_world_sim_t *s, div_story_runtime_t *story, const char *path, bool allow_symlink, const uint8_t expected_sha256[32])
-{ return load_save_internal(s, story, story, path, allow_symlink, false, NULL, 0u, NULL, NULL, NULL, NULL, expected_sha256); }
+{ return div_world_sim_load_file_with_shroud(s, story, path, allow_symlink, expected_sha256, NULL); }
+
+div_status_t div_world_sim_load_file_with_shroud(div_world_sim_t *s, div_story_runtime_t *story,
+    const char *path, bool allow_symlink, const uint8_t expected_sha256[32], div_world_sim_shroud_t *out_shroud)
+{ return load_save_internal(s, story, story, path, allow_symlink, false, NULL, 0u, NULL, NULL, NULL, NULL, expected_sha256, out_shroud); }
 
 div_status_t div_world_sim_probe_save_file(bool expected_is_bd, const div_story_runtime_t *story,
     const char *path, bool allow_symlink, const div_save_file_id_t *skip_ids, size_t skip_id_count,
@@ -2288,7 +2370,7 @@ div_status_t div_world_sim_probe_save_file(bool expected_is_bd, const div_story_
     div_world_sim_t *tmp = calloc(1, sizeof *tmp);
     if (!tmp) return DIV_ERR_INTERNAL;
     tmp->is_bd = expected_is_bd;
-    div_status_t status = load_save_internal(tmp, NULL, story, path, allow_symlink, true, skip_ids, skip_id_count, out_file_id, out_thumb_rgb, out_has_thumb, out_sha256, NULL);
+    div_status_t status = load_save_internal(tmp, NULL, story, path, allow_symlink, true, skip_ids, skip_id_count, out_file_id, out_thumb_rgb, out_has_thumb, out_sha256, NULL, NULL);
     free(tmp);
     return status;
 }

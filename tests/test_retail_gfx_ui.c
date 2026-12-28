@@ -22,7 +22,7 @@ static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (
 static void test_partial_roof_coverage(const char *path, div_retail_gfx_t *gfx)
 {
     /* Row zero shares an indoor record except for the object attached at x=0. */
-    char root[1040], assets[1060], banks[1080], files[11][1120];
+    char root[1040], assets[1060], banks[1080], files[11][1120], shroud_path[1120];
     snprintf(root, sizeof root, "%s.scene", path);
     snprintf(assets, sizeof assets, "%s/static", root);
     snprintf(banks, sizeof banks, "%s/imagelists", assets);
@@ -49,8 +49,35 @@ static void test_partial_roof_coverage(const char *path, div_retail_gfx_t *gfx)
         CHECK(fclose(f) == 0);
     }
 
+    snprintf(shroud_path, sizeof shroud_path, "%s/shroud.x0", root);
+    FILE *shroud_file = fopen(shroud_path, "wbx");
+    CHECK(shroud_file);
+    static uint8_t shroud[1 + 1025 * 513];
+    shroud[0] = 1u;
+    memset(shroud + 1, 15, sizeof shroud - 1);
+    CHECK(fwrite(shroud, 1, sizeof shroud, shroud_file) == sizeof shroud);
+    CHECK(fclose(shroud_file) == 0);
+
     div_world_scene_t scene = {0};
     CHECK(div_world_scene_open(&scene, root, false, root) == DIV_OK);
+    int32_t tx, ty;
+    CHECK(!div_world_scene_find_shroud_center(&scene, &tx, &ty));
+    div_world_scene_reveal_shroud(&scene, 10 * 64 + 32, 10 * 64 + 32, 2);
+    CHECK(div_world_scene_find_shroud_center(&scene, &tx, &ty) && tx == 10 && ty == 10);
+    size_t snapshot_len = 0u;
+    const uint8_t *view = div_world_scene_get_shroud(&scene, &snapshot_len);
+    CHECK(view && snapshot_len == sizeof shroud);
+    memcpy(shroud, view, snapshot_len);
+    div_world_scene_reveal_shroud(&scene, 25 * 64 + 32, 25 * 64 + 32, 2);
+    CHECK(div_world_scene_find_shroud_center(&scene, &tx, &ty) && (tx != 10 || ty != 10));
+    CHECK(div_world_scene_set_shroud(&scene, shroud, snapshot_len));
+    CHECK(div_world_scene_find_shroud_center(&scene, &tx, &ty) && tx == 10 && ty == 10);
+    shroud[0] = 0u;
+    CHECK(!div_world_scene_set_shroud(&scene, shroud, snapshot_len));
+    shroud[0] = 1u;
+    CHECK(!div_world_scene_set_shroud(&scene, shroud, snapshot_len - 1u));
+    div_world_scene_reset_shroud(&scene);
+    CHECK(!div_world_scene_find_shroud_center(&scene, &tx, &ty));
     const int far_x = 40 * 64 + 32;
     CHECK(div_world_scene_is_walkable(&scene, far_x, 32, false));
     div_collide_entry_t box = {.max_x = far_x, .max_y = 63, .width = far_x + 1, .height = 64, .flag = 1};
@@ -127,6 +154,14 @@ static void test_partial_roof_coverage(const char *path, div_retail_gfx_t *gfx)
     memset(fb, 0x5a, sizeof fb);
     div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 64, 1.0f);
     for (size_t i = 0; i < sizeof fb; ++i) CHECK(fb[i] == 0x5a);
+    div_world_scene_close(&scene);
+    CHECK(remove(shroud_path) == 0);
+    CHECK(div_world_scene_open(&scene, root, false, root) == DIV_OK);
+    CHECK(div_world_scene_get_shroud(&scene, &snapshot_len) == NULL && snapshot_len == 0u);
+    CHECK(div_world_scene_set_shroud(&scene, shroud, sizeof shroud));
+    CHECK(div_world_scene_find_shroud_center(&scene, &tx, &ty) && tx == 10 && ty == 10);
+    div_world_scene_reset_shroud(&scene);
+    CHECK(div_world_scene_get_shroud(&scene, &snapshot_len) == NULL && snapshot_len == 0u);
     div_world_scene_close(&scene);
     gfx->roofs = (div_roof_table_t){0};
     for (size_t i = 0; i < 11; ++i) CHECK(remove(files[i]) == 0);

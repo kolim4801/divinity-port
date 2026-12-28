@@ -2265,6 +2265,215 @@ int main(void)
         div_story_runtime_free(&test_rt);
     }
 
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "ParamEv", .arity_kind = 2u, .target_id = 2u },
+            { .id = 2u, .node_type = 7u, .action_name = "ParamRule" },
+            { .id = 3u, .node_type = 2u, .name = "NullEv", .arity_kind = 1u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "NullRule" },
+            { .id = 5u, .node_type = 2u, .name = "SharedEv", .arity_kind = 1u, .target_id = 6u },
+            { .id = 6u, .node_type = 7u, .action_name = "SharedNullRule" },
+            { .id = 7u, .node_type = 2u, .name = "SharedEv", .arity_kind = 2u, .target_id = 8u },
+            { .id = 8u, .node_type = 7u, .action_name = "SharedParamRule" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 8u };
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        div_osi_rt_action_t acts[1];
+        CHECK(ort != NULL);
+        CHECK(div_osiris_rt_fire_event_with_arity(ort, &graph, "ParamEv", 1u, NULL, 0, acts, 1u) == 0u);
+        CHECK(div_osiris_rt_fire_event_with_arity(ort, &graph, "NullEv", 2u, NULL, 0, acts, 1u) == 0u);
+        CHECK(div_osiris_rt_fire_event_with_arity(ort, &graph, "ParamEv", 2u, NULL, 0, acts, 1u) == 1u);
+        CHECK(div_osiris_rt_fire_event_with_arity(ort, &graph, "NullEv", 1u, NULL, 0, acts, 1u) == 1u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "NullEv", "Hero", 42, acts, 1u) == 0u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "SharedEv", "Hero", 42, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "SharedParamRule") == 0);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "SharedEv", NULL, 0, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "SharedNullRule") == 0);
+        free(ort);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 3u },
+            { .id = 2u, .node_type = 1u, .name = "DB_Blocked" },
+            { .id = 3u, .node_type = 5u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "NotAnd" },
+            { .id = 5u, .node_type = 2u, .name = "Ev", .target_id = 6u },
+            { .id = 6u, .node_type = 4u, .left_id = 5u, .right_id = 2u, .target_id = 7u },
+            { .id = 7u, .node_type = 7u, .action_name = "And" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 7u };
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        div_osiris_runtime_t *dst = calloc(1u, sizeof(*dst));
+        div_osi_rt_action_t acts[2];
+        CHECK(ort != NULL && dst != NULL);
+        nodes[1].arity_kind = 1u;
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Blocked", "Hero", 42, acts, 2u) == 0u);
+        CHECK(ort->fact_count == 0u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Blocked", NULL, 0, acts, 2u) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ort->fact_count == 1u && ort->facts[0].active == 2u &&
+              ort->facts[0].sarg0_len == 0u && ort->facts[0].iarg0 == 0);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "Ev", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        nodes[1].arity_kind = 0u;
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "Ev", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        nodes[1].arity_kind = 2u;
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "Ev", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Blocked", "", 0, acts, 2u) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ort->fact_count == 2u && ort->facts[1].active == 3u);
+        size_t size = 0u, written = 0u;
+        CHECK(div_osiris_rt_serialize(ort, NULL, 0u, &size) == DIV_OK);
+        uint8_t *serialized = malloc(size);
+        CHECK(serialized != NULL);
+        CHECK(div_osiris_rt_serialize(ort, serialized, size, &written) == DIV_OK && written == size);
+        CHECK(div_osiris_rt_deserialize(dst, serialized, size) == DIV_OK);
+        CHECK(dst->fact_count == 2u && dst->facts[0].active == 2u && dst->facts[1].active == 3u);
+        CHECK(div_osiris_rt_deserialize_v1(NULL, serialized, size) != DIV_OK);
+        serialized[24u + 85u] = 0u;
+        CHECK(div_osiris_rt_deserialize_v1(NULL, serialized, size) != DIV_OK);
+        serialized[24u] = 0u;
+        serialized[24u + 85u] = 3u;
+        CHECK(div_osiris_rt_deserialize_v1(NULL, serialized, size) != DIV_OK);
+        dst->facts[0].active = 0u;
+        nodes[1].arity_kind = 1u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        /* A direct parameterized assertion must not activate a nullary DB. */
+        memset(dst, 0, sizeof(*dst));
+        strcpy(nodes[1].name, "DB_Direct");
+        CHECK(div_osiris_rt_assert_fact(dst, "DB_Direct", "Hero", 42));
+        CHECK(dst->fact_count == 1u && dst->facts[0].active == 3u);
+        for (uint8_t arity = 0u; arity <= 2u; ++arity) {
+            nodes[1].arity_kind = arity;
+            CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+            CHECK(strcmp(acts[0].action_name, arity == 1u ? "NotAnd" : "And") == 0);
+        }
+        /* Simulate a legacy serialized parameterized fact. */
+        CHECK(div_osiris_rt_serialize(dst, serialized, size, &written) == DIV_OK);
+        CHECK(div_osiris_rt_deserialize_v1(NULL, serialized, written) != DIV_OK);
+        serialized[24u] = 1u;
+        CHECK(div_osiris_rt_deserialize_v1(NULL, serialized, written) == DIV_OK);
+        CHECK(div_osiris_rt_deserialize(dst, serialized, written) == DIV_OK);
+        nodes[1].arity_kind = 1u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Other", 99, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        uint32_t legacy_count = dst->fact_count;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "DB_Direct", "Other", 99, acts, 2u) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(dst->fact_count == legacy_count);
+
+        memset(dst, 0, sizeof(*dst));
+        strcpy(nodes[1].name, "DB_Upgrade");
+        nodes[1].arity_kind = 2u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "DB_Upgrade", "", 0, acts, 2u) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(dst->fact_count == 1u && dst->facts[0].active == 3u);
+        CHECK(div_osiris_rt_assert_fact(dst, "DB_Upgrade", NULL, 0));
+        CHECK(dst->fact_count == 1u && dst->facts[0].active == 1u);
+        nodes[1].arity_kind = 1u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "DB_Upgrade", NULL, 0, acts, 2u) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(dst->fact_count == 1u);
+
+        memset(dst, 0, sizeof(*dst));
+        strcpy(nodes[1].name, "SharedDB");
+        nodes[1].arity_kind = 1u;
+        div_osiris_rete_node_t shared_nodes[8];
+        memcpy(shared_nodes, nodes, sizeof(nodes));
+        shared_nodes[7] = (div_osiris_rete_node_t){ .id = 8u, .node_type = 1u,
+                                                    .name = "SharedDB", .arity_kind = 2u };
+        graph.rete_graph = shared_nodes;
+        graph.parsed_rete_count = 8u;
+        CHECK(div_osiris_rt_assert_fact(dst, "SharedDB", "Hero", 42));
+        CHECK(div_osiris_rt_serialize(dst, serialized, size, &written) == DIV_OK);
+        serialized[24u] = 1u;
+        CHECK(div_osiris_rt_deserialize_v1(NULL, serialized, written) == DIV_OK);
+        CHECK(div_osiris_rt_deserialize(dst, serialized, written) == DIV_OK);
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        shared_nodes[1].arity_kind = 2u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        shared_nodes[1].arity_kind = 1u;
+        memset(dst, 0, sizeof(*dst));
+        /* A parameterized source must not trigger the nullary source's rule. */
+        shared_nodes[1].target_id = 7u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "SharedDB", "Hero", 42, acts, 2u) == 0u);
+        CHECK(dst->fact_count == 1u && dst->facts[0].active == 3u);
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        shared_nodes[1].target_id = 0u;
+        memset(dst, 0, sizeof(*dst));
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "SharedDB", NULL, 0, acts, 2u) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(dst->fact_count == 1u && dst->facts[0].active == 2u);
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        shared_nodes[1].arity_kind = 2u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        CHECK(div_osiris_rt_fire_event_with_arity(dst, &graph, "SharedDB", 2u, NULL, 0, acts, 2u) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(dst->fact_count == 2u && dst->facts[1].active == 3u);
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        /* Change the parameterized empty tuple into a conflicting legacy fact. */
+        CHECK(div_osiris_rt_serialize(dst, serialized, size, &written) == DIV_OK);
+        serialized[24u + 85u] = 1u;
+        CHECK(div_osiris_rt_deserialize(ort, serialized, written) != DIV_OK);
+        serialized[24u] = 1u;
+        serialized[24u + 85u] = 2u;
+        CHECK(div_osiris_rt_deserialize(ort, serialized, written) != DIV_OK);
+        CHECK(dst->fact_count == 2u && dst->facts[0].active == 2u && dst->facts[1].active == 3u);
+        shared_nodes[1].arity_kind = 2u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        shared_nodes[1].arity_kind = 1u;
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        memset(dst, 0, sizeof(*dst));
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "SharedDB", "", 0, acts, 2u) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(dst->fact_count == 1u && dst->facts[0].active == 3u);
+        CHECK(div_osiris_rt_fire_event(dst, &graph, "Ev", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        memset(dst, 0, sizeof(*dst));
+        CHECK(div_osiris_rt_fire_event_with_arity(dst, &graph, "SharedDB", 1u, "Hero", 42, acts, 2u) == 0u);
+        CHECK(dst->fact_count == 0u);
+        free(serialized);
+        free(dst);
+        free(ort);
+    }
+
+    {
+        const uint32_t depth = DIV_OSI_RT_MAX_STEPS + 8u;
+        div_osiris_rete_node_t *nodes = calloc((size_t)depth + 3u, sizeof(*nodes));
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        CHECK(nodes != NULL && ort != NULL);
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "DeepDB" };
+        for (uint32_t i = 0u; i < depth; ++i)
+            nodes[i + 1u] = (div_osiris_rete_node_t){ .id = i + 2u, .node_type = 3u, .left_id = i + 1u };
+        nodes[depth + 1u] = (div_osiris_rete_node_t){ .id = depth + 2u, .node_type = 2u,
+            .name = "DeepDB", .target_id = depth + 3u };
+        nodes[depth + 2u] = (div_osiris_rete_node_t){ .id = depth + 3u, .node_type = 7u,
+            .left_id = depth + 1u, .action_name = "DeepRule" };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = depth + 3u };
+        ort->active_node_marks[0] = 0x80u;
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DeepDB", NULL, 0, NULL, 0u) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(!div_osiris_rt_has_fact(ort, "DeepDB"));
+        CHECK(ort->active_node_marks[0] == 0x80u);
+        free(ort);
+        free(nodes);
+    }
+
     div_story_runtime_free(&rt);
     free(b.data);
     divinity_final();

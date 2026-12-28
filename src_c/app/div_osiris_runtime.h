@@ -70,10 +70,12 @@ typedef struct {
 
 /* Initializes or resets POD runtime storage. */
 void div_osiris_rt_init(div_osiris_runtime_t *rt);
-/* With out == NULL and cap == 0, writes the exact required byte count to *out_len. */
+/* Emits DVOS2 fact tags 0..3. With out == NULL and cap == 0, writes the exact required byte count to *out_len. */
 div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *out, size_t cap, size_t *out_len);
-/* With out_rt == NULL, validates without mutation; errors never partially mutate out_rt. Safe on uninitialized or populated out_rt. */
+/* Accepts DVOS2 fact tags 0..3 and legacy DVOS1 tags 0..1. With out_rt == NULL, validates without mutation; errors never partially mutate out_rt. Safe on uninitialized or populated out_rt. */
 div_status_t div_osiris_rt_deserialize(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len);
+/* Strictly loads legacy DVOS1 payloads (rejects arity-tagged fact states > 1). */
+div_status_t div_osiris_rt_deserialize_v1(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len);
 /* Reserves a flag/default-dialog slot (active=2) invisible to lookups and serialization; subsequent set upgrades it to active=1. */
 bool div_osiris_rt_reserve_flag(div_osiris_runtime_t *rt, const char *key);
 bool div_osiris_rt_reserve_default_dialog(div_osiris_runtime_t *rt, const char *npc);
@@ -82,6 +84,10 @@ bool div_osiris_rt_get_flag(const div_osiris_runtime_t *rt, const char *key, int
 bool div_osiris_rt_set_default_dialog(div_osiris_runtime_t *rt, const char *npc, const char *dlg);
 /* Returned pointer remains valid across subsequent insertions. */
 const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, const char *npc);
+/* Asserts a DB fact directly without a RETE graph. Empty args (NULL/"" and 0)
+ * satisfy nullary (arity 0) DB nodes as well as empty-tuple lookups; non-empty
+ * args assert a parameterized (arity > 0) fact and do not satisfy nullary
+ * (arity 0) DB nodes. */
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0);
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
 /* Propositional 3-valued Kleene RETE evaluation treats RelOp and named external
@@ -100,6 +106,19 @@ uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_
 uint32_t div_osiris_rt_fire_event(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                   const char *event_name, const char *sarg0, int32_t iarg0,
                                   div_osi_rt_action_t *out_actions, uint32_t max_actions);
+
+/* Arity-disambiguated variants: arity_kind 0=auto (for shared-name nullary +
+ * parameterized DB overloads, sarg0==NULL && iarg0==0 targets nullary while
+ * non-NULL sarg0 or nonzero iarg0 targets parameterized), 1=nullary (arity 0
+ * only), 2=parameterized (arity > 0 only). */
+uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                                const char *event_name, uint8_t arity_kind,
+                                                const char *sarg0, int32_t iarg0,
+                                                void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user);
+uint32_t div_osiris_rt_fire_event_with_arity(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                             const char *event_name, uint8_t arity_kind,
+                                             const char *sarg0, int32_t iarg0,
+                                             div_osi_rt_action_t *out_actions, uint32_t max_actions);
 
 #ifdef __cplusplus
 }

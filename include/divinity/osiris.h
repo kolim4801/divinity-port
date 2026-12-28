@@ -202,7 +202,7 @@ typedef struct {
     uint8_t node_type; /* 1=DB/Query, 2=Event/Proc, 3=Builtin, 4=And, 5=NotAnd, 6=RelOp, 7=Rule, 8=Special */
     uint8_t edge_count;
     uint8_t is_proc;
-    uint8_t reserved;
+    uint8_t arity_kind; /* 0=unspecified, 1=nullary (arity 0), 2=parameterized (arity > 0) */
     uint32_t ref;
     uint32_t target_id;
     uint32_t left_id;

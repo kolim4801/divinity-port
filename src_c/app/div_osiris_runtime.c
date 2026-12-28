@@ -20,15 +20,92 @@ static bool osi_ci_eq(const char *a, const char *b)
     return *a == *b;
 }
 
-static bool db_has_database_node(const div_osiris_story_db_t *db, const char *name)
+enum {
+    FACT_INACTIVE = 0u,
+    FACT_LEGACY   = 1u, /* Direct zero-arg assertion or legacy DVOS1 save entry */
+    FACT_NULLARY  = 2u, /* Explicit arity-0 DB fact (always sarg0_len == 0 && iarg0 == 0) */
+    FACT_PARAM    = 3u  /* Explicit parameterized (arity > 0) DB fact */
+};
+
+static uint8_t db_pred_fact_kind(const div_osiris_story_db_t *db, const char *name,
+                                 uint8_t arity_kind, const char *sarg0, int32_t iarg0)
+{
+    if (!db || !db->rete_graph || !name || !name[0]) return FACT_INACTIVE;
+    bool has_nullary = false, has_param = false, has_unspec = false;
+    for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
+        const div_osiris_rete_node_t *n = &db->rete_graph[i];
+        if (n->node_type != 1u || !n->name[0] || !osi_ci_eq(n->name, name)) continue;
+        if (n->arity_kind == 1u) has_nullary = true;
+        else if (n->arity_kind == 2u) has_param = true;
+        else has_unspec = true;
+    }
+    if (!has_nullary && !has_param && !has_unspec) return FACT_INACTIVE;
+    bool empty_args = (!sarg0 || !sarg0[0]) && iarg0 == 0;
+    if (arity_kind == 1u) {
+        return (empty_args && (has_nullary || has_unspec)) ? FACT_NULLARY : FACT_INACTIVE;
+    }
+    if (arity_kind == 2u) return (has_param || has_unspec) ? FACT_PARAM : FACT_INACTIVE;
+    if (has_nullary && !has_param && !has_unspec)
+        return empty_args ? FACT_NULLARY : FACT_INACTIVE;
+    if (!has_nullary && has_param) return FACT_PARAM;
+    if (!has_nullary && !has_param && has_unspec)
+        return empty_args ? FACT_LEGACY : FACT_PARAM;
+    /* Shared-name overload: NULL string + 0 int selects nullary; non-NULL string
+     * (including "") or nonzero int selects parameterized. Never asserts both. */
+    if (has_nullary && !has_param && has_unspec)
+        return empty_args ? FACT_NULLARY : FACT_PARAM;
+    return (!sarg0 && iarg0 == 0) ? FACT_NULLARY : FACT_PARAM;
+}
+
+static uint8_t event_node_arity_mask(const div_osiris_story_db_t *db, const char *name,
+                                     uint8_t arity_kind, const char *sarg0, int32_t iarg0)
+{
+    if (!db || !db->rete_graph || !name || !name[0]) return 0u;
+    bool has_nullary = false, has_param = false, has_unspec = false;
+    for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
+        const div_osiris_rete_node_t *n = &db->rete_graph[i];
+        if (n->node_type != 2u || n->is_proc != 0u || !n->name[0] || !osi_ci_eq(n->name, name)) continue;
+        if (n->arity_kind == 1u) has_nullary = true;
+        else if (n->arity_kind == 2u) has_param = true;
+        else has_unspec = true;
+    }
+    bool empty_args = (!sarg0 || !sarg0[0]) && iarg0 == 0;
+    if (arity_kind == 1u)
+        return empty_args ? (uint8_t)((1u << 1u) | (1u << 0u)) : 0u;
+    if (arity_kind == 2u)
+        return (uint8_t)((1u << 2u) | (1u << 0u));
+    if (has_nullary && !has_param)
+        return empty_args ? (uint8_t)((1u << 1u) | (1u << 0u)) : (has_unspec ? (uint8_t)(1u << 0u) : 0u);
+    if (!has_nullary)
+        return (uint8_t)((1u << 2u) | (1u << 0u));
+    return (!sarg0 && iarg0 == 0) ? (uint8_t)((1u << 1u) | (1u << 0u)) : (uint8_t)((1u << 2u) | (1u << 0u));
+}
+
+static bool db_has_non_nullary_node(const div_osiris_story_db_t *db, const char *name)
 {
     if (!db || !db->rete_graph || !name || !name[0]) return false;
     for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
-        if (db->rete_graph[i].node_type == 1u && db->rete_graph[i].name[0] &&
-            osi_ci_eq(db->rete_graph[i].name, name))
+        const div_osiris_rete_node_t *m = &db->rete_graph[i];
+        if (m->node_type == 1u && m->arity_kind != 1u && m->name[0] && osi_ci_eq(m->name, name))
             return true;
     }
     return false;
+}
+
+static bool node_is_event_src(const div_osiris_rete_node_t *n, const char *event_name,
+                              uint8_t fk_mask, bool empty_args, uint8_t ev_node_arity_mask)
+{
+    if (!n->name[0] || !osi_ci_eq(n->name, event_name)) return false;
+    if (n->node_type == 2u) {
+        if (n->is_proc != 0u) return false;
+        return n->arity_kind <= 2u && (ev_node_arity_mask & (1u << n->arity_kind)) != 0u;
+    }
+    if (n->node_type != 1u) return false;
+    bool has_nullary = (fk_mask & (1u << FACT_NULLARY)) != 0u;
+    bool has_param = (fk_mask & ((1u << FACT_PARAM) | (1u << FACT_LEGACY))) != 0u;
+    if (n->arity_kind == 1u) return has_nullary;
+    if (n->arity_kind == 2u) return has_param;
+    return has_param || (has_nullary && empty_args);
 }
 
 static void osi_copy(char *dst, size_t cap, const char *src)
@@ -94,7 +171,7 @@ static uint32_t digest_hash32(const uint8_t d[32])
     return (uint32_t)d[0] | (uint32_t)d[1] << 8u | (uint32_t)d[2] << 16u | (uint32_t)d[3] << 24u;
 }
 
-static div_status_t validate_facts(const div_osiris_runtime_t *rt)
+static div_status_t validate_facts(const div_osiris_runtime_t *rt, bool allow_arity_tags)
 {
     uint32_t cap = 0u;
     uint32_t *slots = NULL;
@@ -109,16 +186,31 @@ static div_status_t validate_facts(const div_osiris_runtime_t *rt)
     }
     for (uint32_t i = 0u; i < rt->fact_count; ++i) {
         const div_osi_rt_fact_t *f = &rt->facts[i];
-        if (f->active > 1u || (f->active && (!f->pred_len ||
+        if ((!allow_arity_tags && f->active > FACT_LEGACY) || f->active > FACT_PARAM || (f->active == FACT_NULLARY && (!f->pred_len || f->sarg0_len ||
+            f->iarg0 != 0 || memcmp(f->sarg0_sha256, empty_digest, 32u))) ||
+            ((f->active == FACT_LEGACY || f->active == FACT_PARAM) && (!f->pred_len ||
             (!f->sarg0_len && memcmp(f->sarg0_sha256, empty_digest, 32u))))) {
             free(slots); return DIV_ERR_INVALID;
         }
         if (f->active && slots) {
-            uint32_t hash = digest_hash32(f->pred_sha256) ^ digest_hash32(f->sarg0_sha256) ^ (uint32_t)f->iarg0;
+            bool is_nullary = f->active == FACT_NULLARY;
+            uint32_t hash = digest_hash32(f->pred_sha256) ^ digest_hash32(f->sarg0_sha256) ^ (uint32_t)f->iarg0 ^ (uint32_t)is_nullary;
+            if (is_nullary || (f->active == FACT_LEGACY && f->sarg0_len == 0u && f->iarg0 == 0)) {
+                uint32_t s2 = (hash ^ 1u) & (cap - 1u);
+                while (slots[s2] != UINT32_MAX) {
+                    const div_osi_rt_fact_t *q = &rt->facts[slots[s2]];
+                    if (((is_nullary && q->active == FACT_LEGACY && q->sarg0_len == 0u && q->iarg0 == 0) ||
+                         (!is_nullary && q->active == FACT_NULLARY)) && q->pred_len == f->pred_len &&
+                        !memcmp(q->pred_sha256, f->pred_sha256, 32u)) {
+                        free(slots); return DIV_ERR_INVALID;
+                    }
+                    s2 = (s2 + 1u) & (cap - 1u);
+                }
+            }
             uint32_t s = hash & (cap - 1u);
             while (slots[s] != UINT32_MAX) {
                 const div_osi_rt_fact_t *q = &rt->facts[slots[s]];
-                if (q->pred_len == f->pred_len && q->sarg0_len == f->sarg0_len && q->iarg0 == f->iarg0 &&
+                if ((q->active == FACT_NULLARY) == is_nullary && q->pred_len == f->pred_len && q->sarg0_len == f->sarg0_len && q->iarg0 == f->iarg0 &&
                     !memcmp(q->pred_sha256, f->pred_sha256, 32u) && !memcmp(q->sarg0_sha256, f->sarg0_sha256, 32u)) {
                     free(slots); return DIV_ERR_INVALID;
                 }
@@ -194,7 +286,7 @@ div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *ou
 {
     if (!rt || !out_len || rt->fact_count > DIV_OSI_RT_MAX_FACTS ||
         rt->flag_count > DIV_OSI_RT_MAX_FLAGS || rt->defdlg_count > DIV_OSI_RT_MAX_DEF_DLGS) return DIV_ERR_INVALID;
-    div_status_t st = validate_facts(rt);
+    div_status_t st = validate_facts(rt, true);
     if (st != DIV_OK) return st;
     st = validate_flags(rt, true);
     if (st != DIV_OK) return st;
@@ -229,7 +321,7 @@ div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *ou
     *out_len = total; return DIV_OK;
 }
 
-div_status_t div_osiris_rt_deserialize(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len)
+static div_status_t deserialize_impl(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len, bool allow_arity_tags)
 {
     if (!buf || len < 24u + 2048u || len > DIV_OSI_RT_MAX_SERIAL_BYTES) return DIV_ERR_INVALID;
     const uint8_t *p = buf;
@@ -246,7 +338,7 @@ div_status_t div_osiris_rt_deserialize(div_osiris_runtime_t *out_rt, const uint8
         f->active = *p++; memcpy(f->pred_sha256, p, 32u); p += 32u; f->pred_len = get_le64(&p);
         memcpy(f->sarg0_sha256, p, 32u); p += 32u; f->sarg0_len = get_le64(&p); f->iarg0 = wire_i32(get_le32(&p));
     }
-    div_status_t st = validate_facts(tmp);
+    div_status_t st = validate_facts(tmp, allow_arity_tags);
     if (st != DIV_OK) { free(tmp); return st; }
     for (uint32_t i = 0u; i < flags; ++i) {
         div_osi_rt_flag_t *f = &tmp->flags[i];
@@ -264,6 +356,16 @@ div_status_t div_osiris_rt_deserialize(div_osiris_runtime_t *out_rt, const uint8
     for (size_t i = 0u; i < 512u; ++i) tmp->active_node_marks[i] = get_le32(&p);
     if (out_rt) *out_rt = *tmp;
     free(tmp); return DIV_OK;
+}
+
+div_status_t div_osiris_rt_deserialize(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len)
+{
+    return deserialize_impl(out_rt, buf, len, true);
+}
+
+div_status_t div_osiris_rt_deserialize_v1(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len)
+{
+    return deserialize_impl(out_rt, buf, len, false);
 }
 
 bool div_osiris_rt_reserve_flag(div_osiris_runtime_t *rt, const char *key)
@@ -375,33 +477,80 @@ const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, con
     return NULL;
 }
 
-static bool fact_active_for(const div_osiris_runtime_t *rt, uint64_t plen, const uint8_t pdigest[32],
-                            uint64_t slen, const uint8_t sdigest[32], int32_t arg)
+static bool fact_active_for_node(const div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                 const div_osiris_rete_node_t *n,
+                                 uint64_t plen, const uint8_t pdigest[32],
+                                 uint64_t slen, const uint8_t sdigest[32], int32_t arg)
 {
+    bool checked_shared = false, has_non_nullary = false;
     for (uint32_t i = 0u; i < rt->fact_count; ++i) {
         const div_osi_rt_fact_t *f = &rt->facts[i];
-        if (f->active && f->pred_len == plen && !memcmp(f->pred_sha256, pdigest, 32u) && f->iarg0 == arg &&
-            f->sarg0_len == slen && !memcmp(f->sarg0_sha256, sdigest, 32u)) return true;
+        if (!f->active || f->pred_len != plen || memcmp(f->pred_sha256, pdigest, 32u) != 0)
+            continue;
+        if (n->arity_kind == 1u) {
+            if (f->active == FACT_NULLARY)
+                return true;
+            if (f->active == FACT_LEGACY) {
+                if (f->sarg0_len == 0u && f->iarg0 == 0) return true;
+                if (!checked_shared) {
+                    has_non_nullary = db_has_non_nullary_node(db, n->name);
+                    checked_shared = true;
+                }
+                if (!has_non_nullary) return true;
+            }
+            continue;
+        }
+        if (n->arity_kind == 2u && f->active == FACT_NULLARY)
+            continue;
+        if (f->iarg0 == arg && f->sarg0_len == slen && !memcmp(f->sarg0_sha256, sdigest, 32u))
+            return true;
     }
     return false;
 }
 
 static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0,
-                            uint32_t *out_slot, div_osi_rt_fact_t *out_saved)
+                            uint8_t active_kind, bool nullary_only, uint32_t *out_slot, div_osi_rt_fact_t *out_saved)
 {
     if (!rt || !pred || !pred[0] || rt->fact_count > DIV_OSI_RT_MAX_FACTS) return -1;
+    if (active_kind == FACT_NULLARY) { sarg0 = NULL; iarg0 = 0; }
     size_t plen = strlen(pred), slen = sarg0 ? strlen(sarg0) : 0u;
     uint8_t pdigest[32], sdigest[32];
     osi_ci_sha256(pred, plen, pdigest); osi_ci_sha256(sarg0, slen, sdigest);
-    uint32_t free_slot = UINT32_MAX;
+    uint32_t free_slot = UINT32_MAX, nullary_idx = UINT32_MAX, param_idx = UINT32_MAX;
+    bool has_legacy = false;
     for (uint32_t i = 0u; i < rt->fact_count; ++i) {
         const div_osi_rt_fact_t *f = &rt->facts[i];
         if (!f->active) {
             if (free_slot == UINT32_MAX) free_slot = i;
-        } else if (f->pred_len == (uint64_t)plen && !memcmp(f->pred_sha256, pdigest, 32u) &&
-                   f->sarg0_len == (uint64_t)slen && !memcmp(f->sarg0_sha256, sdigest, 32u) && f->iarg0 == iarg0) {
+            continue;
+        }
+        if (f->pred_len != (uint64_t)plen || memcmp(f->pred_sha256, pdigest, 32u)) continue;
+        bool tuple_match = f->sarg0_len == (uint64_t)slen && f->iarg0 == iarg0 &&
+                           !memcmp(f->sarg0_sha256, sdigest, 32u);
+        if (active_kind == FACT_LEGACY) {
+            if (!tuple_match) continue;
+            if (f->active == FACT_LEGACY) has_legacy = true;
+            else if (f->active == FACT_NULLARY) nullary_idx = i;
+            else if (f->active == FACT_PARAM) param_idx = i;
+        } else if ((active_kind == FACT_NULLARY &&
+                    (f->active == FACT_NULLARY || (f->active == FACT_LEGACY &&
+                     ((f->sarg0_len == 0u && f->iarg0 == 0) || nullary_only)))) ||
+                   (active_kind == FACT_PARAM && (f->active == FACT_PARAM || f->active == FACT_LEGACY) && tuple_match)) {
             if (out_slot) *out_slot = UINT32_MAX;
             return 0;
+        }
+    }
+    if (active_kind == FACT_LEGACY) {
+        if (has_legacy || (nullary_idx != UINT32_MAX && param_idx != UINT32_MAX)) {
+            if (out_slot) *out_slot = UINT32_MAX;
+            return 0;
+        }
+        uint32_t idx = nullary_idx != UINT32_MAX ? nullary_idx : param_idx;
+        if (idx != UINT32_MAX) {
+            if (out_saved) *out_saved = rt->facts[idx];
+            if (out_slot) *out_slot = idx;
+            rt->facts[idx].active = FACT_LEGACY;
+            return 1;
         }
     }
     uint32_t slot = free_slot != UINT32_MAX ? free_slot :
@@ -412,12 +561,13 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
     if (out_slot) *out_slot = slot;
     memcpy(f->pred_sha256, pdigest, 32u); f->pred_len = (uint64_t)plen;
     memcpy(f->sarg0_sha256, sdigest, 32u); f->sarg0_len = (uint64_t)slen;
-    f->iarg0 = iarg0; f->active = 1u; return 1;
+    f->iarg0 = iarg0; f->active = active_kind; return 1;
 }
 
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0)
 {
-    return assert_fact_slot(rt, pred, sarg0, iarg0, NULL, NULL) == 1;
+    uint8_t kind = ((!sarg0 || !sarg0[0]) && iarg0 == 0) ? FACT_LEGACY : FACT_PARAM;
+    return assert_fact_slot(rt, pred, sarg0, iarg0, kind, false, NULL, NULL) == 1;
 }
 
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred)
@@ -452,6 +602,7 @@ typedef struct {
 typedef struct { uint32_t call_id, xc_id; uint16_t mc, xc; uint8_t val, pad[3]; } eval_prov_t;
 typedef struct {
     uint32_t node_count, id_mask, memo_epoch, eval_call_id;
+    bool eval_overflow;
     eval_prov_t *prov;
     uint32_t *id_keys, *id_vals, *in_head, *in_next;
     uint32_t *pos_head, *pos_dst, *pos_next;
@@ -462,6 +613,9 @@ typedef struct {
     uint32_t active_list[DIV_OSI_RT_MAX_STEPS];
     div_osi_rt_action_t *pending;
     uint32_t pending_cap;
+    uint8_t ev_fk_mask;
+    uint8_t ev_node_arity_mask;
+    bool ev_empty_args;
     uint32_t prev_marks[512];
     union {
         struct {
@@ -629,13 +783,13 @@ static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_stor
         uint32_t idx = UINT32_MAX;
         if (f->stage == 0u) {
             if (n->node_type == 1u || n->node_type == 2u) {
-                bool ev_match = (n->node_type == 1u || n->is_proc == 0u) && n->name[0] && osi_ci_eq(n->name, event_name);
+                bool ev_match = node_is_event_src(n, event_name, sc->ev_fk_mask, sc->ev_empty_args, sc->ev_node_arity_mask);
                 size_t plen = strlen(n->name);
                 uint8_t pdigest[32];
                 osi_ci_sha256(n->name, plen, pdigest);
                 bool active = ev_match ||
                               (sc->flags[f->idx] & F_MARK) != 0u ||
-                              (n->node_type == 1u && n->name[0] && fact_active_for(rt, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, arg));
+                              (n->node_type == 1u && n->name[0] && fact_active_for_node(rt, db, n, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, arg));
                 if (active) { result = TRI_TRUE; goto pop_frame; }
                 if (f->via_target || (n->node_type == 2u && n->is_proc != 0u)) {
                     f->stage = 4u;
@@ -762,6 +916,7 @@ push_child:
             if (cycle) continue;
         }
         if (sp == DIV_OSI_RT_MAX_STEPS || ++eval_ops > DIV_OSI_RT_MAX_STEPS) {
+            sc->eval_overflow = true;
             invalidate_memo(sc); return TRI_UNKNOWN;
         }
         stack[sp++] = (eval_frame_t){ .idx = idx, .in_neg = child_neg, .via_target = child_via, .min_cycle = UINT16_MAX, .max_cycle = 0u, .neg_count = (uint16_t)(f->neg_count + child_neg), .frame_id = ++frame_seq };
@@ -799,11 +954,6 @@ typedef struct {
     const char *event_name;
     ring_q_t target_q, join_q;
 } work_queue_t;
-static bool is_src_match(const div_osiris_rete_node_t *n, const char *event_name)
-{
-    return (n->node_type == 1u || (n->node_type == 2u && n->is_proc == 0u)) &&
-           n->name[0] && osi_ci_eq(n->name, event_name);
-}
 static bool positive_parent(const div_osiris_rete_node_t *c, uint32_t id)
 {
     return id && (c->left_id == id || (c->right_id == id &&
@@ -826,7 +976,7 @@ static uint32_t ring_pop(ring_q_t *q)
 static void enqueue_idx(work_queue_t *w, uint32_t idx, bool from_target)
 {
     rete_scratch_t *sc = w->sc;
-    if (idx == UINT32_MAX || (sc->flags[idx] & F_DONE) || is_src_match(&w->db->rete_graph[idx], w->event_name)) return;
+    if (idx == UINT32_MAX || (sc->flags[idx] & F_DONE) || node_is_event_src(&w->db->rete_graph[idx], w->event_name, sc->ev_fk_mask, sc->ev_empty_args, sc->ev_node_arity_mask)) return;
     if (from_target) {
         if (sc->flags[idx] & F_Q_TARGET) return;
         sc->flags[idx] |= F_Q_TARGET; ring_push(&w->target_q, idx);
@@ -879,13 +1029,13 @@ static uint32_t run_rete_bfs(div_osiris_runtime_t *rt, const div_osiris_story_db
     memset(rt->active_node_marks, 0, sizeof(rt->active_node_marks));
     for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
         const div_osiris_rete_node_t *n = &db->rete_graph[i];
-        if (is_src_match(n, event_name)) {
+        if (node_is_event_src(n, event_name, sc->ev_fk_mask, sc->ev_empty_args, sc->ev_node_arity_mask)) {
             matched = true; bit_set(rt->active_node_marks, n->id); enqueue_target(&w, i);
         }
     }
     if (!matched) { *out_steps = 0u; return 0u; }
     for (uint32_t i = 0u; i < db->parsed_rete_count; ++i)
-        if (is_src_match(&db->rete_graph[i], event_name)) enqueue_pos_children(&w, i);
+        if (node_is_event_src(&db->rete_graph[i], event_name, sc->ev_fk_mask, sc->ev_empty_args, sc->ev_node_arity_mask)) enqueue_pos_children(&w, i);
     while (steps < DIV_OSI_RT_MAX_STEPS) {
         uint32_t idx;
         if (w.target_q.used) {
@@ -898,7 +1048,7 @@ static uint32_t run_rete_bfs(div_osiris_runtime_t *rt, const div_osiris_story_db
             if (sc->flags[idx] & F_SKIP_JOIN) { sc->flags[idx] &= (uint8_t)~F_SKIP_JOIN; continue; }
         } else break;
         const div_osiris_rete_node_t *n = &db->rete_graph[idx];
-        if ((sc->flags[idx] & F_DONE) || is_src_match(n, event_name)) continue;
+        if ((sc->flags[idx] & F_DONE) || node_is_event_src(n, event_name, sc->ev_fk_mask, sc->ev_empty_args, sc->ev_node_arity_mask)) continue;
         ++steps;
         if (n->node_type == 1u || n->node_type == 2u) {
             bool bind_active = false;
@@ -907,7 +1057,7 @@ static uint32_t run_rete_bfs(div_osiris_runtime_t *rt, const div_osiris_story_db
                     size_t plen = strlen(n->name);
                     uint8_t pdigest[32];
                     osi_ci_sha256(n->name, plen, pdigest);
-                    bind_active = fact_active_for(rt, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, iarg0);
+                    bind_active = fact_active_for_node(rt, db, n, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, iarg0);
                 }
             } else if (n->is_proc != 0u) {
                 bind_active = true;
@@ -926,6 +1076,7 @@ static uint32_t run_rete_bfs(div_osiris_runtime_t *rt, const div_osiris_story_db
         if (n->node_type >= 3u && n->node_type <= 7u)
             pass = (!is_opaque_predicate(n) && n->node_type != 5u && !n->left_id && !n->right_id) ||
                    eval_node_tri(rt, db, idx, event_name, slen, sdigest, iarg0, sc) == TRI_TRUE;
+        if (sc->eval_overflow) { *out_steps = steps; return DIV_OSI_RT_FIRE_OOM; }
         if (pass) {
             if (sc->flags[idx] & F_HAS_CONSUMER) invalidate_memo(sc);
             sc->flags[idx] |= (F_DONE | F_MARK);
@@ -948,7 +1099,7 @@ static uint32_t run_rete_bfs(div_osiris_runtime_t *rt, const div_osiris_story_db
             if (sc->flags[idx] & F_SKIP_JOIN) { sc->flags[idx] &= (uint8_t)~F_SKIP_JOIN; continue; }
         }
         const div_osiris_rete_node_t *n = &db->rete_graph[idx];
-        if ((sc->flags[idx] & F_DONE) || is_src_match(n, event_name)) continue;
+        if ((sc->flags[idx] & F_DONE) || node_is_event_src(n, event_name, sc->ev_fk_mask, sc->ev_empty_args, sc->ev_node_arity_mask)) continue;
         truncated = true;
         break;
     }
@@ -1144,21 +1295,33 @@ static uint32_t order_pending_actions(const div_osiris_story_db_t *db,
     return fired;
 }
 
-uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
-                                     const char *event_name, const char *sarg0, int32_t iarg0,
-                                     void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user)
+uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                                const char *event_name, uint8_t arity_kind,
+                                                const char *sarg0, int32_t iarg0,
+                                                void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user)
 {
-    if (!rt || !event_name || !event_name[0]) return 0u;
+    if (!rt || !event_name || !event_name[0] || arity_kind > 2u) return 0u;
     if (!db || !db->rete_graph || !db->parsed_rete_count) return 0u;
     rete_scratch_t *sc = alloc_scratch(db);
     if (!sc) return DIV_OSI_RT_FIRE_OOM;
-    bool is_db_pred = db_has_database_node(db, event_name);
-    uint32_t prev_fact_count = rt->fact_count, inserted_slot = UINT32_MAX;
+    sc->ev_node_arity_mask = event_node_arity_mask(db, event_name, arity_kind, sarg0, iarg0);
+    uint8_t fk = db_pred_fact_kind(db, event_name, arity_kind, sarg0, iarg0);
+    sc->ev_empty_args = (!sarg0 || !sarg0[0]) && iarg0 == 0;
+    sc->ev_fk_mask = fk ? (uint8_t)(1u << fk) : 0u;
+    uint32_t inserted_slot = UINT32_MAX;
     div_osi_rt_fact_t saved_fact = {0};
+    uint32_t prev_fact_count = rt->fact_count;
     memcpy(sc->prev_marks, rt->active_node_marks, sizeof(sc->prev_marks));
-    if (is_db_pred) {
-        int af = assert_fact_slot(rt, event_name, sarg0, iarg0, &inserted_slot, &saved_fact);
-        if (af < 0) { free_scratch(sc); return DIV_OSI_RT_FIRE_OOM; }
+    if (fk != FACT_INACTIVE) {
+        int af = assert_fact_slot(rt, event_name, sarg0, iarg0, fk,
+                                  fk == FACT_NULLARY && !db_has_non_nullary_node(db, event_name),
+                                  &inserted_slot, &saved_fact);
+        if (af < 0) {
+            if (inserted_slot != UINT32_MAX) rt->facts[inserted_slot] = saved_fact;
+            rt->fact_count = prev_fact_count;
+            free_scratch(sc);
+            return DIV_OSI_RT_FIRE_OOM;
+        }
     }
     uint32_t steps = 0u;
     size_t slen = sarg0 ? strlen(sarg0) : 0u;
@@ -1184,10 +1347,23 @@ uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_
     free_scratch(sc);
     return fired;
 }
+uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                     const char *event_name, const char *sarg0, int32_t iarg0,
+                                     void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user)
+{
+    return div_osiris_rt_fire_event_with_arity_cb(rt, db, event_name, 0u, sarg0, iarg0, on_action, user);
+}
+uint32_t div_osiris_rt_fire_event_with_arity(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                             const char *event_name, uint8_t arity_kind,
+                                             const char *sarg0, int32_t iarg0,
+                                             div_osi_rt_action_t *out_actions, uint32_t max_actions)
+{
+    action_sink_t sink = { out_actions, max_actions, 0u };
+    return div_osiris_rt_fire_event_with_arity_cb(rt, db, event_name, arity_kind, sarg0, iarg0, store_action, &sink);
+}
 uint32_t div_osiris_rt_fire_event(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                   const char *event_name, const char *sarg0, int32_t iarg0,
                                   div_osi_rt_action_t *out_actions, uint32_t max_actions)
 {
-    action_sink_t sink = { out_actions, max_actions, 0u };
-    return div_osiris_rt_fire_event_cb(rt, db, event_name, sarg0, iarg0, store_action, &sink);
+    return div_osiris_rt_fire_event_with_arity(rt, db, event_name, 0u, sarg0, iarg0, out_actions, max_actions);
 }

@@ -134,7 +134,24 @@ void div_world_sim_tick(div_world_sim_t *, div_world_scene_t *, div_story_runtim
 
 typedef struct { uint64_t a, b, c; } div_save_file_id_t;
 
+#define DIV_SIM_AUTOMAP_SHROUD_BYTES (128u * 256u)
+#define DIV_SIM_SCENE_SHROUD_BYTES (1u + 513u * 1025u)
+
+typedef struct {
+    uint8_t automap[DIV_SIM_AUTOMAP_SHROUD_BYTES];
+    uint8_t *scene_shroud;
+    size_t scene_shroud_len;
+    bool has_automap;
+} div_world_sim_shroud_t;
+
+div_status_t div_world_sim_save_file_ex(const div_world_sim_t *s, const div_story_runtime_t *story,
+    const char *path, const uint8_t *thumb_rgb, size_t thumb_len,
+    const uint8_t *automap_shroud, size_t automap_len, const uint8_t *scene_shroud, size_t scene_shroud_len);
+/* *out_shroud must be zero-initialized or previously loaded; its scene_shroud is freed and replaced on success, untouched on error. */
+div_status_t div_world_sim_load_file_with_shroud(div_world_sim_t *s, div_story_runtime_t *story,
+    const char *path, bool allow_symlink, const uint8_t expected_sha256[32], div_world_sim_shroud_t *out_shroud);
 size_t div_world_sim_payload_size(uint32_t version);
+
 div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const div_story_runtime_t *story, const char *path, const uint8_t *thumb_rgb, size_t thumb_len);
 div_status_t div_world_sim_probe_save_file(bool expected_is_bd, const div_story_runtime_t *story,
     const char *path, bool allow_symlink, const div_save_file_id_t *skip_ids, size_t skip_id_count,

@@ -1761,8 +1761,11 @@ static void save_game(play_t *p, div_world_scene_t *scene, div_world_sim_t *sim,
     uint8_t thumb_rgb[DIV_SAVE_THUMB_BYTES];
     bool has_thumb = render_gameplay_scene(p, scene, sim, data_dir, bd, snap_camx, snap_camy, ax, ay, frame, coop) &&
                      div_ui_capture_thumb_rgb(&p->game, thumb_rgb);
-    bool ok = div_world_sim_save_file_with_thumb(sim, story, path,
-                    has_thumb ? thumb_rgb : NULL, has_thumb ? sizeof thumb_rgb : 0u) == DIV_OK;
+    size_t scene_shroud_len = 0u;
+    const uint8_t *scene_shroud = div_world_scene_get_shroud(scene, &scene_shroud_len);
+    bool ok = div_world_sim_save_file_ex(sim, story, path,
+                    has_thumb ? thumb_rgb : NULL, has_thumb ? sizeof thumb_rgb : 0u,
+                    p->shroud, sizeof p->shroud, scene_shroud, scene_shroud_len) == DIV_OK;
     if (ok) {
         ++sim->saves_done;
         p->loaded_thumb_slot = UINT32_MAX;
@@ -1955,15 +1958,22 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
     memcpy(prev_dd1_flags, story->dd1_flags, sizeof prev_dd1_flags);
     size_t snapshot_len=0;
     uint8_t *snapshot=malloc(1024u*1024u);
-    bool ok=prev_osiris && snapshot && (prev_alias_count == 0u || prev_aliases != NULL) &&
+    div_world_sim_shroud_t *loaded_shroud = calloc(1u, sizeof *loaded_shroud);
+    bool ok=loaded_shroud && prev_osiris && snapshot && (prev_alias_count == 0u || prev_aliases != NULL) &&
             (prev_pending_count == 0u || prev_pending != NULL) &&
             div_ada_serialize_snapshot(snapshot,1024u*1024u,&snapshot_len)==DIV_OK;
-    if (ok) ok=div_world_sim_load_file_ex(&loaded_sim,story,save_path,allow_symlink,expected_sha256)==DIV_OK;
+    if (ok) ok=div_world_sim_load_file_with_shroud(&loaded_sim,story,save_path,allow_symlink,expected_sha256,loaded_shroud)==DIV_OK;
     bool map_failed=false;
     bool change_map=ok && loaded_sim.current_map_or_act!=div_world_scene_current_map(scene);
     if (change_map) {
         ok=div_world_scene_open_map(&next_scene,data_dir,bd,loaded_sim.current_map_or_act,effective_save_dir)==DIV_OK;
         map_failed=!ok;
+    }
+    bool has_saved_scene_shroud = ok && loaded_shroud->scene_shroud &&
+                                  loaded_shroud->scene_shroud_len == DIV_SIM_SCENE_SHROUD_BYTES;
+    if (has_saved_scene_shroud) {
+        div_world_scene_t *dst_scene = change_map ? &next_scene : scene;
+        ok = div_world_scene_set_shroud(dst_scene, loaded_shroud->scene_shroud, loaded_shroud->scene_shroud_len);
     }
     if (ok) {
         div_world_sim_free(sim); *sim=loaded_sim;
@@ -1971,8 +1981,11 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
         if (change_map) {
             div_world_scene_close(scene); *scene=next_scene;
             reload_map_retail_assets(p, scene, data_dir, bd, effective_save_dir);
-            memset(p->shroud, 0, sizeof p->shroud);
+        } else if (!has_saved_scene_shroud) {
+            div_world_scene_reset_shroud(scene);
         }
+        if (loaded_shroud->has_automap) memcpy(p->shroud, loaded_shroud->automap, sizeof p->shroud);
+        else memset(p->shroud, 0, sizeof p->shroud);
         double lax = (sim->dk_joined && sim->party_active) ? sim->dkx : sim->x;
         double lay = (sim->dk_joined && sim->party_active) ? sim->dky : sim->y;
         *stream_x = lax; *stream_y = lay;
@@ -2005,6 +2018,7 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
             prev_pending = NULL;
         }
     }
+    if (loaded_shroud) { free(loaded_shroud->scene_shroud); free(loaded_shroud); }
     free(prev_osiris);
     free(prev_aliases);
     free(prev_pending);
