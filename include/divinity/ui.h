@@ -358,10 +358,15 @@ typedef struct {
     char save_slots[DIV_RETAIL_MAX_SAVES][64];
     div_retail_skill_db_t skills;
     div_charsel_db_t charsel;
+    div_tga_image_t bg_menu;
+    bool has_bg_menu;
+    div_ml_font_t font_title, font_body;
+    bool has_font_title, has_font_body;
 } div_retail_ui_t;
 
 /* Caller owns *ui and must initialize with div_retail_ui_init() before use. */
 void div_retail_ui_init(div_retail_ui_t *ui, bool is_bd);
+void div_retail_ui_free(div_retail_ui_t *ui);
 /* All parse functions expect zeroed or initialized *out; on error *out is left unchanged or zeroed cleanly. */
 div_status_t div_retail_skills_parse_dd1(const char *text, size_t len, div_retail_skill_db_t *out);
 div_status_t div_retail_skills_parse_bd(const char *text, size_t len, div_retail_skill_db_t *out);

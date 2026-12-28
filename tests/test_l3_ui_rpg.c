@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "divinity/ui.h"
 #include "divinity/platform.h"
 #include "div_story_runtime.h"
@@ -9,6 +12,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <process.h>
+#define make_dir(path) _mkdir(path)
+#define remove_dir(path) _rmdir(path)
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define make_dir(path) mkdir(path, 0700)
+#define remove_dir(path) rmdir(path)
+#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
@@ -173,6 +187,7 @@ static void test_text_input(void)
     CHECK(strcmp(note, "Map #1!") == 0);
     div_ui_text_backspace(note, sizeof note);
     CHECK(strcmp(note, "Map #1") == 0);
+    div_retail_ui_free(&ui);
 }
 
 static void test_ui_draw_and_hit_test(void)
@@ -242,6 +257,54 @@ static void test_ui_draw_and_hit_test(void)
     CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 400, t + 70, &idx) == DIV_UI_ACT_TRADE_BUY && idx == 0);
 
     div_fb_free(&fb);
+    div_retail_ui_free(&ui);
+}
+
+static void test_ui_backdrop_reload(void)
+{
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base) base = ".";
+    char root[512], assets[524], path[536];
+#ifdef _WIN32
+    int n = snprintf(root, sizeof root, "%s/div-ui-%d", base, _getpid());
+    CHECK(n > 0 && (size_t)n < sizeof root && make_dir(root) == 0);
+#else
+    int n = snprintf(root, sizeof root, "%s/div-ui-XXXXXX", base);
+    CHECK(n > 0 && (size_t)n < sizeof root && mkdtemp(root));
+#endif
+    snprintf(assets, sizeof assets, "%s/static", root);
+    snprintf(path, sizeof path, "%s/back.tga", assets);
+    CHECK(make_dir(assets) == 0);
+    static const uint8_t tga[] = {
+        0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 0x28,
+        0, 0, 255, 255, 0, 255, 0, 128, 255, 0, 0, 255, 255, 255, 255, 0
+    };
+    FILE *f = fopen(path, "wb");
+    CHECK(f && fwrite(tga, 1, sizeof tga, f) == sizeof tga && fclose(f) == 0);
+
+    div_retail_ui_t ui;
+    div_retail_ui_init(&ui, false);
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(div_retail_ui_load_dir(&ui, root, false) == DIV_OK && ui.has_bg_menu);
+    div_framebuffer_t fb = {0};
+    div_ui_layout_t layout;
+    CHECK(div_fb_init(&fb, 384, 256) == DIV_OK);
+    CHECK(div_ui_layout_init(&layout, fb.width, fb.height, 1.0f) == DIV_OK);
+    div_fb_clear(&fb, 0, 0, 0, 255);
+    div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_TITLE);
+    CHECK(div_retail_ui_draw(&ui, NULL, &fb, &layout) == DIV_OK);
+    const uint8_t red[] = {255, 0, 0, 255}, green[] = {0, 128, 0, 255};
+    CHECK(memcmp(fb.rgba, red, sizeof red) == 0);
+    CHECK(memcmp(fb.rgba + (fb.width - 1u) * 4u, green, sizeof green) == 0);
+    div_fb_clear(&fb, 40, 80, 120, 255);
+    div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_INVENTORY);
+    CHECK(div_retail_ui_draw(&ui, NULL, &fb, &layout) == DIV_OK);
+    CHECK(memcmp(fb.rgba, (const uint8_t[]){21, 36, 51, 255}, 4) == 0);
+    div_fb_free(&fb);
+    div_retail_ui_free(&ui);
+    CHECK(!ui.has_bg_menu && !ui.bg_menu.rgba);
+    div_retail_ui_free(&ui);
+    CHECK(remove(path) == 0 && remove_dir(assets) == 0 && remove_dir(root) == 0);
 }
 
 static void test_rpg_mechanics_and_ai(void)
@@ -439,6 +502,7 @@ int main(void)
     test_parsers_and_name_rules();
     test_text_input();
     test_ui_draw_and_hit_test();
+    test_ui_backdrop_reload();
     test_rpg_mechanics_and_ai();
     test_save_v2_and_v3_roundtrip();
     puts("test_l3_ui_rpg: PASS");

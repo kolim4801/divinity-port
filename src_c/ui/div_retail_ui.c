@@ -164,6 +164,59 @@ static char *load_text_rel(const char *root, const char *rel, size_t *out_len)
     return buf;
 }
 
+static bool load_bytes_cap(const char *data_dir, const char *rel, size_t max_bytes,
+                           uint8_t **out_buf, size_t *out_len)
+{
+    char path[RETAIL_PATH_CAP];
+    int n = snprintf(path, sizeof path, "%s/%s", data_dir, rel);
+    if (n < 0 || (size_t)n >= sizeof path) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f && resolve_ci(path, data_dir, rel)) f = fopen(path, "rb");
+    if (!f) return false;
+    long sz = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (sz <= 0 || (unsigned long)sz > max_bytes || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return false;
+    }
+    size_t len = (size_t)sz;
+    uint8_t *buf = malloc(len);
+    bool read_ok = buf && fread(buf, 1, len, f) == len;
+    if (fclose(f) != 0 || !read_ok) {
+        free(buf);
+        return false;
+    }
+    *out_buf = buf;
+    *out_len = len;
+    return true;
+}
+
+static bool load_backdrop(const char *dir, const char *const *paths, div_tga_image_t *img)
+{
+    for (; *paths; ++paths) {
+        uint8_t *buf;
+        size_t len;
+        if (!load_bytes_cap(dir, *paths, 16u * 1024u * 1024u, &buf, &len)) continue;
+        div_status_t st = div_tga_decode_rgba8(buf, len, img);
+        free(buf);
+        if (st == DIV_OK) return true;
+    }
+    return false;
+}
+
+static bool load_font(const char *dir, const char *const *paths, div_ml_font_t *font)
+{
+    for (; *paths; ++paths) {
+        uint8_t *buf;
+        size_t len;
+        if (!load_bytes_cap(dir, *paths, 2u * 1024u * 1024u, &buf, &len)) continue;
+        div_status_t st = div_ml_font_parse(buf, len, font);
+        free(buf);
+        if (st == DIV_OK) return true;
+        div_ml_font_free(font);
+    }
+    return false;
+}
+
 div_status_t div_retail_skills_parse_dd1(const char *text, size_t len, div_retail_skill_db_t *out)
 {
     if (!out) return DIV_ERR_INVALID;
@@ -451,11 +504,31 @@ void div_retail_ui_init(div_retail_ui_t *ui, bool is_bd)
     copy_str(ui->save_slots[2], sizeof ui->save_slots[2], "Manual Slot 1");
 }
 
+void div_retail_ui_free(div_retail_ui_t *ui)
+{
+    if (!ui) return;
+    div_tga_free(&ui->bg_menu);
+    div_ml_font_free(&ui->font_title);
+    div_ml_font_free(&ui->font_body);
+    ui->has_bg_menu = false;
+    ui->has_font_title = ui->has_font_body = false;
+}
+
 div_status_t div_retail_ui_load_dir(div_retail_ui_t *ui, const char *data_dir, bool is_bd)
 {
     if (!ui) return DIV_ERR_INVALID;
+    div_retail_ui_free(ui);
     ui->is_bd = is_bd;
     if (!data_dir || !*data_dir) return DIV_OK;
+    static const char *const dd1_menu[] = { "static/back.tga", "static/backs.tga", NULL };
+    static const char *const bd_menu[] = { "Static/back.tga", "Static/backb.tga", "Static/backs.tga", NULL };
+    static const char *const title_fonts[] = { "fonts/fontbig24.fnt", NULL };
+    static const char *const body_fonts[] = {
+        "fonts/fontn1.fnt", "fonts/dialog_white.fnt", "fonts/verdana_white_4.fnt", "fonts/dialog_yellow.fnt", NULL
+    };
+    ui->has_bg_menu = load_backdrop(data_dir, is_bd ? bd_menu : dd1_menu, &ui->bg_menu);
+    ui->has_font_title = load_font(data_dir, title_fonts, &ui->font_title);
+    ui->has_font_body = load_font(data_dir, body_fonts, &ui->font_body);
     size_t len = 0;
     char *txt = NULL;
     if (!is_bd) {
@@ -492,6 +565,37 @@ void div_retail_ui_set_screen(div_retail_ui_t *ui, div_ui_screen_t screen)
 
 /* --- Drawing helpers (medieval parchment & bronze palette) --- */
 
+static void blit_tga_scaled(const div_tga_image_t *img, div_framebuffer_t *fb)
+{
+    if (!img || !img->rgba || !img->width || !img->height ||
+        !fb || !fb->rgba || !fb->width || !fb->height) return;
+    for (uint32_t y = 0; y < fb->height; ++y) {
+        size_t sy = (uint64_t)y * img->height / fb->height;
+        const uint8_t *row = img->rgba + sy * img->width * 4u;
+        uint8_t *dst = fb->rgba + (size_t)y * fb->stride_bytes;
+        for (uint32_t x = 0; x < fb->width; ++x, dst += 4) {
+            size_t sx = (uint64_t)x * img->width / fb->width;
+            const uint8_t *src = row + sx * 4u;
+            uint32_t sa = src[3];
+            if (sa == 0u) continue;
+            if (sa == 255u) { memcpy(dst, src, 4u); continue; }
+
+            uint32_t da = dst[3];
+            uint32_t out_a_255 = sa * 255u + da * (255u - sa);
+            uint32_t out_a = (out_a_255 + 127u) / 255u;
+            if (out_a == 0u) {
+                dst[0] = dst[1] = dst[2] = dst[3] = 0u;
+            } else {
+                for (int c = 0; c < 3; ++c) {
+                    uint32_t num = (uint32_t)src[c] * sa * 255u + (uint32_t)dst[c] * da * (255u - sa);
+                    dst[c] = (uint8_t)((num + out_a_255 / 2u) / out_a_255);
+                }
+                dst[3] = (uint8_t)out_a;
+            }
+        }
+    }
+}
+
 static void blend_px(div_framebuffer_t *fb, int32_t x, int32_t y, uint32_t rgb, uint8_t alpha)
 {
     if (x < 0 || y < 0 || (uint32_t)x >= fb->width || (uint32_t)y >= fb->height) return;
@@ -523,17 +627,50 @@ static void draw_box(div_framebuffer_t *fb, int32_t x, int32_t y, int32_t w, int
     fill_rect(fb, x + w - 2, y, 2, h, border, 255);
 }
 
-static void draw_btn(div_framebuffer_t *fb, const div_ui_layout_t *ly,
+static bool has_all_ml_glyphs(const div_ml_font_t *f, const char *text)
+{
+    if (!f || !text || !text[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
+        if (*p < 32u || *p >= 127u || (*p != ' ' && f->glyphs[*p].width == 0u)) return false;
+    return true;
+}
+
+static int32_t measure_ui_text(const div_ml_font_t *f, const char *text, uint32_t scale)
+{
+    return f ? div_ml_font_measure(f, text) : (int32_t)div_ui_measure_text_w(text, scale);
+}
+
+static void draw_ui_text(div_framebuffer_t *fb, const div_ui_layout_t *ly,
+                         const div_ml_font_t *f, int32_t x, int32_t y, int32_t w, int32_t h,
+                         const char *text, uint32_t rgba, uint32_t scale, bool centered)
+{
+    if (f && f->raw && fb->stride_bytes <= UINT32_MAX && has_all_ml_glyphs(f, text)) {
+        int32_t tw = measure_ui_text(f, text, scale), th = 0;
+        for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
+            if (*p != ' ' && f->glyphs[*p].height > th) th = f->glyphs[*p].height;
+        if (tw <= w && th <= h) {
+            (void)div_ml_font_draw_rgba(f, fb->rgba, fb->width, fb->height,
+                                      (uint32_t)fb->stride_bytes, centered ? x + (w - tw) / 2 : x,
+                                      y + (h - (int32_t)f->line_height) / 2 < y ? y :
+                                      y + (h - (int32_t)f->line_height) / 2, text, rgba >> 8);
+            return;
+        }
+    }
+    int32_t tw = measure_ui_text(NULL, text, scale);
+    if (centered && tw < w) x += (w - tw) / 2;
+    (void)div_ui_draw_text(fb, ly, x, y + (h - (int32_t)(DIV_UI_FONT_BASE_H * scale)) / 2,
+                           text, rgba, scale);
+}
+
+static void draw_btn(div_framebuffer_t *fb, const div_ui_layout_t *ly, const div_ml_font_t *font,
                      int32_t x, int32_t y, int32_t w, int32_t h,
                      const char *label, bool active)
 {
     uint32_t bg = active ? 0x4c351eu : 0x261c12u;
     uint32_t bd = active ? 0xe0b868u : 0x8f6f3eu;
     draw_box(fb, x, y, w, h, bg, bd, 245);
-    uint32_t tw = div_ui_measure_text_w(label, 1);
-    int32_t tx = x + (w - (int32_t)tw) / 2;
-    if (tx < x + 4) tx = x + 4;
-    (void)div_ui_draw_text(fb, ly, tx, y + (h - 7) / 2, label, active ? 0xfff0c0ffu : 0xe0d0b0ffu, 1);
+    draw_ui_text(fb, ly, font, x + 4, y + 2, w - 8, h - 4, label,
+                 active ? 0xfff0c0ffu : 0xe0d0b0ffu, 1, true);
 }
 
 static void panel_rect(uint32_t fw, uint32_t fh, int32_t *ox, int32_t *oy, int32_t *ow, int32_t *oh)
@@ -548,6 +685,13 @@ static void panel_rect(uint32_t fw, uint32_t fh, int32_t *ox, int32_t *oy, int32
     *oh = h;
 }
 
+static void esc_position(bool art_title, uint32_t fw, int32_t l, int32_t t, int32_t w,
+                         int32_t *x, int32_t *y)
+{
+    *x = art_title ? (int32_t)fw - 68 : l + w - 62;
+    *y = art_title ? 12 : t + 6;
+}
+
 static bool hit(int32_t px, int32_t py, int32_t x, int32_t y, int32_t w, int32_t h)
 {
     return px >= x && px < x + w && py >= y && py < y + h;
@@ -560,7 +704,15 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
     int32_t l = 0, t = 0, w = 0, h = 0;
     panel_rect(fb->width, fb->height, &l, &t, &w, &h);
     char line[160];
+    const div_ml_font_t *title_font = ui->has_font_title ? &ui->font_title : NULL;
+    const div_ml_font_t *body_font = ui->has_font_body ? &ui->font_body : NULL;
 
+    bool menu_screen = ui->screen == DIV_UI_SCREEN_TITLE || ui->screen == DIV_UI_SCREEN_CHARGEN ||
+                       ui->screen == DIV_UI_SCREEN_LOAD || ui->screen == DIV_UI_SCREEN_OPTIONS;
+    bool art_title = ui->screen == DIV_UI_SCREEN_TITLE && ui->has_bg_menu;
+    if (menu_screen && ui->has_bg_menu)
+        blit_tga_scaled(&ui->bg_menu, fb);
+    if (!art_title) {
     fill_rect(fb, 0, 0, (int32_t)fb->width, (int32_t)fb->height, 0x090705u, 150);
     /* Double-beveled bronze/parchment ornamental frame with corner rivets. */
     draw_box(fb, l - 2, t - 2, w + 4, h + 4, 0x100c08u, 0x5c4220u, 250);
@@ -580,24 +732,29 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         "SKILL TREE", "MERCHANT TRADE & BARTER"
     };
     const char *title = ui->screen <= DIV_UI_SCREEN_TRADE ? k_titles[ui->screen] : "MENU";
-    (void)div_ui_draw_text(fb, layout, l + 14, t + 12, title, 0xf2d088ffu, 1);
-    draw_btn(fb, layout, l + w - 62, t + 6, 52, 20, "ESC", false);
+    draw_ui_text(fb, layout, title_font, l + 14, t + 6, w - 80, 20, title, 0xf2d088ffu, 1, false);
+    }
+    int32_t esc_x, esc_y;
+    esc_position(art_title, fb->width, l, t, w, &esc_x, &esc_y);
+    draw_btn(fb, layout, body_font, esc_x, esc_y, 52, 20, "ESC", false);
 
     if (ui->screen == DIV_UI_SCREEN_TITLE) {
+        if (!art_title) {
         const char *game = ui->is_bd ? "BEYOND DIVINITY (v1.4.9 DATA)" : "DIVINE DIVINITY (v2.0.0.21 DATA)";
-        uint32_t gw = div_ui_measure_text_w(game, 2);
-        (void)div_ui_draw_text(fb, layout, l + (w - (int32_t)gw) / 2, t + 54, game, 0xf5d996ffu, 2);
+        draw_ui_text(fb, layout, title_font, l + 10, t + 46, w - 20, 30, game, 0xf5d996ffu, 2, true);
         const char *sub = "CLEAN-ROOM NATIVE C23 + ADA 2022 ENGINE";
         uint32_t sw = div_ui_measure_text_w(sub, 1);
         (void)div_ui_draw_text(fb, layout, l + (w - (int32_t)sw) / 2, t + 78, sub, 0xcab48affu, 1);
+        }
 
         int32_t bw = 240, bx = l + (w - bw) / 2, by = t + 126;
-        draw_btn(fb, layout, bx, by,       bw, 34, "NEW GAME", ui->selected_idx == 0);
-        draw_btn(fb, layout, bx, by + 44,  bw, 34, "CHARACTER CREATION", ui->selected_idx == 1);
-        draw_btn(fb, layout, bx, by + 88,  bw, 34, "CONTINUE / LOAD", ui->selected_idx == 2);
-        draw_btn(fb, layout, bx, by + 132, bw, 34, "OPTIONS", ui->selected_idx == 3);
-        draw_btn(fb, layout, bx, by + 176, bw, 34, ui->is_bd ? "SWITCH TO DIVINE DIVINITY" : "SWITCH TO BEYOND DIVINITY", false);
-        draw_btn(fb, layout, bx, by + 220, bw, 34, "QUIT", ui->selected_idx == 4);
+        if (art_title) fill_rect(fb, bx - 18, by - 14, bw + 36, 276, 0x090705u, 155);
+        draw_btn(fb, layout, body_font, bx, by,       bw, 34, "NEW GAME", ui->selected_idx == 0);
+        draw_btn(fb, layout, body_font, bx, by + 44,  bw, 34, "CHARACTER CREATION", ui->selected_idx == 1);
+        draw_btn(fb, layout, body_font, bx, by + 88,  bw, 34, "CONTINUE / LOAD", ui->selected_idx == 2);
+        draw_btn(fb, layout, body_font, bx, by + 132, bw, 34, "OPTIONS", ui->selected_idx == 3);
+        draw_btn(fb, layout, body_font, bx, by + 176, bw, 34, ui->is_bd ? "SWITCH TO DIVINE DIVINITY" : "SWITCH TO BEYOND DIVINITY", false);
+        draw_btn(fb, layout, body_font, bx, by + 220, bw, 34, "QUIT", ui->selected_idx == 4);
     } else if (ui->screen == DIV_UI_SCREEN_CHARGEN) {
         const char *pname = ui->charsel.stat_count ? ui->charsel.stat_presets[ui->preset_stat_idx % ui->charsel.stat_count].name : "Custom";
         const char *lname = ui->charsel.look_count ? ui->charsel.look_presets[ui->preset_look_idx % ui->charsel.look_count].name : "Male";
@@ -612,45 +769,45 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         (void)div_ui_draw_text(fb, layout, l + 32, t + 122, line, 0xe8d0a0ffu, 1);
         snprintf(line, sizeof line, "%s", lname);
         (void)div_ui_draw_text(fb, layout, l + 32, t + 140, line, 0xc4aa78ffu, 1);
-        draw_btn(fb, layout, l + 20, t + 200, 110, 24, "NEXT LOOK", false);
-        draw_btn(fb, layout, l + 20, t + 230, 110, 24, "NEXT FACE", false);
+        draw_btn(fb, layout, body_font, l + 20, t + 200, 110, 24, "NEXT LOOK", false);
+        draw_btn(fb, layout, body_font, l + 20, t + 230, 110, 24, "NEXT FACE", false);
 
         snprintf(line, sizeof line, "CLASS: %s   POINTS LEFT: %d", pname, ui->stat_points_left);
         (void)div_ui_draw_text(fb, layout, l + 160, t + 72, line, 0xffd888ffu, 1);
         for (uint32_t p = 0; p < ui->charsel.stat_count && p < 4u; ++p) {
-            draw_btn(fb, layout, l + 160 + (int32_t)p * 124, t + 92, 114, 24,
+            draw_btn(fb, layout, body_font, l + 160 + (int32_t)p * 124, t + 92, 114, 24,
                      ui->charsel.stat_presets[p].name, p == (ui->preset_stat_idx % ui->charsel.stat_count));
         }
         for (int i = 0; i < 6; ++i) {
             int32_t ry = t + 132 + i * 32;
             snprintf(line, sizeof line, "%-5s  %2d", k_stat_names[i], ui->alloc_stats[i]);
             (void)div_ui_draw_text(fb, layout, l + 160, ry + 8, line, 0xf0e0c0ffu, 1);
-            draw_btn(fb, layout, l + 250, ry, 28, 22, "-", false);
-            draw_btn(fb, layout, l + 286, ry, 28, 22, "+", ui->stat_points_left > 0);
+            draw_btn(fb, layout, body_font, l + 250, ry, 28, 22, "-", false);
+            draw_btn(fb, layout, body_font, l + 286, ry, 28, 22, "+", ui->stat_points_left > 0);
         }
-        draw_btn(fb, layout, l + w - 180, t + h - 46, 156, 30, "BEGIN ADVENTURE", valid_name);
+        draw_btn(fb, layout, body_font, l + w - 180, t + h - 46, 156, 30, "BEGIN ADVENTURE", valid_name);
     } else if (ui->screen == DIV_UI_SCREEN_LOAD) {
         for (uint32_t i = 0; i < ui->save_slot_count && i < DIV_RETAIL_MAX_SAVES; ++i) {
-            draw_btn(fb, layout, l + 40, t + 60 + (int32_t)i * 44, w - 80, 34, ui->save_slots[i], i == ui->selected_idx);
+            draw_btn(fb, layout, body_font, l + 40, t + 60 + (int32_t)i * 44, w - 80, 34, ui->save_slots[i], i == ui->selected_idx);
         }
     } else if (ui->screen == DIV_UI_SCREEN_OPTIONS) {
         int32_t ox = l + 40, oy = t + 60;
-        draw_btn(fb, layout, ox, oy,       320, 30, ui->opt_aspect_4_3 ? "ASPECT: 4:3 CLASSIC" : "ASPECT: 16:9 WIDESCREEN", ui->opt_aspect_4_3);
-        draw_btn(fb, layout, ox, oy + 42,  320, 30, ui->opt_hd2d ? "RENDERER: HD-2D ENHANCED" : "RENDERER: CLASSIC PIXEL", ui->opt_hd2d);
+        draw_btn(fb, layout, body_font, ox, oy,       320, 30, ui->opt_aspect_4_3 ? "ASPECT: 4:3 CLASSIC" : "ASPECT: 16:9 WIDESCREEN", ui->opt_aspect_4_3);
+        draw_btn(fb, layout, body_font, ox, oy + 42,  320, 30, ui->opt_hd2d ? "RENDERER: HD-2D ENHANCED" : "RENDERER: CLASSIC PIXEL", ui->opt_hd2d);
         snprintf(line, sizeof line, "BORDERS MODE: %u", (unsigned)ui->opt_borders_mode);
-        draw_btn(fb, layout, ox, oy + 84,  320, 30, line, false);
+        draw_btn(fb, layout, body_font, ox, oy + 84,  320, 30, line, false);
         snprintf(line, sizeof line, "MUSIC VOL: %3u%%", (unsigned)ui->opt_music_vol);
         (void)div_ui_draw_text(fb, layout, ox, oy + 138, line, 0xf0e0c0ffu, 1);
-        draw_btn(fb, layout, ox + 170, oy + 128, 34, 26, "-", false);
-        draw_btn(fb, layout, ox + 212, oy + 128, 34, 26, "+", false);
+        draw_btn(fb, layout, body_font, ox + 170, oy + 128, 34, 26, "-", false);
+        draw_btn(fb, layout, body_font, ox + 212, oy + 128, 34, 26, "+", false);
         snprintf(line, sizeof line, "SFX VOL:   %3u%%", (unsigned)ui->opt_sfx_vol);
         (void)div_ui_draw_text(fb, layout, ox, oy + 176, line, 0xf0e0c0ffu, 1);
-        draw_btn(fb, layout, ox + 170, oy + 166, 34, 26, "-", false);
-        draw_btn(fb, layout, ox + 212, oy + 166, 34, 26, "+", false);
+        draw_btn(fb, layout, body_font, ox + 170, oy + 166, 34, 26, "-", false);
+        draw_btn(fb, layout, body_font, ox + 212, oy + 166, 34, 26, "+", false);
         snprintf(line, sizeof line, "UI SCALE:  %.1fx", (double)ui->opt_ui_scale);
         (void)div_ui_draw_text(fb, layout, ox, oy + 214, line, 0xf0e0c0ffu, 1);
-        draw_btn(fb, layout, ox + 170, oy + 204, 34, 26, "-", false);
-        draw_btn(fb, layout, ox + 212, oy + 204, 34, 26, "+", false);
+        draw_btn(fb, layout, body_font, ox + 170, oy + 204, 34, 26, "-", false);
+        draw_btn(fb, layout, body_font, ox + 212, oy + 204, 34, 26, "+", false);
     } else if (ui->screen == DIV_UI_SCREEN_INVENTORY && view) {
         /* Left column: 10-slot Paper Doll */
         (void)div_ui_draw_text(fb, layout, l + 16, t + 42, "EQUIPMENT (10 SLOTS)", 0xffd888ffu, 1);
@@ -671,9 +828,9 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         (void)div_ui_draw_text(fb, layout, l + 16, t + 328, line, 0xf2e0c0ffu, 1);
         snprintf(line, sizeof line, "ATK %d  DEF %d  GOLD %d  WT %d/%d", view->atk, view->def, view->gold, view->weight, view->max_weight);
         (void)div_ui_draw_text(fb, layout, l + 16, t + 344, line, 0xe8c878ffu, 1);
-        draw_btn(fb, layout, l + 16, t + 372, 128, 28, "REPAIR ALL", view->repair_all_cost > 0);
-        draw_btn(fb, layout, l + 152, t + 372, 70, 28, "ALCHEMY", true);
-        draw_btn(fb, layout, l + 228, t + 372, 72, 28, "ENCHANT", true);
+        draw_btn(fb, layout, body_font, l + 16, t + 372, 128, 28, "REPAIR ALL", view->repair_all_cost > 0);
+        draw_btn(fb, layout, body_font, l + 152, t + 372, 70, 28, "ALCHEMY", true);
+        draw_btn(fb, layout, body_font, l + 228, t + 372, 72, 28, "ENCHANT", true);
 
         /* Right column: Bag grid */
         (void)div_ui_draw_text(fb, layout, l + 324, t + 42, "BACKPACK (CLICK TO USE/EQUIP)", 0xffd888ffu, 1);
@@ -681,7 +838,7 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
             int32_t iy = t + 58 + (int32_t)i * 22;
             const div_retail_ui_item_t *it = &view->items[i];
             snprintf(line, sizeof line, "%s x%d %s (%dg)", it->name, it->qty, it->equipped ? "[E]" : "", it->value);
-            draw_btn(fb, layout, l + 324, iy, w - 340, 20, line, it->equipped);
+            draw_btn(fb, layout, body_font, l + 324, iy, w - 340, 20, line, it->equipped);
         }
         if (view->item_count > 0u) {
             uint32_t tip_idx = ui->selected_idx < view->item_count ? ui->selected_idx : 0u;
@@ -701,7 +858,7 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
             (void)div_ui_draw_text(fb, layout, l + 16, t + h - 24, view->status_line, 0xfff0a0ffu, 1);
     } else if (ui->screen == DIV_UI_SCREEN_SKILLS) {
         for (int c = 0; c < (ui->is_bd ? 4 : 3); ++c) {
-            draw_btn(fb, layout, l + 16 + c * 116, t + 40, 108, 24, k_cat_names[c], ui->skill_category == c);
+            draw_btn(fb, layout, body_font, l + 16 + c * 116, t + 40, 108, 24, k_cat_names[c], ui->skill_category == c);
         }
         snprintf(line, sizeof line, "SKILL POINTS: %d   LOADED: %u", ui->skill_points, ui->skills.count);
         (void)div_ui_draw_text(fb, layout, l + w - 210, t + 48, line, 0xffd888ffu, 1);
@@ -715,17 +872,17 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
                          view->doll_active ? "ACTIVE" : "DISMISSED", dc, view->doll_hp, view->doll_max_hp);
                 (void)div_ui_draw_text(fb, layout, l + 34, t + 120, line, 0xf2e2c2ffu, 1);
             }
-            draw_btn(fb, layout, l + 34, t + 160, 180, 32, view && view->doll_active ? "DISMISS DOLL" : "SUMMON DOLL", true);
+            draw_btn(fb, layout, body_font, l + 34, t + 160, 180, 32, view && view->doll_active ? "DISMISS DOLL" : "SUMMON DOLL", true);
             draw_box(fb, l + 20, t + 240, w - 40, 128, 0x241a10u, 0xc8a056u, 245);
             (void)div_ui_draw_text(fb, layout, l + 34, t + 256, "BATTLEFIELDS (ENDLESS RIFT FLOORS)", 0xffd888ffu, 1);
             if (view && view->in_battlefield) {
                 snprintf(line, sizeof line, "STATUS: IN BATTLEFIELD - FLOOR %u", (unsigned)view->bf_floor);
                 (void)div_ui_draw_text(fb, layout, l + 34, t + 282, line, 0x90f0a0ffu, 1);
-                draw_btn(fb, layout, l + 34, t + 314, 180, 32, "NEXT FLOOR", true);
-                draw_btn(fb, layout, l + 230, t + 314, 180, 32, "EXIT BATTLEFIELD", true);
+                draw_btn(fb, layout, body_font, l + 34, t + 314, 180, 32, "NEXT FLOOR", true);
+                draw_btn(fb, layout, body_font, l + 230, t + 314, 180, 32, "EXIT BATTLEFIELD", true);
             } else {
                 (void)div_ui_draw_text(fb, layout, l + 34, t + 282, "STATUS: READY TO ENTER RIFT", 0xf2e2c2ffu, 1);
-                draw_btn(fb, layout, l + 34, t + 314, 180, 32, "ENTER BATTLEFIELD", true);
+                draw_btn(fb, layout, body_font, l + 34, t + 314, 180, 32, "ENTER BATTLEFIELD", true);
             }
         } else {
             uint32_t shown = 0;
@@ -758,8 +915,8 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
                     (void)div_ui_draw_text(fb, layout, l + 24, ry + 19, desc_clip, 0xbaa47cffu, 1);
                 }
                 int32_t req_cost = cost > 0 ? cost : 1;
-                if (lv > 0u) draw_btn(fb, layout, l + w - 166, ry + 5, 58, 22, "CAST", true);
-                draw_btn(fb, layout, l + w - 102, ry + 5, 76, 22, lv < 5u ? "LEARN" : "MAX", ui->skill_points >= req_cost && lv < 5u);
+                if (lv > 0u) draw_btn(fb, layout, body_font, l + w - 166, ry + 5, 58, 22, "CAST", true);
+                draw_btn(fb, layout, body_font, l + w - 102, ry + 5, 76, 22, lv < 5u ? "LEARN" : "MAX", ui->skill_points >= req_cost && lv < 5u);
                 ++shown;
             }
         }
@@ -781,17 +938,17 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
                 snprintf(line, sizeof line, "%s x%d [KEY]", it->name, it->qty);
             else
                 snprintf(line, sizeof line, "%s x%d (+%dg)", it->name, it->qty, sp);
-            draw_btn(fb, layout, l + 16, t + 60 + (int32_t)i * 28, half, 24, line, sellable);
+            draw_btn(fb, layout, body_font, l + 16, t + 60 + (int32_t)i * 28, half, 24, line, sellable);
         }
         for (uint32_t i = 0; i < view->merchant_count && i < 12u; ++i) {
             const div_retail_ui_item_t *it = &view->merchant_items[i];
             int32_t bp = (int32_t)((int64_t)it->value * view->barter_buy_pct / 100);
             if (bp < 1) bp = 1;
             snprintf(line, sizeof line, "%s x%d (-%dg)", it->name, it->qty, bp);
-            draw_btn(fb, layout, l + 32 + half, t + 60 + (int32_t)i * 28, half, 24, line, view->gold >= bp);
+            draw_btn(fb, layout, body_font, l + 32 + half, t + 60 + (int32_t)i * 28, half, 24, line, view->gold >= bp);
         }
         snprintf(line, sizeof line, "REPAIR ALL (%dg)", view->repair_all_cost);
-        draw_btn(fb, layout, l + 16, t + h - 46, 190, 28, line, view->repair_all_cost > 0 && view->gold >= view->repair_all_cost);
+        draw_btn(fb, layout, body_font, l + 16, t + h - 46, 190, 28, line, view->repair_all_cost > 0 && view->gold >= view->repair_all_cost);
         snprintf(line, sizeof line, "BARTER: SELL %d%% / BUY %d%%", view->barter_sell_pct, view->barter_buy_pct);
         (void)div_ui_draw_text(fb, layout, l + w - 220, t + h - 36, line, 0xc8b488ffu, 1);
         if (view->status_line[0])
@@ -808,7 +965,10 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
     if (!ui || ui->screen == DIV_UI_SCREEN_GAMEPLAY) return DIV_UI_ACT_NONE;
     int32_t l = 0, t = 0, w = 0, h = 0;
     panel_rect(fb_w, fb_h, &l, &t, &w, &h);
-    if (hit(px, py, l + w - 62, t + 6, 52, 20)) return DIV_UI_ACT_CLOSE;
+    bool art_title = ui->screen == DIV_UI_SCREEN_TITLE && ui->has_bg_menu;
+    int32_t esc_x, esc_y;
+    esc_position(art_title, fb_w, l, t, w, &esc_x, &esc_y);
+    if (hit(px, py, esc_x, esc_y, 52, 20)) return DIV_UI_ACT_CLOSE;
 
     if (ui->screen == DIV_UI_SCREEN_TITLE) {
         int32_t bw = 240, bx = l + (w - bw) / 2, by = t + 126;

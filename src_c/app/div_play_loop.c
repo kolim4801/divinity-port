@@ -635,6 +635,7 @@ div_status_t div_play_render_ui_overlay(const char *data_dir, bool is_bd, div_ui
     div_ui_layout_t layout;
     div_status_t st = div_ui_layout_init(&layout, fb->width, fb->height, ui.opt_ui_scale);
     if (st == DIV_OK) st = div_retail_ui_draw(&ui, &view, fb, &layout);
+    div_retail_ui_free(&ui);
     div_world_sim_free(&sim);
     return st;
 }
@@ -2262,6 +2263,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
            cfg->coop_host?"host":(cfg->coop_join?"join":"off"),coop.ticks,coop.checkpoints_ok,coop.diverged?1:0,script.executed);
 done:
     coop_stop(&coop);
+    div_retail_ui_free(&p.retail_ui);
     div_retail_world_pop_free(&p.retail_pop);
     div_retail_gfx_free(&p.retail_gfx);
     div_retail_data_free(&p.retail_data);
