@@ -8,6 +8,7 @@
 #include "divinity/media.h"
 #include "div_story_runtime.h"
 #include "div_world_sim.h"
+#include "div_sha256.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -344,7 +345,27 @@ static void test_save(void)
     sim.pyramid_x = 0.0;
     sim.item_count = 1;
     memset(sim.items[0].name, 'A', sizeof sim.items[0].name);
+    CHECK(div_world_sim_save_file(&sim, &story, path) == DIV_ERR_INVALID);
+    sim.items[0].name[0] = 'A'; sim.items[0].name[1] = '\0';
     CHECK(div_world_sim_save_file(&sim, &story, path) == DIV_OK);
+    f = fopen(path, "r+b");
+    CHECK(f != NULL);
+    CHECK(fseek(f, 52 + (long)offsetof(div_world_sim_t, items) +
+                     (long)offsetof(div_sim_item_t, name), SEEK_SET) == 0);
+    memset(sim.items[0].name, 'A', sizeof sim.items[0].name);
+    CHECK(fwrite(sim.items[0].name, 1, sizeof sim.items[0].name, f) == sizeof sim.items[0].name);
+    CHECK(fseek(f, 52, SEEK_SET) == 0);
+    div_sha256_ctx_t ctx;
+    div_sha256_t hash;
+    uint8_t buf[4096];
+    size_t n;
+    div_sha256_init(&ctx);
+    while ((n = fread(buf, 1, sizeof buf, f)) != 0) div_sha256_update(&ctx, buf, n);
+    CHECK(!ferror(f));
+    div_sha256_final(&ctx, &hash);
+    CHECK(fseek(f, 20, SEEK_SET) == 0);
+    CHECK(fwrite(hash.bytes, 1, sizeof hash.bytes, f) == sizeof hash.bytes);
+    CHECK(fclose(f) == 0);
     CHECK(div_world_sim_load_file(&sim2, &story2, path) != DIV_OK);
     div_story_runtime_free(&story2);
     div_story_runtime_free(&story);

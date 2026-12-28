@@ -10,11 +10,14 @@
 #include "../src_c/platform/text_input.h"
 
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
 #include <direct.h>
 #include <process.h>
+#include <windows.h>
 #define make_dir(path) _mkdir(path)
 #define remove_dir(path) _rmdir(path)
 #else
@@ -374,11 +377,10 @@ static void test_rpg_mechanics_and_ai(void)
     CHECK(div_world_sim_alchemy(&sim, msg, sizeof msg));
     CHECK(sim.items[0].qty == 1);
     sim.items[0].qty = 2;
-    for (uint32_t i = sim.item_count; i < DIV_SIM_MAX_ITEMS; ++i) {
+    for (uint32_t i = sim.item_count; i < DIV_SIM_TOTAL_ITEMS; ++i) {
         char nm[24]; snprintf(nm, sizeof nm, "Junk %u", i);
         div_world_sim_add_item(&sim, DIV_ITEM_MISC, nm, 1, 1);
     }
-    sim.item_count = DIV_SIM_MAX_ITEMS;
     uint32_t super_idx = UINT32_MAX;
     for (uint32_t i = 0; i < sim.item_count; ++i)
         if (!strcmp(sim.items[i].name, "Super Health Potion")) super_idx = i;
@@ -435,6 +437,7 @@ static void test_rpg_mechanics_and_ai(void)
 
     /* Barter buy/sell */
     sim.item_count = 7u;
+    sim.extra_item_count = 0u;
     CHECK(div_world_sim_barter_buy_pct(&sim) > 0 && div_world_sim_barter_sell_pct(&sim) > 0);
     sim.hero.gold = 300;
     CHECK(div_world_sim_buy_item(&sim, 2u, msg, sizeof msg));
@@ -543,6 +546,126 @@ static void test_save_v2_and_v3_roundtrip(void)
     remove(path_v3);
 }
 
+static void test_inventory_64_and_v6_save(void)
+{
+    const char *tmp_dir = getenv("TMPDIR");
+    char path[512], message[128], name[32];
+#ifdef _WIN32
+    CHECK(GetTempFileNameA((tmp_dir && tmp_dir[0]) ? tmp_dir : ".", "div", 0, path) != 0);
+#else
+    int path_len = snprintf(path, sizeof path, "%s/div_test_inventory_v6_XXXXXX", (tmp_dir && tmp_dir[0]) ? tmp_dir : ".");
+    CHECK(path_len > 0 && (size_t)path_len < sizeof path);
+    int fd = mkstemp(path);
+    CHECK(fd >= 0 && close(fd) == 0);
+#endif
+    div_world_sim_t sim, loaded = {0};
+    div_world_sim_init(&sim, false, false, 100.0, 200.0);
+    div_world_sim_add_item(&sim, DIV_ITEM_POTION_HP, "Health Potion", 3, 25);
+    div_world_sim_add_item(&sim, DIV_ITEM_POTION_MP, "Mana Potion", 3, 25);
+    div_world_sim_add_item(&sim, DIV_ITEM_FOOD, "Bread", 1, 1);
+    div_world_sim_add_item(&sim, DIV_ITEM_MISC, "Charm Stone", 3, 1);
+    for (uint32_t i = 0; i < 4u; ++i) CHECK(div_world_sim_alchemy_recipe(&sim, i, message, sizeof message));
+    for (uint32_t step = 0; div_world_sim_total_items(&sim) < 64u && step < 128u; ++step) {
+        snprintf(name, sizeof name, "Fill_%u", step);
+        bool depleted = false;
+        for (uint32_t i = 0; i < div_world_sim_total_items(&sim); ++i)
+            if (div_world_sim_item_at(&sim, i)->qty <= 0) depleted = true;
+        if (div_world_sim_total_items(&sim) == 63u && !depleted)
+            div_world_sim_add_item(&sim, DIV_ITEM_WEAPON, "Final Blade", 1, 100);
+        else
+            div_world_sim_add_item(&sim, DIV_ITEM_MISC, name, 1, 1);
+    }
+    CHECK(div_world_sim_total_items(&sim) == 64u);
+    CHECK(div_world_sim_item_at(&sim, 0u) == &sim.items[0]);
+    CHECK(div_world_sim_item_at(&sim, 15u) == &sim.items[15]);
+    CHECK(div_world_sim_item_at_const(&sim, 63u) == &sim.extra_items[47]);
+    CHECK(div_world_sim_item_at(&sim, 64u) == NULL);
+    div_world_sim_add_item(&sim, DIV_ITEM_MISC, "Overflow", 1, 1);
+    CHECK(div_world_sim_total_items(&sim) == 64u);
+    uint32_t charm = 0u;
+    while (charm < 64u && strcmp(div_world_sim_item_at(&sim, charm)->name, "Charm Stone")) ++charm;
+    CHECK(charm < 64u); int32_t charm_qty = div_world_sim_item_at(&sim, charm)->qty; div_world_sim_item_at(&sim, 63u)->qty = 0;
+    CHECK(!div_world_sim_socket_charm(&sim, 63u, charm, message, sizeof message) && div_world_sim_item_at(&sim, charm)->qty == charm_qty); div_world_sim_item_at(&sim, 63u)->qty = 1;
+    CHECK(charm < 64u && div_world_sim_socket_charm(&sim, 63u, charm, message, sizeof message));
+    CHECK(div_world_sim_use_item(&sim, 63u, message, sizeof message));
+    CHECK(div_world_sim_unequip_slot(&sim, 8u, message, sizeof message));
+    div_sim_item_t saved_extra = sim.extra_items[0];
+    sim.extra_items[0].equipped = true; sim.extra_items[0].qty = 0; sim.extra_items[0].kind = DIV_ITEM_WEAPON;
+    CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_ERR_INVALID);
+    sim.extra_items[0] = saved_extra;
+    div_sim_item_t saved_item = sim.items[0];
+    sim.items[0].equipped = true; sim.items[0].qty = 1; sim.items[0].kind = DIV_ITEM_WEAPON; sim.items[0].slot = 8u;
+    sim.extra_items[0].equipped = true; sim.extra_items[0].qty = 1; sim.extra_items[0].kind = DIV_ITEM_WEAPON; sim.extra_items[0].slot = 8u;
+    CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_ERR_INVALID);
+    sim.items[0] = saved_item; sim.extra_items[0] = saved_extra;
+    CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
+    FILE *f = fopen(path, "rb");
+    uint8_t header[52];
+    CHECK(f && fread(header, 1, sizeof header, f) == sizeof header);
+    CHECK(header[8] == 6u && header[9] == 0u && header[10] == 0u && header[11] == 0u);
+    CHECK(fclose(f) == 0);
+    CHECK(div_world_sim_load_file(&loaded, NULL, path) == DIV_OK);
+    CHECK(div_world_sim_total_items(&loaded) == 64u);
+    const uint32_t slots[] = {0u, 15u, 63u};
+    for (size_t i = 0; i < sizeof slots / sizeof slots[0]; ++i)
+        CHECK(memcmp(div_world_sim_item_at(&sim, slots[i]), div_world_sim_item_at(&loaded, slots[i]), sizeof(div_sim_item_t)) == 0);
+    CHECK(div_world_sim_item_at(&loaded, 63u)->charm_bonus == 5u);
+    int32_t loaded_charm_qty = div_world_sim_item_at(&loaded, charm)->qty;
+    div_world_sim_item_at(&loaded, 63u)->charm_bonus = 19u;
+    CHECK(loaded_charm_qty >= 1);
+    CHECK(div_world_sim_socket_charm(&loaded, 63u, charm, message, sizeof message) && div_world_sim_item_at(&loaded, 63u)->charm_bonus == 20u);
+    div_world_sim_item_at(&loaded, charm)->qty = loaded_charm_qty;
+    CHECK(div_world_sim_sell_item(&loaded, 63u, message, sizeof message));
+    CHECK(div_world_sim_item_at(&loaded, 63u)->qty == 0);
+    div_world_sim_item_at(&loaded, 63u)->durability = 0;
+    int32_t repair_cost = div_world_sim_repair_all_cost(&loaded);
+    div_world_sim_item_at(&loaded, 63u)->qty = 1;
+    CHECK(div_world_sim_repair_all_cost(&loaded) == repair_cost + div_world_sim_item_at(&loaded, 63u)->max_durability);
+    div_world_sim_item_at(&loaded, 63u)->qty = 0;
+    uint32_t reused_id = div_world_sim_item_at(&loaded, 63u)->id;
+    div_world_sim_add_item(&loaded, DIV_ITEM_MISC, "Replacement", 1, 1);
+    CHECK(div_world_sim_total_items(&loaded) == 64u && div_world_sim_item_at(&loaded, 63u)->id == reused_id &&
+          div_world_sim_item_at(&loaded, 63u)->qty == 1 && !strcmp(div_world_sim_item_at(&loaded, 63u)->name, "Replacement"));
+    div_world_sim_free(&loaded);
+    sim.extra_items[0].weight = -1;
+    CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_ERR_INVALID);
+    f = fopen(path, "r+b");
+    CHECK(f != NULL);
+    int32_t invalid_weight = -1;
+    CHECK(fseek(f, (long)(sizeof header + offsetof(div_world_sim_t, extra_items) +
+                          offsetof(div_sim_item_t, weight)), SEEK_SET) == 0);
+    CHECK(fwrite(&invalid_weight, 1, sizeof invalid_weight, f) == sizeof invalid_weight);
+    CHECK(fseek(f, (long)sizeof header, SEEK_SET) == 0);
+    div_sha256_ctx_t ctx; div_sha256_t hash;
+    uint8_t buffer[4096]; size_t n;
+    div_sha256_init(&ctx);
+    while ((n = fread(buffer, 1, sizeof buffer, f)) != 0u)
+        div_sha256_update(&ctx, buffer, n);
+    CHECK(!ferror(f));
+    div_sha256_final(&ctx, &hash);
+    CHECK(fseek(f, 20, SEEK_SET) == 0);
+    CHECK(fwrite(hash.bytes, 1, sizeof hash.bytes, f) == sizeof hash.bytes);
+    CHECK(fclose(f) == 0);
+    CHECK(div_world_sim_load_file(&loaded, NULL, path) == DIV_ERR_INVALID);
+    for (uint32_t i = 0; i < 3u; ++i) {
+        sim.extra_items[i].weight = INT32_MAX;
+        sim.extra_items[i].qty = INT32_MAX;
+    }
+    CHECK(div_world_sim_carry_weight(&sim) == 1000000);
+    sim.extra_item_count = DIV_SIM_EXTRA_ITEMS + 1u;
+    CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_ERR_INVALID);
+    sim.extra_item_count = 1u; sim.item_count = DIV_SIM_MAX_ITEMS - 1u;
+    CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_ERR_INVALID);
+    div_world_sim_free(&sim);
+    CHECK(remove(path) == 0);
+    div_world_sim_init(&sim, true, false, 100.0, 200.0);
+    for (uint8_t i = 0; i < 4u; ++i) {
+        CHECK(div_world_sim_set_doll_class(&sim, i, message, sizeof message));
+        CHECK(sim.doll_class == i);
+    }
+    div_world_sim_free(&sim);
+}
+
 int main(void)
 {
     test_parsers_and_name_rules();
@@ -552,6 +675,7 @@ int main(void)
     test_ui_assets_reload();
     test_rpg_mechanics_and_ai();
     test_save_v2_and_v3_roundtrip();
+    test_inventory_64_and_v6_save();
     puts("test_l3_ui_rpg: PASS");
     return 0;
 }

@@ -7,6 +7,8 @@
 #include "../setup/div_sha256.h"
 #define DIV_SIM_MAX_CMD_QUEUE 8u
 #define DIV_SIM_MAX_ITEMS 16
+#define DIV_SIM_EXTRA_ITEMS 48u
+#define DIV_SIM_TOTAL_ITEMS 64u
 #define DIV_SIM_MAX_ENTITIES 128
 #define DIV_SIM_MAX_SAVED_LOOT DIV_SIM_MAX_ENTITIES
 #define DIV_SIM_MAX_SAVED_ENEMIES 16u
@@ -72,7 +74,13 @@ typedef struct {
  /* v5 environment/exploration persistence extension */
  float day_phase;
  uint32_t shroud_explored_count;
+ /* v6 64-slot inventory extension */
+ uint32_t extra_item_count;
+ div_sim_item_t extra_items[DIV_SIM_EXTRA_ITEMS];
 } div_world_sim_t;
+uint32_t div_world_sim_total_items(const div_world_sim_t *s);
+div_sim_item_t *div_world_sim_item_at(div_world_sim_t *s, uint32_t idx);
+const div_sim_item_t *div_world_sim_item_at_const(const div_world_sim_t *s, uint32_t idx);
 uint8_t div_world_sim_dir8_from_vec(double, double);
 size_t div_world_sim_stream_dynamic_entities(div_world_sim_t *, div_world_scene_t *, double);
 size_t div_world_sim_stream_retail_population(div_world_sim_t *, const div_retail_world_pop_t *, double);
