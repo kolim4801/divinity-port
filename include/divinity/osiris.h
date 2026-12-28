@@ -185,6 +185,15 @@ typedef struct {
     int32_t status;
 } div_osiris_quest_event_bind_t;
 
+typedef struct {
+    uint32_t name_off;
+    uint32_t arg0_off;
+    uint32_t arg1_off;
+    int32_t iarg;
+    uint8_t has_iarg;
+    uint8_t reserved[3];
+} div_osiris_rete_action_t;
+
 /* v4.0 decodes event/DB/proc/And/NotAnd/Rule topology; RelOp (6)
  * relational operands/adapter column bindings and named external Builtin
  * queries (3) are opaque predicates evaluated with 3-valued Kleene logic. */
@@ -200,6 +209,13 @@ typedef struct {
     uint32_t right_id;
     char name[48];
     char action_name[48];
+    char action_arg0[64];
+    char action_arg1[64];
+    int32_t action_iarg;
+    uint8_t action_has_iarg;
+    uint8_t action_pad[3];
+    uint32_t action_offset;
+    uint32_t action_count;
 } div_osiris_rete_node_t;
 
 typedef struct {
@@ -211,6 +227,10 @@ typedef struct {
     size_t goals_end_offset;
     uint32_t parsed_rete_count;
     div_osiris_rete_node_t *rete_graph;
+    div_osiris_rete_action_t *rete_actions;
+    uint32_t rete_action_count;
+    char *rete_action_strings;
+    size_t rete_action_strings_len;
     uint32_t goal_count;
     div_osiris_goal_record_t *goals;
     uint32_t call_count;
@@ -237,7 +257,8 @@ typedef enum {
     DIV_OSI_EV_GLOBAL_FLAG_SET = 6,
     DIV_OSI_EV_OBJECT_USED = 7,
     DIV_OSI_EV_TELEPORT = 8,
-    DIV_OSI_EV_NEW_HOUR = 9
+    DIV_OSI_EV_NEW_HOUR = 9,
+    DIV_OSI_EV_STORY_STARTS = 10
 } div_osiris_engine_event_t;
 
 typedef struct {

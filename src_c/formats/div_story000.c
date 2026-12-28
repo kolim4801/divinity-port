@@ -696,6 +696,8 @@ void div_story000_db_free(div_osiris_story_db_t *db)
 {
     if (!db) return;
     free(db->rete_graph);
+    free(db->rete_actions);
+    free(db->rete_action_strings);
     free(db->goals);
     free(db->calls);
     free(db->npc_dialogs);
@@ -723,11 +725,53 @@ static uint32_t scan_xstr_inline(const uint8_t *buf, size_t start, size_t end,
     return 1u;
 }
 
-static void parse_rete_graph_section(const uint8_t *buf, size_t start, size_t end,
+static bool story_ci_eq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        unsigned char ac = (unsigned char)*a++, bc = (unsigned char)*b++;
+        if (ac >= 'A' && ac <= 'Z') ac = (unsigned char)(ac + ('a' - 'A'));
+        if (bc >= 'A' && bc <= 'Z') bc = (unsigned char)(bc + ('a' - 'A'));
+        if (ac != bc) return false;
+    }
+    return *a == *b;
+}
+
+static bool rete_str_pool_add(char **pool, size_t *len, size_t *cap,
+                              const char *src, size_t max_len, uint32_t *out_off)
+{
+    if (!src || !src[0]) { *out_off = 0u; return true; }
+    size_t n = 0u;
+    while (n < max_len && src[n]) ++n;
+    size_t need = n + 1u;
+    size_t total = *len + need;
+    if (total < *len || total > (size_t)UINT32_MAX) return false;
+    if (total > *cap) {
+        size_t ncap = *cap ? *cap : 256u;
+        while (ncap < total) {
+            if (ncap > (size_t)UINT32_MAX / 2u) { ncap = total; break; }
+            ncap *= 2u;
+        }
+        char *grown = realloc(*pool, ncap);
+        if (!grown) return false;
+        *pool = grown;
+        *cap = ncap;
+    }
+    uint32_t off = (uint32_t)*len;
+    for (size_t i = 0u; i < n; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        (*pool)[*len + i] = (c >= 32u && c <= 126u) ? (char)c : ' ';
+    }
+    (*pool)[*len + n] = '\0';
+    *len += need;
+    *out_off = off;
+    return true;
+}
+
+static div_status_t parse_rete_graph_section(const uint8_t *buf, size_t start, size_t end,
                                      const div_osiris_compiled_story_t *cs,
                                      div_osiris_story_db_t *db)
 {
-    if (!buf || !db || start + 16u >= end) return;
+    if (!buf || !db || start + 16u >= end) return DIV_OK;
     uint32_t cap = 0u;
     if (db->rete_node_count > 0u && db->rete_node_count <= 65536u) {
         cap = db->rete_node_count < 16384u ? db->rete_node_count : 16384u;
@@ -735,7 +779,24 @@ static void parse_rete_graph_section(const uint8_t *buf, size_t start, size_t en
         cap = 1024u;
     }
     div_osiris_rete_node_t *nodes = calloc(cap, sizeof(*nodes));
-    if (!nodes) return;
+    if (!nodes) return DIV_ERR_INTERNAL;
+    div_osiris_rete_action_t *actions = NULL;
+    uint32_t action_count = 0u, action_cap = 0u;
+    div_osiris_rete_action_t *rule_acts = malloc(64u * sizeof(*rule_acts));
+    if (!rule_acts) {
+        free(actions);
+        free(nodes);
+        return DIV_ERR_INTERNAL;
+    }
+    char *str_pool = malloc(256u);
+    size_t str_len = 1u, str_cap = 256u;
+    if (!str_pool) {
+        free(rule_acts);
+        free(actions);
+        free(nodes);
+        return DIV_ERR_INTERNAL;
+    }
+    str_pool[0] = '\0';
 
     size_t q = start + ((buf[start] == 1u) ? 9u : ((buf[start] == 2u) ? 13u : 0u));
     uint32_t next_id = 1u, count = 0u;
@@ -752,37 +813,193 @@ static void parse_rete_graph_section(const uint8_t *buf, size_t start, size_t en
                 rn->node_type = nt;
                 rn->ref = ref;
                 copy_cstr(rn->name, sizeof(rn->name), nm);
+                size_t next_q = body;
                 if ((nt == 1u || nt == 2u) && body + 5u <= end) {
+                    next_q = body + 5u;
                     uint32_t ec = read_le32(buf + body + 1u);
                     if (ec > 0u && ec <= 4096u && body + 5u + (size_t)ec * 12u <= end) {
+                        next_q = body + 5u + (size_t)ec * 12u;
                         rn->edge_count = ec > 255u ? 255u : (uint8_t)ec;
                         rn->target_id = read_le32(buf + body + 5u);
                     }
                 } else if ((nt == 4u || nt == 5u) && body + 28u <= end) {
+                    next_q = body + 28u;
                     rn->target_id = read_le32(buf + body);
                     rn->left_id = read_le32(buf + body + 12u);
                     rn->right_id = read_le32(buf + body + 20u);
                 } else if (nt == 6u && body + 16u <= end) {
+                    next_q = body + 16u;
                     rn->target_id = read_le32(buf + body);
                     rn->left_id = read_le32(buf + body + 12u);
                 } else if (nt == 7u && body + 41u <= end) {
+                    next_q = body + 41u;
                     rn->left_id = read_le32(buf + body + 12u);
                     uint32_t act_cnt = read_le32(buf + body + 37u);
                     if (act_cnt > 0u && act_cnt <= 64u) {
-                        char anm[48];
-                        if (scan_xstr_inline(buf, body + 41u, end, anm, sizeof(anm), NULL) && anm[0])
-                            copy_cstr(rn->action_name, sizeof(rn->action_name), anm);
+                        size_t cur = body + 41u;
+                        uint32_t rule_act_count = 0u;
+                        bool rule_ok = true;
+                        for (uint32_t a = 0u; a < act_cnt; ++a) {
+                            char anm[128];
+                            if (!scan_xstr_inline(buf, cur, end, anm, sizeof(anm), &cur)) {
+                                rule_ok = false;
+                                break;
+                            }
+                            if (anm[0] == '\0') {
+                                if (cur + 4u > end) { rule_ok = false; break; }
+                                cur += 4u;
+                                continue;
+                            }
+                            if (cur + 2u > end) { rule_ok = false; break; }
+                            uint8_t flag = buf[cur++], argc = buf[cur++];
+                            if (flag > 1u || argc > 32u) { rule_ok = false; break; }
+                            char tmp_arg0[512] = {0}, tmp_arg1[512] = {0};
+                            int32_t tmp_iarg = 0;
+                            uint8_t tmp_has_iarg = 0u;
+                            uint32_t string_slot = 0u;
+                            bool args_const_ok = (argc > 0u);
+                            for (uint32_t i = 0u; i < argc; ++i) {
+                                if (cur + 6u > end) { rule_ok = false; break; }
+                                uint8_t is_var = buf[cur++], marker = buf[cur++];
+                                uint32_t ty = read_le32(buf + cur);
+                                cur += 4u;
+                                if (is_var > 1u || marker != 0x30u) { rule_ok = false; break; }
+                                if (ty == 1u) {
+                                    if (cur + 4u > end) { rule_ok = false; break; }
+                                    int32_t iv = (int32_t)read_le32(buf + cur);
+                                    cur += 4u;
+                                    if (is_var == 0u) {
+                                        if (!tmp_has_iarg) { tmp_iarg = iv; tmp_has_iarg = 1u; }
+                                        else args_const_ok = false;
+                                    } else args_const_ok = false;
+                                } else if (ty == 2u) {
+                                    if (cur + 4u > end) { rule_ok = false; break; }
+                                    cur += 4u;
+                                    args_const_ok = false;
+                                } else if (ty == 3u) {
+                                    if (cur >= end) { rule_ok = false; break; }
+                                    uint8_t sub = buf[cur++];
+                                    if (sub > 1u) { rule_ok = false; break; }
+                                    if (sub != 0u) {
+                                        char sval[512];
+                                        if (!scan_xstr_inline(buf, cur, end, sval, sizeof(sval), &cur)) {
+                                            rule_ok = false; break;
+                                        }
+                                    }
+                                    args_const_ok = false;
+                                } else if (ty >= 4u && ty <= 64u) {
+                                    char aval[512];
+                                    if (!scan_xstr_inline(buf, cur, end, aval, sizeof(aval), &cur)) {
+                                        rule_ok = false; break;
+                                    }
+                                    if (is_var != 0u) args_const_ok = false;
+                                    else if (!(i == 0u && story_ci_eq(anm, "TeleportToLocation") &&
+                                               story_ci_eq(aval, "ENGINE_GAME"))) {
+                                        if (string_slot == 0u) copy_cstr(tmp_arg0, sizeof(tmp_arg0), aval);
+                                        else if (string_slot == 1u) copy_cstr(tmp_arg1, sizeof(tmp_arg1), aval);
+                                        else args_const_ok = false;
+                                        ++string_slot;
+                                    }
+                                } else { rule_ok = false; break; }
+                                if (is_var == 0u) {
+                                    if (cur + 3u > end || buf[cur] > 1u ||
+                                        buf[cur + 1u] != 0u || buf[cur + 2u] != 0u) {
+                                        rule_ok = false; break;
+                                    }
+                                    cur += 3u;
+                                } else {
+                                    if (cur + 6u > end) { rule_ok = false; break; }
+                                    cur += 6u;
+                                }
+                            }
+                            if (!rule_ok) break;
+                            if (cur + 5u > end || buf[cur] > 1u || buf[cur + 1u] != 0u ||
+                                buf[cur + 2u] != 0u || buf[cur + 3u] != 0u) {
+                                rule_ok = false; break;
+                            }
+                            cur += 5u;
+                            if (tmp_has_iarg != 0u &&
+                                (story_ci_eq(anm, "TeleportToLocation") ||
+                                 story_ci_eq(anm, "SetLocation") ||
+                                 story_ci_eq(anm, "Teleport")))
+                                args_const_ok = false;
+                            if (rule_act_count < 64u) {
+                                div_osiris_rete_action_t *act = &rule_acts[rule_act_count++];
+                                memset(act, 0, sizeof(*act));
+                                if (!rete_str_pool_add(&str_pool, &str_len, &str_cap, anm, 47u, &act->name_off) ||
+                                    (args_const_ok &&
+                                     (!rete_str_pool_add(&str_pool, &str_len, &str_cap, tmp_arg0, 511u, &act->arg0_off) ||
+                                      !rete_str_pool_add(&str_pool, &str_len, &str_cap, tmp_arg1, 511u, &act->arg1_off)))) {
+                                    free(str_pool);
+                                    free(rule_acts);
+                                    free(actions);
+                                    free(nodes);
+                                    return DIV_ERR_INTERNAL;
+                                }
+                                act->iarg = args_const_ok ? tmp_iarg : 0;
+                                act->has_iarg = args_const_ok ? tmp_has_iarg : 0u;
+                            }
+                        }
+                        if (!rule_ok) {
+                            free(str_pool);
+                            free(rule_acts);
+                            free(actions);
+                            free(nodes);
+                            return DIV_ERR_INVALID;
+                        }
+                        next_q = cur;
+                        if (rule_act_count > 0u) {
+                            copy_cstr(rn->action_name, sizeof(rn->action_name), str_pool + rule_acts[0].name_off);
+                            if (strlen(str_pool + rule_acts[0].arg0_off) < sizeof(rn->action_arg0))
+                                copy_cstr(rn->action_arg0, sizeof(rn->action_arg0), str_pool + rule_acts[0].arg0_off);
+                            if (strlen(str_pool + rule_acts[0].arg1_off) < sizeof(rn->action_arg1))
+                                copy_cstr(rn->action_arg1, sizeof(rn->action_arg1), str_pool + rule_acts[0].arg1_off);
+                            rn->action_iarg = rule_acts[0].iarg;
+                            rn->action_has_iarg = rule_acts[0].has_iarg;
+                        }
+                        if (rule_act_count > 0u &&
+                            rule_act_count <= UINT32_MAX - action_count) {
+                            uint32_t needed = action_count + rule_act_count;
+                            if (needed > action_cap) {
+                                uint32_t new_cap = action_cap ? action_cap : 64u;
+                                while (new_cap < needed) {
+                                    if (new_cap > UINT32_MAX / 2u) { new_cap = UINT32_MAX; break; }
+                                    new_cap *= 2u;
+                                }
+                                div_osiris_rete_action_t *grown = NULL;
+                                if ((uint64_t)new_cap * sizeof(*actions) <= SIZE_MAX)
+                                    grown = realloc(actions, (size_t)new_cap * sizeof(*actions));
+                                if (!grown) {
+                                    free(str_pool);
+                                    free(rule_acts);
+                                    free(actions);
+                                    free(nodes);
+                                    return DIV_ERR_INTERNAL;
+                                }
+                                actions = grown;
+                                action_cap = new_cap;
+                            }
+                            if (needed <= action_cap) {
+                                memcpy(actions + action_count, rule_acts, (size_t)rule_act_count * sizeof(*actions));
+                                rn->action_offset = action_count;
+                                rn->action_count = rule_act_count;
+                                action_count = needed;
+                            }
+                        }
                     }
                 }
-                q = body;
+                q = next_q;
                 continue;
             }
         }
         ++q;
     }
     if (count == 0u) {
+        free(str_pool);
+        free(rule_acts);
+        free(actions);
         free(nodes);
-        return;
+        return DIV_OK;
     }
     if (cs && cs->funcs) {
         for (uint32_t i = 0u; i < cs->func_count; ++i) {
@@ -794,7 +1011,13 @@ static void parse_rete_graph_section(const uint8_t *buf, size_t start, size_t en
         }
     }
     db->rete_graph = nodes;
+    db->rete_actions = actions;
+    db->rete_action_count = action_count;
+    db->rete_action_strings = str_pool;
+    db->rete_action_strings_len = str_len;
     db->parsed_rete_count = count;
+    free(rule_acts);
+    return DIV_OK;
 }
 
 div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
@@ -838,7 +1061,12 @@ div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
         div_story000_compiled_free(&cs);
         return DIV_ERR_INVALID;
     }
-    parse_rete_graph_section(buf, out_db->funcs_end_offset, out_db->goals_start_offset, &cs, out_db);
+    st = parse_rete_graph_section(buf, out_db->funcs_end_offset, out_db->goals_start_offset, &cs, out_db);
+    if (st != DIV_OK) {
+        div_story000_db_free(out_db);
+        div_story000_compiled_free(&cs);
+        return st;
+    }
     div_story000_compiled_free(&cs);
     build_story_indices(out_db);
     return DIV_OK;

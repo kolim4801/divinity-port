@@ -89,24 +89,69 @@ static bool has_dup_fact(const div_osi_rt_fact_t *facts, uint32_t i)
     return false;
 }
 
-static bool has_dup_flag(const div_osi_rt_flag_t *flags, uint32_t i)
+static uint32_t digest_hash32(const uint8_t d[32])
 {
-    const div_osi_rt_flag_t *f = &flags[i];
-    for (uint32_t j = 0u; f->active && j < i; ++j) {
-        const div_osi_rt_flag_t *q = &flags[j];
-        if (q->active && q->key_len == f->key_len && !memcmp(q->key_sha256, f->key_sha256, 32u)) return true;
-    }
-    return false;
+    return (uint32_t)d[0] | (uint32_t)d[1] << 8u | (uint32_t)d[2] << 16u | (uint32_t)d[3] << 24u;
 }
 
-static bool has_dup_defdlg(const div_osi_rt_defdlg_t *dialogs, uint32_t i)
+static div_status_t validate_flags(const div_osiris_runtime_t *rt, bool allow_reserved)
 {
-    const div_osi_rt_defdlg_t *d = &dialogs[i];
-    for (uint32_t j = 0u; d->active && j < i; ++j) {
-        const div_osi_rt_defdlg_t *q = &dialogs[j];
-        if (q->active && q->npc_len == d->npc_len && !memcmp(q->npc_sha256, d->npc_sha256, 32u)) return true;
+    uint32_t cap = 0u;
+    uint32_t *slots = NULL;
+    if (rt->flag_count > 1u) {
+        cap = 4u;
+        while (cap < rt->flag_count * 2u) cap <<= 1u;
+        slots = malloc((size_t)cap * sizeof(*slots));
+        if (!slots) return DIV_ERR_INTERNAL;
+        memset(slots, 0xFF, (size_t)cap * sizeof(*slots));
     }
-    return false;
+    for (uint32_t i = 0u; i < rt->flag_count; ++i) {
+        const div_osi_rt_flag_t *f = &rt->flags[i];
+        if (f->active > (allow_reserved ? 2u : 1u) || (f->active == 1u && !f->key_len)) { free(slots); return DIV_ERR_INVALID; }
+        if (f->active == 1u && slots) {
+            uint32_t s = digest_hash32(f->key_sha256) & (cap - 1u);
+            while (slots[s] != UINT32_MAX) {
+                const div_osi_rt_flag_t *q = &rt->flags[slots[s]];
+                if (q->key_len == f->key_len && !memcmp(q->key_sha256, f->key_sha256, 32u)) {
+                    free(slots); return DIV_ERR_INVALID;
+                }
+                s = (s + 1u) & (cap - 1u);
+            }
+            slots[s] = i;
+        }
+    }
+    free(slots); return DIV_OK;
+}
+
+static div_status_t validate_defdlgs(const div_osiris_runtime_t *rt, bool allow_reserved)
+{
+    uint32_t cap = 0u;
+    uint32_t *slots = NULL;
+    if (rt->defdlg_count > 1u) {
+        cap = 4u;
+        while (cap < rt->defdlg_count * 2u) cap <<= 1u;
+        slots = malloc((size_t)cap * sizeof(*slots));
+        if (!slots) return DIV_ERR_INTERNAL;
+        memset(slots, 0xFF, (size_t)cap * sizeof(*slots));
+    }
+    for (uint32_t i = 0u; i < rt->defdlg_count; ++i) {
+        const div_osi_rt_defdlg_t *d = &rt->defdlgs[i];
+        if (d->active > (allow_reserved ? 2u : 1u) ||
+            (d->active != 2u && !memchr(d->dialog_name, '\0', 64u)) ||
+            (d->active == 1u && (!d->npc_len || !d->dialog_name[0]))) { free(slots); return DIV_ERR_INVALID; }
+        if (d->active == 1u && slots) {
+            uint32_t s = digest_hash32(d->npc_sha256) & (cap - 1u);
+            while (slots[s] != UINT32_MAX) {
+                const div_osi_rt_defdlg_t *q = &rt->defdlgs[slots[s]];
+                if (q->npc_len == d->npc_len && !memcmp(q->npc_sha256, d->npc_sha256, 32u)) {
+                    free(slots); return DIV_ERR_INVALID;
+                }
+                s = (s + 1u) & (cap - 1u);
+            }
+            slots[s] = i;
+        }
+    }
+    free(slots); return DIV_OK;
 }
 
 div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *out, size_t cap, size_t *out_len)
@@ -121,17 +166,13 @@ div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *ou
             (!f->sarg0_len && memcmp(f->sarg0_sha256, empty_digest, 32u)))) ||
             has_dup_fact(rt->facts, i)) return DIV_ERR_INVALID;
     }
-    for (uint32_t i = 0u; i < rt->flag_count; ++i) {
-        const div_osi_rt_flag_t *f = &rt->flags[i];
-        if (f->active > 1u || (f->active && !f->key_len) || has_dup_flag(rt->flags, i)) return DIV_ERR_INVALID;
-    }
-    for (uint32_t i = 0u; i < rt->defdlg_count; ++i) {
-        const div_osi_rt_defdlg_t *d = &rt->defdlgs[i];
-        if (d->active > 1u || !memchr(d->dialog_name, '\0', 64u) ||
-            (d->active && (!d->npc_len || !d->dialog_name[0])) || has_dup_defdlg(rt->defdlgs, i)) return DIV_ERR_INVALID;
-    }
+    div_status_t st = validate_flags(rt, true);
+    if (st != DIV_OK) return st;
+    st = validate_defdlgs(rt, true);
+    if (st != DIV_OK) return st;
     size_t total = 24u + (size_t)rt->fact_count * 85u + (size_t)rt->flag_count * 45u +
                    (size_t)rt->defdlg_count * 105u + 2048u;
+    if (total > DIV_OSI_RT_MAX_SERIAL_BYTES) return DIV_ERR_INVALID;
     if (!out && cap == 0u) { *out_len = total; return DIV_OK; }
     if (!out || cap < total) return DIV_ERR_BOUNDS;
     uint8_t *p = out;
@@ -145,10 +186,12 @@ div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *ou
     }
     for (uint32_t i = 0u; i < rt->flag_count; ++i) {
         const div_osi_rt_flag_t *f = &rt->flags[i];
+        if (f->active == 2u) { memset(p, 0, 45u); p += 45u; continue; }
         *p++ = f->active; memcpy(p, f->key_sha256, 32u); p += 32u; put_le64(&p, f->key_len); put_le32(&p, (uint32_t)f->value);
     }
     for (uint32_t i = 0u; i < rt->defdlg_count; ++i) {
         const div_osi_rt_defdlg_t *d = &rt->defdlgs[i];
+        if (d->active == 2u) { memset(p, 0, 105u); p += 105u; continue; }
         *p++ = d->active; memcpy(p, d->npc_sha256, 32u); p += 32u; put_le64(&p, d->npc_len);
         memcpy(p, d->dialog_name, 64u); p += 64u;
     }
@@ -181,17 +224,16 @@ div_status_t div_osiris_rt_deserialize(div_osiris_runtime_t *out_rt, const uint8
     for (uint32_t i = 0u; i < flags; ++i) {
         div_osi_rt_flag_t *f = &tmp->flags[i];
         f->active = *p++; memcpy(f->key_sha256, p, 32u); p += 32u; f->key_len = get_le64(&p); f->value = wire_i32(get_le32(&p));
-        if (f->active > 1u || (f->active && !f->key_len)) goto invalid;
-        if (has_dup_flag(tmp->flags, i)) goto invalid;
     }
+    div_status_t st = validate_flags(tmp, false);
+    if (st != DIV_OK) { free(tmp); return st; }
     for (uint32_t i = 0u; i < dialogs; ++i) {
         div_osi_rt_defdlg_t *d = &tmp->defdlgs[i];
         d->active = *p++; memcpy(d->npc_sha256, p, 32u); p += 32u; d->npc_len = get_le64(&p);
         memcpy(d->dialog_name, p, 64u); p += 64u;
-        if (d->active > 1u || !memchr(d->dialog_name, '\0', 64u) ||
-            (d->active && (!d->npc_len || !d->dialog_name[0]))) goto invalid;
-        if (has_dup_defdlg(tmp->defdlgs, i)) goto invalid;
     }
+    st = validate_defdlgs(tmp, false);
+    if (st != DIV_OK) { free(tmp); return st; }
     for (size_t i = 0u; i < 512u; ++i) tmp->active_node_marks[i] = get_le32(&p);
     if (out_rt) *out_rt = *tmp;
     free(tmp); return DIV_OK;
@@ -199,55 +241,111 @@ invalid:
     free(tmp); return DIV_ERR_INVALID;
 }
 
-void div_osiris_rt_set_flag(div_osiris_runtime_t *rt, const char *key, int32_t value)
+bool div_osiris_rt_reserve_flag(div_osiris_runtime_t *rt, const char *key)
 {
-    if (!rt || !key || !key[0]) return;
+    if (!rt || !key || !key[0] || rt->flag_count > DIV_OSI_RT_MAX_FLAGS) return false;
     size_t klen = strlen(key); uint8_t digest[32]; osi_ci_sha256(key, klen, digest);
+    uint32_t free_slot = UINT32_MAX;
     for (uint32_t i = 0u; i < rt->flag_count; ++i) {
         div_osi_rt_flag_t *f = &rt->flags[i];
-        if (f->active && f->key_len == (uint64_t)klen && !memcmp(f->key_sha256, digest, 32u)) { f->value = value; return; }
+        if (f->active == 0u) { if (free_slot == UINT32_MAX) free_slot = i; }
+        else if (f->key_len == (uint64_t)klen && !memcmp(f->key_sha256, digest, 32u)) return true;
     }
-    if (rt->flag_count < DIV_OSI_RT_MAX_FLAGS) {
-        div_osi_rt_flag_t *f = &rt->flags[rt->flag_count++];
-        memcpy(f->key_sha256, digest, 32u); f->key_len = (uint64_t)klen; f->value = value; f->active = 1u;
+    uint32_t slot;
+    if (free_slot != UINT32_MAX) slot = free_slot;
+    else if (rt->flag_count < DIV_OSI_RT_MAX_FLAGS) slot = rt->flag_count++;
+    else return false;
+    div_osi_rt_flag_t *f = &rt->flags[slot];
+    memcpy(f->key_sha256, digest, 32u); f->key_len = (uint64_t)klen; f->value = 0; f->active = 2u;
+    return true;
+}
+
+bool div_osiris_rt_reserve_default_dialog(div_osiris_runtime_t *rt, const char *npc)
+{
+    if (!rt || !npc || !npc[0] || rt->defdlg_count > DIV_OSI_RT_MAX_DEF_DLGS) return false;
+    size_t nlen = strlen(npc); uint8_t digest[32]; osi_ci_sha256(npc, nlen, digest);
+    uint32_t free_slot = UINT32_MAX;
+    for (uint32_t i = 0u; i < rt->defdlg_count; ++i) {
+        div_osi_rt_defdlg_t *d = &rt->defdlgs[i];
+        if (d->active == 0u) { if (free_slot == UINT32_MAX) free_slot = i; }
+        else if (d->npc_len == (uint64_t)nlen && !memcmp(d->npc_sha256, digest, 32u)) return true;
     }
+    uint32_t slot;
+    if (free_slot != UINT32_MAX) slot = free_slot;
+    else if (rt->defdlg_count < DIV_OSI_RT_MAX_DEF_DLGS) slot = rt->defdlg_count++;
+    else return false;
+    div_osi_rt_defdlg_t *d = &rt->defdlgs[slot];
+    memcpy(d->npc_sha256, digest, 32u); d->npc_len = (uint64_t)nlen;
+    memset(d->dialog_name, 0, sizeof(d->dialog_name)); d->active = 2u;
+    return true;
+}
+
+bool div_osiris_rt_set_flag(div_osiris_runtime_t *rt, const char *key, int32_t value)
+{
+    if (!rt || !key || !key[0] || rt->flag_count > DIV_OSI_RT_MAX_FLAGS) return false;
+    size_t klen = strlen(key); uint8_t digest[32]; osi_ci_sha256(key, klen, digest);
+    uint32_t free_slot = UINT32_MAX;
+    for (uint32_t i = 0u; i < rt->flag_count; ++i) {
+        div_osi_rt_flag_t *f = &rt->flags[i];
+        if (!f->active) {
+            if (free_slot == UINT32_MAX) free_slot = i;
+            continue;
+        }
+        if (f->key_len == (uint64_t)klen && !memcmp(f->key_sha256, digest, 32u)) { f->value = value; f->active = 1u; return true; }
+    }
+    uint32_t slot;
+    if (free_slot != UINT32_MAX) slot = free_slot;
+    else if (rt->flag_count < DIV_OSI_RT_MAX_FLAGS) slot = rt->flag_count++;
+    else return false;
+    div_osi_rt_flag_t *f = &rt->flags[slot];
+    memcpy(f->key_sha256, digest, 32u); f->key_len = (uint64_t)klen; f->value = value; f->active = 1u;
+    return true;
 }
 
 bool div_osiris_rt_get_flag(const div_osiris_runtime_t *rt, const char *key, int32_t *out_val)
 {
-    if (!rt || !key || !key[0]) return false;
+    if (!rt || !key || !key[0] || rt->flag_count > DIV_OSI_RT_MAX_FLAGS) return false;
     size_t klen = strlen(key); uint8_t digest[32]; osi_ci_sha256(key, klen, digest);
     for (uint32_t i = 0u; i < rt->flag_count; ++i) {
         const div_osi_rt_flag_t *f = &rt->flags[i];
-        if (f->active && f->key_len == (uint64_t)klen && !memcmp(f->key_sha256, digest, 32u)) { if (out_val) *out_val = f->value; return true; }
+        if (f->active == 1u && f->key_len == (uint64_t)klen && !memcmp(f->key_sha256, digest, 32u)) { if (out_val) *out_val = f->value; return true; }
     }
     return false;
 }
 
-void div_osiris_rt_set_default_dialog(div_osiris_runtime_t *rt, const char *npc, const char *dlg)
+bool div_osiris_rt_set_default_dialog(div_osiris_runtime_t *rt, const char *npc, const char *dlg)
 {
-    if (!rt || !npc || !npc[0] || !dlg || !dlg[0]) return;
+    if (!rt || !npc || !npc[0] || !dlg || !dlg[0] || rt->defdlg_count > DIV_OSI_RT_MAX_DEF_DLGS) return false;
+    char dlg_copy[64]; osi_copy(dlg_copy, sizeof(dlg_copy), dlg);
     size_t nlen = strlen(npc); uint8_t digest[32]; osi_ci_sha256(npc, nlen, digest);
+    uint32_t free_slot = UINT32_MAX;
     for (uint32_t i = 0u; i < rt->defdlg_count; ++i) {
         div_osi_rt_defdlg_t *d = &rt->defdlgs[i];
-        if (d->active && d->npc_len == (uint64_t)nlen && !memcmp(d->npc_sha256, digest, 32u)) {
-            osi_copy(d->dialog_name, sizeof(d->dialog_name), dlg); return;
+        if (!d->active) {
+            if (free_slot == UINT32_MAX) free_slot = i;
+            continue;
+        }
+        if (d->npc_len == (uint64_t)nlen && !memcmp(d->npc_sha256, digest, 32u)) {
+            osi_copy(d->dialog_name, sizeof(d->dialog_name), dlg_copy); d->active = 1u; return true;
         }
     }
-    if (rt->defdlg_count < DIV_OSI_RT_MAX_DEF_DLGS) {
-        div_osi_rt_defdlg_t *d = &rt->defdlgs[rt->defdlg_count++];
-        memcpy(d->npc_sha256, digest, 32u); d->npc_len = (uint64_t)nlen;
-        osi_copy(d->dialog_name, sizeof(d->dialog_name), dlg); d->active = 1u;
-    }
+    uint32_t slot;
+    if (free_slot != UINT32_MAX) slot = free_slot;
+    else if (rt->defdlg_count < DIV_OSI_RT_MAX_DEF_DLGS) slot = rt->defdlg_count++;
+    else return false;
+    div_osi_rt_defdlg_t *d = &rt->defdlgs[slot];
+    memcpy(d->npc_sha256, digest, 32u); d->npc_len = (uint64_t)nlen;
+    osi_copy(d->dialog_name, sizeof(d->dialog_name), dlg_copy); d->active = 1u;
+    return true;
 }
 
 const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, const char *npc)
 {
-    if (!rt || !npc || !npc[0]) return NULL;
+    if (!rt || !npc || !npc[0] || rt->defdlg_count > DIV_OSI_RT_MAX_DEF_DLGS) return NULL;
     size_t nlen = strlen(npc); uint8_t digest[32]; osi_ci_sha256(npc, nlen, digest);
     for (uint32_t i = 0u; i < rt->defdlg_count; ++i) {
         const div_osi_rt_defdlg_t *d = &rt->defdlgs[i];
-        if (d->active && d->npc_len == (uint64_t)nlen && !memcmp(d->npc_sha256, digest, 32u)) return d->dialog_name;
+        if (d->active == 1u && d->npc_len == (uint64_t)nlen && !memcmp(d->npc_sha256, digest, 32u)) return d->dialog_name;
     }
     return NULL;
 }
@@ -317,7 +415,9 @@ typedef struct {
     uint32_t *memo_tag;
     uint8_t *memo_val;
     uint32_t active_list[DIV_OSI_RT_MAX_STEPS];
-    div_osi_rt_action_t pending[DIV_OSI_RT_MAX_STEPS];
+    div_osi_rt_action_t *pending;
+    uint32_t pending_cap;
+    uint32_t prev_marks[512];
     union {
         struct {
             eval_frame_t stack[DIV_OSI_RT_MAX_STEPS];
@@ -353,7 +453,22 @@ static void free_scratch(rete_scratch_t *sc)
     free(sc->id_keys); free(sc->id_vals); free(sc->in_head); free(sc->in_next);
     free(sc->pos_head); free(sc->pos_dst); free(sc->pos_next); free(sc->flags);
     free(sc->target_q); free(sc->join_q);
-    free(sc->memo_tag); free(sc->memo_val); free(sc->prov); free(sc);
+    free(sc->memo_tag); free(sc->memo_val); free(sc->prov); free(sc->pending); free(sc);
+}
+static bool append_pending_action(rete_scratch_t *sc, uint32_t *fired, const div_osi_rt_action_t *act)
+{
+    if (*fired >= DIV_OSI_RT_FIRE_OOM - 1u) return false;
+    if (*fired == sc->pending_cap) {
+        if (sc->pending_cap > UINT32_MAX / 2u) return false;
+        uint32_t next_cap = sc->pending_cap ? sc->pending_cap * 2u : 64u;
+        if (sizeof(size_t) < sizeof(uint64_t) && (uint64_t)next_cap * sizeof(*sc->pending) > SIZE_MAX) return false;
+        div_osi_rt_action_t *grown = realloc(sc->pending, (size_t)next_cap * sizeof(*sc->pending));
+        if (!grown) return false;
+        sc->pending = grown;
+        sc->pending_cap = next_cap;
+    }
+    sc->pending[(*fired)++] = *act;
+    return true;
 }
 static void index_id(rete_scratch_t *sc, uint32_t id, uint32_t i)
 {
@@ -487,7 +602,7 @@ static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_stor
                 goto pop_frame;
             } else if (n->node_type >= 3u && n->node_type <= 7u) {
                 if ((sc->flags[f->idx] & F_MARK) != 0u) { result = TRI_TRUE; goto pop_frame; }
-                if (n->node_type == 3u && n->name[0] != '\0' && !n->left_id && !n->right_id) {
+                if (is_opaque_predicate(n) && !n->left_id && !n->right_id) {
                     uint32_t canon_idx = find_rete_index_fast(sc, n->id);
                     if (canon_idx == UINT32_MAX || sc->in_head[canon_idx] == UINT32_MAX) {
                         result = TRI_UNKNOWN;
@@ -806,9 +921,17 @@ static uint32_t heap_pop_pos(uint32_t *heap, uint32_t *len, const uint32_t *key)
     return result;
 }
 
+static const char *story_action_str(const div_osiris_story_db_t *db, uint32_t off)
+{
+    if (!db || !db->rete_action_strings || (size_t)off >= db->rete_action_strings_len) return "";
+    const char *s = db->rete_action_strings + off;
+    if (!memchr(s, '\0', db->rete_action_strings_len - (size_t)off)) return "";
+    return s;
+}
+
 static uint32_t order_pending_actions(const div_osiris_story_db_t *db,
                                       const uint32_t *active_list, uint32_t active_count,
-                                      div_osi_rt_action_t *pending, rete_scratch_t *sc)
+                                      rete_scratch_t *sc)
 {
     if (!active_count) return 0u;
     uint32_t *id_keys = sc->phase.ord.id_keys;
@@ -920,10 +1043,31 @@ static uint32_t order_pending_actions(const div_osiris_story_db_t *db,
         uint32_t c = heap_pop_pos(heap, &qlen, scc_head);
         for (uint32_t p = scc_head[c]; p != UINT32_MAX; p = scc_next[p]) {
             const div_osiris_rete_node_t *nu = &db->rete_graph[active_list[p]];
-            if (nu->node_type == 7u && nu->action_name[0] && fired < DIV_OSI_RT_MAX_STEPS) {
-                pending[fired] = (div_osi_rt_action_t){0};
-                osi_copy(pending[fired].action_name, sizeof(pending[fired].action_name), nu->action_name);
-                pending[fired++].rule_node_id = nu->id;
+            if (nu->node_type == 7u && db->rete_actions && nu->action_count > 0u &&
+                nu->action_offset <= db->rete_action_count &&
+                nu->action_count <= db->rete_action_count - nu->action_offset) {
+                for (uint32_t a = 0u; a < nu->action_count; ++a) {
+                    const div_osiris_rete_action_t *src = &db->rete_actions[nu->action_offset + a];
+                    const char *aname = story_action_str(db, src->name_off);
+                    if (!aname[0]) continue;
+                    div_osi_rt_action_t act = {0};
+                    osi_copy(act.action_name, sizeof(act.action_name), aname);
+                    osi_copy(act.arg0, sizeof(act.arg0), story_action_str(db, src->arg0_off));
+                    osi_copy(act.arg1, sizeof(act.arg1), story_action_str(db, src->arg1_off));
+                    act.iarg = src->iarg;
+                    act.has_iarg = src->has_iarg;
+                    act.rule_node_id = nu->id;
+                    if (!append_pending_action(sc, &fired, &act)) return DIV_OSI_RT_FIRE_OOM;
+                }
+            } else if (nu->node_type == 7u && nu->action_name[0]) {
+                div_osi_rt_action_t act = {0};
+                osi_copy(act.action_name, sizeof(act.action_name), nu->action_name);
+                osi_copy(act.arg0, sizeof(act.arg0), nu->action_arg0);
+                osi_copy(act.arg1, sizeof(act.arg1), nu->action_arg1);
+                act.iarg = nu->action_iarg;
+                act.has_iarg = nu->action_has_iarg;
+                act.rule_node_id = nu->id;
+                if (!append_pending_action(sc, &fired, &act)) return DIV_OSI_RT_FIRE_OOM;
             }
         }
         for (uint32_t p = scc_head[c]; p != UINT32_MAX; p = scc_next[p]) {
@@ -948,16 +1092,29 @@ uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_
     }
     rete_scratch_t *sc = alloc_scratch(db);
     if (!sc) return DIV_OSI_RT_FIRE_OOM;
+    uint32_t prev_fact_count = rt->fact_count, prev_fact_cursor = rt->fact_cursor;
+    uint32_t saved_slot = prev_fact_count < DIV_OSI_RT_MAX_FACTS ? prev_fact_count : (prev_fact_cursor % DIV_OSI_RT_MAX_FACTS);
+    div_osi_rt_fact_t saved_fact = rt->facts[saved_slot];
+    memcpy(sc->prev_marks, rt->active_node_marks, sizeof(sc->prev_marks));
     (void)div_osiris_rt_assert_fact(rt, event_name, sarg0, iarg0);
     uint32_t steps = 0u;
     size_t slen = sarg0 ? strlen(sarg0) : 0u;
     uint8_t sdigest[32];
     osi_ci_sha256(sarg0, slen, sdigest);
     uint32_t active_count = run_rete_bfs(rt, db, event_name, slen, sdigest, iarg0, sc->active_list, &steps, sc);
-    uint32_t fired = order_pending_actions(db, sc->active_list, active_count, sc->pending, sc);
+    uint32_t fired = order_pending_actions(db, sc->active_list, active_count, sc);
+    if (fired == DIV_OSI_RT_FIRE_OOM) {
+        rt->facts[saved_slot] = saved_fact;
+        rt->fact_count = prev_fact_count;
+        rt->fact_cursor = prev_fact_cursor;
+        memcpy(rt->active_node_marks, sc->prev_marks, sizeof(rt->active_node_marks));
+        free_scratch(sc);
+        return DIV_OSI_RT_FIRE_OOM;
+    }
     rt->total_steps += steps;
     for (uint32_t i = 0u; i < fired; ++i) {
-        ++rt->total_rules_fired;
+        if (i == 0u || sc->pending[i].rule_node_id != sc->pending[i - 1u].rule_node_id)
+            ++rt->total_rules_fired;
         if (on_action) on_action(user, &sc->pending[i]);
     }
     free_scratch(sc);

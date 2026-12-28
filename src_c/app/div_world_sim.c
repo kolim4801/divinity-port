@@ -1292,22 +1292,191 @@ size_t div_world_sim_payload_size(uint32_t version)
     case 3u: return sizeof(save_payload_v3_t);
     case 4u: return sizeof(save_payload_v4_t);
     case 5u: return sizeof(save_payload_v5_t);
-    case 6u: case 7u: case 8u: return sizeof(save_payload_t);
+    case 6u: case 7u: case 8u: case 9u: return sizeof(save_payload_t);
     default: return 0u;
     }
 }
 #define ADA_MAX (1024u*1024u)
 #define DIV_SIM_OSI_MAGIC "DVOS1\0\0\0"
+#define DIV_SIM_ALIAS_MAGIC "DVAL1\0\0\0"
+#define DIV_SIM_ALIAS_REC_BYTES (4u + 4u + 8u + 4u + 512u)
+#define DIV_SIM_PENDING_DLG_MAGIC "DVPD1\0\0\0"
+#define DIV_SIM_PENDING_DLG_REC_BYTES (4u + 4u + 8u + 4u + 512u + 64u)
+#define DIV_SIM_MAX_V9_EXTRA_BYTES \
+    ((uint64_t)ADA_MAX + 28u + (uint64_t)1048576u * 8u + \
+     1u + 8u + (uint64_t)DIV_SIM_THUMB_BYTES + \
+     8u + (uint64_t)DIV_SIM_DD1_FLAGS_BYTES + 4u + (uint64_t)DIV_OSI_RT_MAX_SERIAL_BYTES + \
+     8u + 4u + (uint64_t)DIV_STORY_MAX_ALIASES * DIV_SIM_ALIAS_REC_BYTES + \
+     8u + 4u + (uint64_t)DIV_STORY_MAX_PENDING_DIALOGS * DIV_SIM_PENDING_DLG_REC_BYTES)
 #define DIV_SIM_DD1_FLAGS_BYTES (32u * 8u)
 static void put32(uint8_t *p,uint32_t n){p[0]=(uint8_t)n;p[1]=(uint8_t)(n>>8);p[2]=(uint8_t)(n>>16);p[3]=(uint8_t)(n>>24);}
 static uint32_t get32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
 static void put64(uint8_t *p,uint64_t n){put32(p,(uint32_t)n);put32(p+4,(uint32_t)(n>>32));}
 static uint64_t get64(const uint8_t *p){return (uint64_t)get32(p)|((uint64_t)get32(p+4)<<32);}
+
+static bool ascii_ci_eq(const char *p, const char *q)
+{
+    while (*p && *q) {
+        unsigned char ca = (unsigned char)*p, cb = (unsigned char)*q;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+        ++p; ++q;
+    }
+    return *p == *q;
+}
+
+static bool pending_dialog_dup(const div_story_pending_dialog_t *a, const div_story_pending_dialog_t *b)
+{
+    bool a_unres = (a->world_instance_id == 0u && a->npc_index == DIV_STORY_PENDING_UNRESOLVED_NPC);
+    bool b_unres = (b->world_instance_id == 0u && b->npc_index == DIV_STORY_PENDING_UNRESOLVED_NPC);
+    if (a_unres != b_unres) return false;
+    if (a_unres) return ascii_ci_eq(a->npc_name, b->npc_name) && ascii_ci_eq(a->dialog_name, b->dialog_name);
+    return a->map_id == b->map_id &&
+        (a->world_instance_id == 0u ? a->entity_id : 0u) ==
+            (b->world_instance_id == 0u ? b->entity_id : 0u) &&
+        a->world_instance_id == b->world_instance_id &&
+        a->npc_index == b->npc_index && ascii_ci_eq(a->dialog_name, b->dialog_name);
+}
+
+static uint64_t hash_pending_dialog(const div_story_pending_dialog_t *d)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    bool unres = (d->world_instance_id == 0u && d->npc_index == DIV_STORY_PENDING_UNRESOLVED_NPC);
+    if (unres) {
+        h = (h ^ 0u) * UINT64_C(1099511628211);
+        for (const char *p = d->npc_name; *p; ++p) {
+            unsigned char c = (unsigned char)*p;
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+            h = (h ^ (uint64_t)c) * UINT64_C(1099511628211);
+        }
+        h = (h ^ 0u) * UINT64_C(1099511628211);
+    } else {
+        h = (h ^ 1u) * UINT64_C(1099511628211);
+        for (unsigned b = 0u; b < 4u; ++b)
+            h = (h ^ (((uint64_t)d->map_id >> (b * 8u)) & 0xFFu)) * UINT64_C(1099511628211);
+        uint32_t key_eid = (d->world_instance_id == 0u) ? d->entity_id : 0u;
+        for (unsigned b = 0u; b < 4u; ++b)
+            h = (h ^ (((uint64_t)key_eid >> (b * 8u)) & 0xFFu)) * UINT64_C(1099511628211);
+        for (unsigned b = 0u; b < 8u; ++b)
+            h = (h ^ ((d->world_instance_id >> (b * 8u)) & 0xFFu)) * UINT64_C(1099511628211);
+        for (unsigned b = 0u; b < 4u; ++b)
+            h = (h ^ (((uint64_t)d->npc_index >> (b * 8u)) & 0xFFu)) * UINT64_C(1099511628211);
+    }
+    for (const char *p = d->dialog_name; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        h = (h ^ (uint64_t)c) * UINT64_C(1099511628211);
+    }
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h *= UINT64_C(0x94d049bb133111eb);
+    h ^= h >> 31;
+    return h;
+}
+
+static div_status_t validate_pending_dialogs(const div_story_pending_dialog_t *items, uint32_t count)
+{
+    if (count == 0u) return DIV_OK;
+    if (!items) return DIV_ERR_INVALID;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const div_story_pending_dialog_t *d = &items[i];
+        if (!d->npc_name[0] || !memchr(d->npc_name, '\0', 512u) ||
+            !memchr(d->dialog_name, '\0', 64u)) return DIV_ERR_INVALID;
+        if (d->world_instance_id == 0u && d->npc_index == DIV_STORY_PENDING_UNRESOLVED_NPC &&
+            (d->map_id != 0u || d->entity_id != 0u)) return DIV_ERR_INVALID;
+    }
+    if (count == 1u) return DIV_OK;
+    size_t cap = 4u;
+    while (cap / 2u < (size_t)count) {
+        if (cap > SIZE_MAX / 2u) return DIV_ERR_BOUNDS;
+        cap *= 2u;
+    }
+    if (cap > SIZE_MAX / sizeof(uint32_t)) return DIV_ERR_BOUNDS;
+    uint32_t *slots = malloc(cap * sizeof(*slots));
+    if (!slots) return DIV_ERR_INTERNAL;
+    memset(slots, 0xFF, cap * sizeof(*slots));
+    size_t mask = cap - 1u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const div_story_pending_dialog_t *d = &items[i];
+        size_t s = (size_t)hash_pending_dialog(d) & mask;
+        while (slots[s] != UINT32_MAX) {
+            if (pending_dialog_dup(&items[slots[s]], d)) {
+                free(slots);
+                return DIV_ERR_INVALID;
+            }
+            s = (s + 1u) & mask;
+        }
+        slots[s] = i;
+    }
+    free(slots);
+    return DIV_OK;
+}
+
+static div_status_t canonicalize_dedup_pending_dialogs(const div_story_runtime_t *story,
+                                                        div_story_pending_dialog_t *items,
+                                                        uint32_t *io_count)
+{
+    if (!story || !items || !io_count || *io_count == 0u) return DIV_OK;
+    for (uint32_t i = 0u; i < *io_count; ++i) {
+        const char *canon = div_story_runtime_canonical_dialog_name(story, story->is_bd, items[i].dialog_name);
+        if (canon && canon != items[i].dialog_name) {
+            size_t len = strlen(canon);
+            if (len < sizeof(items[i].dialog_name)) memcpy(items[i].dialog_name, canon, len + 1u);
+        }
+    }
+    if (*io_count == 1u) return DIV_OK;
+    size_t cap = 4u;
+    while (cap / 2u < (size_t)*io_count) {
+        if (cap > SIZE_MAX / 2u) return DIV_ERR_BOUNDS;
+        cap *= 2u;
+    }
+    if (cap > SIZE_MAX / sizeof(uint32_t)) return DIV_ERR_BOUNDS;
+    uint32_t *slots = malloc(cap * sizeof(*slots));
+    if (!slots) return DIV_ERR_INTERNAL;
+    memset(slots, 0xFF, cap * sizeof(*slots));
+    size_t mask = cap - 1u;
+    uint32_t write_idx = 0u;
+    for (uint32_t i = 0u; i < *io_count; ++i) {
+        size_t s = (size_t)hash_pending_dialog(&items[i]) & mask;
+        while (slots[s] != UINT32_MAX && !pending_dialog_dup(&items[slots[s]], &items[i]))
+            s = (s + 1u) & mask;
+        if (slots[s] != UINT32_MAX) continue;
+        if (write_idx != i) items[write_idx] = items[i];
+        slots[s] = write_idx++;
+    }
+    free(slots);
+    *io_count = write_idx;
+    return DIV_OK;
+}
+
 div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const div_story_runtime_t *story,
                                                 const char *path, const uint8_t *thumb_rgb, size_t thumb_len)
 {
     if ((thumb_rgb && thumb_len != DIV_SIM_THUMB_BYTES) || (!thumb_rgb && thumb_len != 0u)) return DIV_ERR_INVALID;
     if (!s || !path || (story && story->quest_count > DIV_STORY_MAX_QUESTS)) return DIV_ERR_INVALID;
+    if (story) {
+        if (story->alias_count > DIV_STORY_MAX_ALIASES || (story->alias_count && !story->aliases)) return DIV_ERR_INVALID;
+        for (uint32_t i = 0u; i < story->alias_count; ++i) {
+            const div_story_alias_t *a = &story->aliases[i];
+            uint32_t a_eid = (a->world_instance_id == 0u) ? a->entity_id : 0u;
+            if (!a->osiris_name[0] || !memchr(a->osiris_name, '\0', 512u)) return DIV_ERR_INVALID;
+            for (uint32_t j = 0u; j < i; ++j) {
+                const div_story_alias_t *b = &story->aliases[j];
+                uint32_t b_eid = (b->world_instance_id == 0u) ? b->entity_id : 0u;
+                if (b->map_id == a->map_id &&
+                    b_eid == a_eid &&
+                    b->world_instance_id == a->world_instance_id &&
+                    b->npc_index == a->npc_index)
+                    return DIV_ERR_INVALID;
+            }
+        }
+        if (story->pending_dialog_count > DIV_STORY_MAX_PENDING_DIALOGS ||
+            (story->pending_dialog_count && !story->pending_dialogs)) return DIV_ERR_INVALID;
+        div_status_t pd_st = validate_pending_dialogs(story->pending_dialogs, story->pending_dialog_count);
+        if (pd_st != DIV_OK) return pd_st;
+    }
     if (!valid_v6_inventory(s)) return DIV_ERR_INVALID;
 #ifdef _WIN32
     char dir[MAX_PATH] = ".";
@@ -1356,7 +1525,15 @@ div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const 
                   osi_len > DIV_OSI_RT_MAX_SERIAL_BYTES)) { free(ada); return DIV_ERR_INTERNAL; }
     uint64_t thumb_extra = (story ? 1u : 0u) + (thumb_rgb ? 8u + (uint64_t)DIV_SIM_THUMB_BYTES : 0u);
     uint64_t osi_extra = story ? 8u + (uint64_t)DIV_SIM_DD1_FLAGS_BYTES + 4u + (uint64_t)osi_len : 0u;
-    uint64_t extra_size = 4u + (uint64_t)len + 24u + cleared_total * 8u + thumb_extra + osi_extra;
+    uint64_t alias_extra = story ? 8u + 4u + (uint64_t)story->alias_count * DIV_SIM_ALIAS_REC_BYTES : 0u;
+    uint64_t pending_extra = story ? 8u + 4u + (uint64_t)story->pending_dialog_count * DIV_SIM_PENDING_DLG_REC_BYTES : 0u;
+    uint64_t extra_size = 4u + (uint64_t)len + 24u + cleared_total * 8u;
+    const uint64_t extra_parts[] = {thumb_extra, osi_extra, alias_extra, pending_extra};
+    for (size_t i = 0u; i < sizeof(extra_parts) / sizeof(extra_parts[0]); ++i) {
+        if (extra_size > DIV_SIM_MAX_V9_EXTRA_BYTES ||
+            extra_parts[i] > DIV_SIM_MAX_V9_EXTRA_BYTES - extra_size) { free(ada); return DIV_ERR_BOUNDS; }
+        extra_size += extra_parts[i];
+    }
     if (extra_size > UINT32_MAX || extra_size > SIZE_MAX) { free(ada); return DIV_ERR_BOUNDS; }
     size_t extra_len = (size_t)extra_size;
     uint8_t *extra = malloc(extra_len ? extra_len : 1u);
@@ -1383,10 +1560,35 @@ div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const 
         if (div_osiris_rt_serialize(&story->osiris_rt, extra + offset, osi_len, &written) != DIV_OK || written != osi_len) {
             free(extra); return DIV_ERR_INTERNAL;
         }
+        offset += osi_len;
+        memcpy(extra + offset, DIV_SIM_ALIAS_MAGIC, 8u); offset += 8u;
+        put32(extra + offset, story->alias_count); offset += 4u;
+        for (uint32_t i = 0u; i < story->alias_count; ++i) {
+            const div_story_alias_t *a = &story->aliases[i];
+            put32(extra + offset, a->map_id); offset += 4u;
+            put32(extra + offset, a->world_instance_id == 0u ? a->entity_id : 0u); offset += 4u;
+            put64(extra + offset, a->world_instance_id); offset += 8u;
+            put32(extra + offset, a->npc_index); offset += 4u;
+            memset(extra + offset, 0, 512u);
+            memcpy(extra + offset, a->osiris_name, strlen(a->osiris_name)); offset += 512u;
+        }
+        memcpy(extra + offset, DIV_SIM_PENDING_DLG_MAGIC, 8u); offset += 8u;
+        put32(extra + offset, story->pending_dialog_count); offset += 4u;
+        for (uint32_t i = 0u; i < story->pending_dialog_count; ++i) {
+            const div_story_pending_dialog_t *d = &story->pending_dialogs[i];
+            put32(extra + offset, d->map_id); offset += 4u;
+            put32(extra + offset, d->entity_id); offset += 4u;
+            put64(extra + offset, d->world_instance_id); offset += 8u;
+            put32(extra + offset, d->npc_index); offset += 4u;
+            memset(extra + offset, 0, 512u);
+            memcpy(extra + offset, d->npc_name, strlen(d->npc_name)); offset += 512u;
+            memset(extra + offset, 0, 64u);
+            memcpy(extra + offset, d->dialog_name, strlen(d->dialog_name)); offset += 64u;
+        }
     }
     uint8_t header[52] = {0};
     memcpy(header, "DIVS1\0\0\0", 8);
-    put32(header + 8, story ? 8u : (thumb_rgb ? 7u : 6u));
+    put32(header + 8, story ? 9u : (thumb_rgb ? 7u : 6u));
     put32(header + 12, (uint32_t)sizeof p);
     put32(header + 16, (uint32_t)extra_len);
     div_sha256_ctx_t ctx;
@@ -1501,6 +1703,11 @@ static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *
 #endif
     uint64_t thumb_base = 0u;
     div_osiris_runtime_t *new_osi = NULL;
+    div_story_alias_t *new_aliases = NULL;
+    uint32_t new_alias_count = 0u;
+    div_story_pending_dialog_t *new_pending = NULL;
+    uint32_t new_pending_count = 0u;
+    uint32_t new_pending_cap = 0u;
     uint64_t new_dd1_flags[32] = {0};
     bool v8_has_thumb = false;
     uint8_t h[52];
@@ -1517,14 +1724,16 @@ static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *
     div_status_t status = DIV_ERR_INVALID;
     if (fread(h, 1, sizeof h, f) != sizeof h || memcmp(h, "DIVS1\0\0\0", 8)) goto done;
     uint32_t version = get32(h + 8);
-    if (version < 1u || version > 8u || get32(h + 12) != div_world_sim_payload_size(version) ||
+    if (version < 1u || version > 9u || get32(h + 12) != div_world_sim_payload_size(version) ||
         (version == 1u && get32(h + 16) > ADA_MAX) ||
         (version >= 2u && version <= 6u && (get32(h + 16) < 28u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
         (version == 7u && (get32(h + 16) < 28u + 8u + DIV_SIM_THUMB_BYTES ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u + 8u + DIV_SIM_THUMB_BYTES)) ||
         (version == 8u && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u ||
-         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u + 1u + 8u + DIV_SIM_THUMB_BYTES + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + DIV_OSI_RT_MAX_SERIAL_BYTES))) goto done;
+         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u + 1u + 8u + DIV_SIM_THUMB_BYTES + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + DIV_OSI_RT_MAX_SERIAL_BYTES)) ||
+        (version == 9u && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + 8u + 4u + 8u + 4u ||
+         (uint64_t)get32(h + 16) > DIV_SIM_MAX_V9_EXTRA_BYTES))) goto done;
     uint32_t extra_len = get32(h + 16);
     uint64_t body_len = (uint64_t)get32(h + 12) + (uint64_t)extra_len;
     if (file_size < 52u || body_len != file_size - 52u) goto done;
@@ -1783,7 +1992,7 @@ if (version >= 3u && version <= 5u) {
     for (uint32_t i = 0; i < p.sim.item_count && i < DIV_SIM_MAX_ITEMS; ++i)
         if (p.sim.items[i].charm_bonus > 20u) p.sim.items[i].charm_bonus = 20u;
 }
-if (version >= 6u && version <= 8u) {
+if (version >= 6u && version <= 9u) {
     if (!valid_v6_inventory(&p.sim)) goto done;
 }
     if (!isfinite(p.sim.day_phase) || p.sim.day_phase < 0.0f || p.sim.day_phase > 1.0f ||
@@ -1832,7 +2041,7 @@ if (version >= 6u && version <= 8u) {
         if ((version <= 6u && extra_len != base_extra) ||
             (version == 7u && (extra_len != base_extra + 8u + DIV_SIM_THUMB_BYTES ||
              memcmp(extra + base_extra, DIV_SIM_THUMB_MAGIC, 8u) != 0))) goto done;
-        if (version == 8u) {
+        if (version == 8u || version == 9u) {
             if (!story_ro || base_extra + 1u > extra_len) goto done;
             uint8_t ht = extra[base_extra];
             if (ht > 1u) goto done;
@@ -1849,12 +2058,71 @@ if (version >= 6u && version <= 8u) {
             cur += 8u;
             for (uint32_t i = 0u; i < 32u; ++i) { new_dd1_flags[i] = get64(extra + cur); cur += 8u; }
             uint32_t osi_len = get32(extra + cur); cur += 4u;
-            if (osi_len > DIV_OSI_RT_MAX_SERIAL_BYTES || extra_len - cur != osi_len) goto done;
+            if (osi_len > DIV_OSI_RT_MAX_SERIAL_BYTES || extra_len - cur < osi_len ||
+                (version == 8u && extra_len - cur != osi_len)) goto done;
             if (!probe_only) {
                 new_osi = calloc(1u, sizeof(*new_osi));
                 if (!new_osi) { status = DIV_ERR_INTERNAL; goto done; }
             }
             if (div_osiris_rt_deserialize(probe_only ? NULL : new_osi, extra + cur, osi_len) != DIV_OK) goto done;
+            if (version == 9u) {
+                cur += osi_len;
+                if (extra_len - cur < 12u || memcmp(extra + cur, DIV_SIM_ALIAS_MAGIC, 8u) != 0) goto done;
+                uint32_t ac = get32(extra + cur + 8u); cur += 12u;
+                if (ac > DIV_STORY_MAX_ALIASES || extra_len - cur < (uint64_t)ac * DIV_SIM_ALIAS_REC_BYTES) goto done;
+                if (ac) {
+                    new_aliases = calloc(ac, sizeof *new_aliases);
+                    if (!new_aliases) { status = DIV_ERR_INTERNAL; goto done; }
+                }
+                new_alias_count = ac;
+                for (uint32_t i = 0u; i < ac; ++i) {
+                    div_story_alias_t *a = &new_aliases[i];
+                    a->map_id = get32(extra + cur); cur += 4u;
+                    a->entity_id = get32(extra + cur); cur += 4u;
+                    a->world_instance_id = get64(extra + cur); cur += 8u;
+                    a->npc_index = get32(extra + cur); cur += 4u;
+                    if (a->world_instance_id != 0u) a->entity_id = 0u;
+                    const uint8_t *oname = extra + cur; cur += 512u;
+                    if (!oname[0] || !memchr(oname, '\0', 512u)) goto done;
+                    memcpy(a->osiris_name, oname, 512u);
+                    for (uint32_t j = 0u; j < i; ++j) {
+                        if (a->map_id == new_aliases[j].map_id &&
+                            a->entity_id == new_aliases[j].entity_id &&
+                            a->world_instance_id == new_aliases[j].world_instance_id &&
+                            a->npc_index == new_aliases[j].npc_index) goto done;
+                    }
+                }
+                if (extra_len - cur < 12u || memcmp(extra + cur, DIV_SIM_PENDING_DLG_MAGIC, 8u) != 0) goto done;
+                uint32_t pc = get32(extra + cur + 8u); cur += 12u;
+                if (pc > DIV_STORY_MAX_PENDING_DIALOGS ||
+                    pc > (extra_len - cur) / DIV_SIM_PENDING_DLG_REC_BYTES ||
+                    extra_len - cur != (uint64_t)pc * DIV_SIM_PENDING_DLG_REC_BYTES) goto done;
+                if (pc) {
+                    new_pending = calloc(pc, sizeof *new_pending);
+                    if (!new_pending) { status = DIV_ERR_INTERNAL; goto done; }
+                    new_pending_cap = pc;
+                }
+                new_pending_count = pc;
+                for (uint32_t i = 0u; i < pc; ++i) {
+                    div_story_pending_dialog_t *d = &new_pending[i];
+                    d->map_id = get32(extra + cur); cur += 4u;
+                    d->entity_id = get32(extra + cur); cur += 4u;
+                    d->world_instance_id = get64(extra + cur); cur += 8u;
+                    d->npc_index = get32(extra + cur); cur += 4u;
+                    const uint8_t *npc_name = extra + cur; cur += 512u;
+                    const uint8_t *dialog_name = extra + cur; cur += 64u;
+                    if (!npc_name[0] || !memchr(npc_name, '\0', 512u) ||
+                        !memchr(dialog_name, '\0', 64u)) goto done;
+                    memcpy(d->npc_name, npc_name, 512u);
+                    memcpy(d->dialog_name, dialog_name, 64u);
+                }
+                div_status_t pd_st = validate_pending_dialogs(new_pending, pc);
+                if (pd_st != DIV_OK) { status = pd_st; goto done; }
+                if (!probe_only && story_mut && new_pending_count > 0u) {
+                    pd_st = canonicalize_dedup_pending_dialogs(story_mut, new_pending, &new_pending_count);
+                    if (pd_st != DIV_OK) { status = pd_st; goto done; }
+                }
+            }
         }
     for (uint32_t m=0; m<6u; ++m) {
         if (!probe_only && counts[m]) {
@@ -1945,7 +2213,7 @@ if (version >= 6u && version <= 8u) {
     if (probe_only) {
         if (len && div_ada_validate_snapshot(ada_ptr, len) != DIV_OK) goto done;
         status = DIV_OK;
-        if (version == 7u || (version == 8u && v8_has_thumb)) {
+        if (version == 7u || ((version == 8u || version == 9u) && v8_has_thumb)) {
             if (out_thumb_rgb) memcpy(out_thumb_rgb, extra + thumb_base + 8u, DIV_SIM_THUMB_BYTES);
             if (out_has_thumb) *out_has_thumb = true;
         }
@@ -1956,12 +2224,29 @@ if (version >= 6u && version <= 8u) {
     *s = p.sim;
     for (uint32_t m=0; m<6u; ++m) { s->cleared_instances[m]=new_cleared[m]; s->cleared_instance_cap[m]=counts[m]; new_cleared[m]=NULL; }
     if (story_mut) {
-        if (version == 8u) {
+        if (version == 8u || version == 9u) {
             story_mut->osiris_rt = *new_osi;
             memcpy(story_mut->dd1_flags, new_dd1_flags, sizeof(story_mut->dd1_flags));
         } else {
             div_osiris_rt_init(&story_mut->osiris_rt);
             memset(story_mut->dd1_flags, 0, sizeof(story_mut->dd1_flags));
+        }
+        if (version == 9u) {
+            free(story_mut->aliases);
+            story_mut->aliases = new_aliases;
+            story_mut->alias_count = new_alias_count;
+            story_mut->alias_cap = new_alias_count;
+            new_aliases = NULL;
+            new_alias_count = 0u;
+            free(story_mut->pending_dialogs);
+            story_mut->pending_dialogs = new_pending;
+            story_mut->pending_dialog_count = new_pending_count;
+            story_mut->pending_dialog_cap = new_pending_cap;
+            ++story_mut->pending_dialog_gen;
+            new_pending = NULL;
+        } else {
+            div_story_runtime_clear_aliases(story_mut);
+            div_story_runtime_clear_pending_dialogs(story_mut);
         }
         story_mut->osiris_rules_executed = p.osiris_rules_executed;
         story_mut->osiris_goals_completed = 0;
@@ -1985,6 +2270,8 @@ done:
     if (probe_only && status == DIV_OK && out_sha256 != NULL) memcpy(out_sha256, hash.bytes, 32u);
     for (uint32_t m=0; m<6u; ++m) free(new_cleared[m]);
     free(new_osi);
+    free(new_aliases);
+    free(new_pending);
     free(extra);
     fclose(f);
     return status;

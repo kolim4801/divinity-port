@@ -69,7 +69,15 @@ typedef struct {
     int book_cached_limit;
     uint32_t book_total_lines, book_cached_scroll;
     size_t book_scroll_offset;
-    char active_dialog_npc_name[64];
+    char active_dialog_npc_name[512];
+    char active_dialog_name[64];
+    char active_dialog_request_name[64];
+    char active_dialog_speaker[64];
+    bool active_dialog_open;
+    uint32_t active_dialog_entity_id;
+    uint32_t active_dialog_map_id;
+    uint64_t active_dialog_world_instance_id;
+    uint32_t active_dialog_npc_index;
     char dlg_history[6][128];
     uint32_t dlg_history_count;
     bool paused, hd2d, screenshot;
@@ -693,12 +701,25 @@ static void open_modal(play_t *p, uint32_t id)
         if (id == 6u) p->book_scroll = 0u;
     }
 }
-static void close_modal(play_t *p)
+static void fire_dialog_ended(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story,
+                              const char *speaker, uint32_t npc);
+static void close_modal(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story)
 {
     uint32_t id;
-    if (div_ui_window_handle_esc(&p->windows, true, &id))
+    if (div_ui_window_handle_esc(&p->windows, true, &id)) {
+        bool was_dialog = (p->modal == 5 && p->active_dialog_open);
+        char speaker[64];
+        snprintf(speaker, sizeof(speaker), "%s", p->active_dialog_speaker);
+        uint32_t nidx = p->active_dialog_npc_index;
+        if (p->modal == 5) {
+            p->active_dialog_open = false;
+            p->active_dialog_name[0] = '\0';
+            p->active_dialog_request_name[0] = '\0';
+            p->active_dialog_speaker[0] = '\0';
+        }
         p->modal = p->windows.depth ? p->windows.ids[p->windows.depth-1] : 0;
-    else p->platform.should_quit = true;
+        if (was_dialog && speaker[0]) fire_dialog_ended(p, sim, story, speaker, nidx);
+    } else p->platform.should_quit = true;
 }
 static void set_toast(play_t *p, const char *msg);
 static void action(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story, div_border_action_t a)
@@ -708,7 +729,7 @@ static void action(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story, 
     case DIV_BORDER_ACT_TOGGLE_PAUSE: sim->paused = !sim->paused; p->paused = sim->paused; break;
     case DIV_BORDER_ACT_TOGGLE_HD2D: p->hd2d = !p->hd2d; break;
     case DIV_BORDER_ACT_OPEN_INVENTORY:
-        while (p->modal) close_modal(p);
+        while (p->modal) close_modal(p, sim, story);
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_INVENTORY);
         ++p->opened;
         break;
@@ -739,7 +760,7 @@ static void action(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story, 
     case DIV_BORDER_ACT_TOGGLE_MUTE: div_live_audio_set_muted(&p->audio, !p->audio.muted); break;
     case DIV_BORDER_ACT_CYCLE_BORDERS: p->border=(p->border+1)%4; (void)resize_play(p,p->layout.win_w,p->layout.win_h); break;
     case DIV_BORDER_ACT_CYCLE_ASPECT: p->aspect=(p->aspect+1)%2; (void)resize_play(p,p->layout.win_w,p->layout.win_h); break;
-    case DIV_BORDER_ACT_ESC_CLOSE: close_modal(p); break;
+    case DIV_BORDER_ACT_ESC_CLOSE: close_modal(p, sim, story); break;
     default: break;
     }
     p->sb.paused=p->paused; p->sb.hd2d_active=p->hd2d; p->sb.muted=p->audio.muted;
@@ -932,15 +953,133 @@ static bool play_ci_eq(const char *a, const char *b)
     return *a == *b;
 }
 
+static bool dialog_override_resolves(const div_story_runtime_t *story, bool bd, const char *npc_name)
+{
+    if (!story || !npc_name || !npc_name[0]) return false;
+    const char *dlg = div_osiris_rt_get_default_dialog(&story->osiris_rt, npc_name);
+    return dlg && dlg[0] && div_story_runtime_dialog_exists(story, bd, dlg);
+}
+
+static bool play_ci_boundary_match(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || !needle[0]) return false;
+    for (const char *p = haystack; *p; ++p) {
+        if (p != haystack && isalnum((unsigned char)p[-1])) continue;
+        const char *a = p, *b = needle;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
+        if (!*b && (!*a || !isalnum((unsigned char)*a))) return true;
+    }
+    return false;
+}
+
+static const char *story_entity_osiris_name(const play_t *p, const div_sim_entity_t *e)
+{
+    if (!p || !e) return NULL;
+    if ((e->world_instance_id >> 32) == UINT64_C(0x52455400)) {
+        uint32_t idx = (uint32_t)(e->world_instance_id & 0xFFFFFFFFu);
+        return (p->retail_pop.agents && idx < p->retail_pop.agent_count && p->retail_pop.agents[idx].unique_name[0])
+            ? p->retail_pop.agents[idx].unique_name : NULL;
+    }
+    if (e->world_instance_id != 0u)
+        return div_retail_world_pop_find_osiris_name(&p->retail_pop, (uint32_t)(e->world_instance_id & 0xFFFFFFFFu));
+    return NULL;
+}
+
+static void resolve_npc_dialog_name(const play_t *p, const div_world_sim_t *sim,
+                                    const div_story_runtime_t *story, bool bd,
+                                    const div_sim_entity_t *e, char *out, size_t cap)
+{
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!e) return;
+    const char *oname = story_entity_osiris_name(p, e);
+    if (!oname || !oname[0]) {
+        const char *alias = div_story_runtime_find_alias(story, sim->current_map_or_act,
+                                                         e->id, e->world_instance_id, e->npc_index);
+        if (alias && alias[0]) oname = alias;
+    }
+    const char *name = e->name;
+    if (dialog_override_resolves(story, bd, oname))
+        name = oname;
+    else if (dialog_override_resolves(story, bd, e->name))
+        name = e->name;
+    else if (oname && oname[0]) {
+        const div_osiris_npc_dialog_bind_t *bind = div_story_runtime_find_npc_dialog(story, oname);
+        if (bind) {
+            const char *alias_dyn = bind->npc_name[0] ? div_osiris_rt_get_default_dialog(&story->osiris_rt, bind->npc_name) : NULL;
+            if ((alias_dyn && alias_dyn[0] && div_story_runtime_dialog_exists(story, bd, alias_dyn)) ||
+                (bind->dialog_name[0] && div_story_runtime_dialog_exists(story, bd, bind->dialog_name)) ||
+                (!bd && bind->dialog_name[0] && div_story_runtime_dialog_defined(story, false, bind->dialog_name)))
+                name = oname;
+        }
+    }
+    snprintf(out, cap, "%s", name);
+}
+
+static bool is_qualified_osiris_id(const char *s) { return s && strchr(s, '_') != NULL; }
+
+static const char *ctx_entity_osiris_name(const story_cb_ctx_t *ctx, const div_sim_entity_t *e)
+{
+    const char *name = story_entity_osiris_name(ctx->p, e);
+    if ((!name || !name[0]) && e && (e->kind == DIV_ENT_NPC || e->kind == DIV_ENT_ENEMY) && ctx->story && ctx->sim)
+        name = div_story_runtime_find_alias(ctx->story, ctx->sim->current_map_or_act,
+                                            e->id, e->world_instance_id, e->npc_index);
+    return name;
+}
+
+static uint32_t match_story_entities(const story_cb_ctx_t *ctx, const char *target_name,
+                                     uint32_t kind_mask, const char *generic_skip, size_t min_boundary_len,
+                                     bool reject_conflicting_osiris, uint32_t *out_indices, uint32_t max_out)
+{
+    if (!ctx || !ctx->sim || !target_name || !target_name[0] || !out_indices || max_out == 0u) return 0u;
+    uint32_t count = 0u, exact_count = 0u, exact_idx = 0u, unique_count = 0u, unique_idx = 0u;
+    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+        const div_sim_entity_t *e = &ctx->sim->entities[i];
+        if (e->kind >= 32u || !((1u << e->kind) & kind_mask)) continue;
+        const char *name = ctx_entity_osiris_name(ctx, e);
+        if (name && play_ci_eq(target_name, name)) {
+            if (count < max_out) out_indices[count] = i;
+            ++count;
+        }
+    }
+    if (count > 0u) return count;
+    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+        const div_sim_entity_t *e = &ctx->sim->entities[i];
+        if (e->kind >= 32u || !((1u << e->kind) & kind_mask)) continue;
+        if (e->name[0] && play_ci_eq(target_name, e->name)) {
+            if (reject_conflicting_osiris && is_qualified_osiris_id(target_name)) {
+                const char *on = ctx_entity_osiris_name(ctx, e);
+                if (on && on[0]) continue;
+            }
+            ++exact_count; exact_idx = i;
+        }
+    }
+    if (exact_count == 1u) { out_indices[0] = exact_idx; return 1u; }
+    if (exact_count > 1u) return 0u;
+    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+        const div_sim_entity_t *e = &ctx->sim->entities[i];
+        if (e->kind >= 32u || !((1u << e->kind) & kind_mask)) continue;
+        if (reject_conflicting_osiris) {
+            const char *oname = ctx_entity_osiris_name(ctx, e);
+            if (oname && oname[0]) continue;
+        }
+        if (strlen(e->name) < min_boundary_len || (generic_skip && play_ci_eq(e->name, generic_skip))) continue;
+        if (play_ci_boundary_match(target_name, e->name)) { ++unique_count; unique_idx = i; }
+    }
+    if (unique_count == 1u) { out_indices[0] = unique_idx; return 1u; }
+    return 0u;
+}
+
+
 static void cb_story_set_hp(void *user, const char *npc_name, int32_t hp)
 {
     story_cb_ctx_t *ctx = user;
     if (!ctx || !npc_name || hp <= 0) return;
-    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[i];
-        if (e->name[0] && strstr(npc_name, e->name) != NULL) {
-            e->max_hp = hp; e->hp = hp;
-        }
+    uint32_t matched[DIV_SIM_MAX_ENTITIES];
+    uint32_t n = match_story_entities(ctx, npc_name, (1u << DIV_ENT_NPC) | (1u << DIV_ENT_ENEMY), "NPC", 3u, true, matched, DIV_SIM_MAX_ENTITIES);
+    for (uint32_t i = 0; i < n; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[matched[i]];
+        e->max_hp = hp; e->hp = hp;
     }
     ++ctx->callbacks_fired;
 }
@@ -951,10 +1090,9 @@ static void cb_story_set_trader(void *user, const char *npc_name, const char *ta
     story_cb_ctx_t *ctx = user;
     (void)table_name; (void)buy_pct; (void)sell_pct; (void)gold;
     if (!ctx || !npc_name) return;
-    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[i];
-        if (e->name[0] && strstr(npc_name, e->name) != NULL) e->is_merchant = true;
-    }
+    uint32_t matched[DIV_SIM_MAX_ENTITIES];
+    uint32_t n = match_story_entities(ctx, npc_name, (1u << DIV_ENT_NPC) | (1u << DIV_ENT_ENEMY), "NPC", 3u, true, matched, DIV_SIM_MAX_ENTITIES);
+    for (uint32_t i = 0; i < n; ++i) ctx->sim->entities[matched[i]].is_merchant = true;
     ++ctx->callbacks_fired;
 }
 
@@ -963,13 +1101,46 @@ static void cb_story_quest_update(void *user, const char *quest_name, int32_t st
     story_cb_ctx_t *ctx = user;
     if (!ctx || !quest_name || !quest_name[0]) return;
     uint8_t st = status >= 2 ? DIV_QUEST_COMPLETED : (status == 1 ? DIV_QUEST_ACTIVE : DIV_QUEST_INACTIVE);
-    for (uint32_t i = 0; i < ctx->story->quest_count; ++i) {
-        if (ctx->story->quests[i].title[0] && strstr(quest_name, ctx->story->quests[i].title) != NULL)
-            ctx->story->quests[i].state = st;
-    }
+    uint32_t exact_count = 0u, matched_id = 0u;
     for (uint32_t i = 0; i < ctx->story->all_quest_count; ++i) {
-        if (ctx->story->all_quests[i].title[0] && strstr(quest_name, ctx->story->all_quests[i].title) != NULL)
-            ctx->story->all_quests[i].state = st;
+        if (!play_ci_eq(quest_name, ctx->story->all_quests[i].title)) continue;
+        uint32_t id = ctx->story->all_quests[i].id;
+        if (exact_count == 0u) { matched_id = id; exact_count = 1u; }
+        else if (matched_id != id) { exact_count = 2u; }
+    }
+    for (uint32_t i = 0; i < ctx->story->quest_count; ++i) {
+        if (!play_ci_eq(quest_name, ctx->story->quests[i].title)) continue;
+        uint32_t id = ctx->story->quests[i].id;
+        if (exact_count == 0u) { matched_id = id; exact_count = 1u; }
+        else if (matched_id != id) { exact_count = 2u; }
+    }
+    if (exact_count == 1u) {
+        for (uint32_t i = 0; i < ctx->story->all_quest_count; ++i)
+            if (ctx->story->all_quests[i].id == matched_id) ctx->story->all_quests[i].state = st;
+        for (uint32_t i = 0; i < ctx->story->quest_count; ++i)
+            if (ctx->story->quests[i].id == matched_id) ctx->story->quests[i].state = st;
+    } else if (exact_count == 0u) {
+        uint32_t unique_count = 0u, matched_id = 0u;
+        for (uint32_t i = 0; i < ctx->story->all_quest_count; ++i) {
+            if (strlen(ctx->story->all_quests[i].title) < 3u ||
+                !play_ci_boundary_match(quest_name, ctx->story->all_quests[i].title)) continue;
+            uint32_t id = ctx->story->all_quests[i].id;
+            if (unique_count == 0u) { matched_id = id; unique_count = 1u; }
+            else if (matched_id != id) { unique_count = 2u; }
+        }
+        for (uint32_t i = 0; i < ctx->story->quest_count; ++i) {
+            if (strlen(ctx->story->quests[i].title) < 3u ||
+                !play_ci_boundary_match(quest_name, ctx->story->quests[i].title)) continue;
+            uint32_t id = ctx->story->quests[i].id;
+            if (unique_count == 0u) { matched_id = id; unique_count = 1u; }
+            else if (matched_id != id) { unique_count = 2u; }
+        }
+        if (unique_count == 1u) {
+            for (uint32_t i = 0; i < ctx->story->all_quest_count; ++i)
+                if (ctx->story->all_quests[i].id == matched_id) ctx->story->all_quests[i].state = st;
+            for (uint32_t i = 0; i < ctx->story->quest_count; ++i)
+                if (ctx->story->quests[i].id == matched_id) ctx->story->quests[i].state = st;
+        }
     }
     ++ctx->callbacks_fired;
 }
@@ -982,11 +1153,169 @@ static void cb_story_add_xp(void *user, int32_t xp)
     ++ctx->callbacks_fired;
 }
 
-static void cb_story_start_dialog(void *user, const char *npc_name, const char *dlg_name)
+static bool same_pending_entity(uint32_t a_map, uint32_t a_eid, uint64_t a_wid, uint32_t a_nidx,
+                                uint32_t b_map, uint32_t b_eid, uint64_t b_wid, uint32_t b_nidx)
+{
+    return a_map == b_map &&
+           (a_wid == 0u ? a_eid : 0u) == (b_wid == 0u ? b_eid : 0u) &&
+           a_wid == b_wid && a_nidx == b_nidx;
+}
+
+static bool is_active_dialog_match(const play_t *p, const div_story_runtime_t *story, bool is_bd,
+                                   uint32_t map_id, uint32_t eid, uint64_t wid,
+                                   uint32_t nidx, const char *dlg_name)
+{
+    return p && p->active_dialog_open && dlg_name && dlg_name[0] &&
+           p->active_dialog_request_name[0] &&
+           play_ci_eq(div_story_runtime_canonical_dialog_name(story, is_bd, p->active_dialog_request_name),
+                      div_story_runtime_canonical_dialog_name(story, is_bd, dlg_name)) &&
+           same_pending_entity(p->active_dialog_map_id, p->active_dialog_entity_id,
+                               p->active_dialog_world_instance_id, p->active_dialog_npc_index,
+                               map_id, eid, wid, nidx);
+}
+
+static bool resolve_story_dialog_target(const story_cb_ctx_t *ctx,
+                                        const char *npc_name,
+                                        uint32_t *out_eid, uint64_t *out_wid, uint32_t *out_nidx,
+                                        uint32_t *out_live_idx, const char **out_disp,
+                                        bool *out_dead_or_hostile)
+{
+    if (out_dead_or_hostile) *out_dead_or_hostile = false;
+    if (!ctx || !ctx->sim || !ctx->p || !npc_name || !npc_name[0]) return false;
+    for (uint32_t pass = 0u; pass < 3u; ++pass) {
+        uint32_t total_matches = 0u;
+        uint32_t live_matches = 0u;
+        for (uint32_t i = 0u; i < ctx->sim->entity_count; ++i) {
+            const div_sim_entity_t *e = &ctx->sim->entities[i];
+            if (pass > 0u && e->kind != DIV_ENT_NPC && e->kind != DIV_ENT_ENEMY) continue;
+            const char *oname = ctx_entity_osiris_name(ctx, e);
+            bool match = pass == 0u ? (oname && play_ci_eq(npc_name, oname)) :
+                pass == 1u ? (e->name[0] && play_ci_eq(npc_name, e->name) &&
+                              !(is_qualified_osiris_id(npc_name) && oname && oname[0])) :
+                ((!oname || !oname[0]) && strlen(e->name) >= 3u && !play_ci_eq(e->name, "NPC") &&
+                 play_ci_boundary_match(npc_name, e->name));
+            if (!match) continue;
+            ++total_matches;
+            if (e->kind == DIV_ENT_NPC && e->alive) {
+                ++live_matches;
+                *out_eid = e->id; *out_wid = e->world_instance_id; *out_nidx = e->npc_index;
+                *out_live_idx = i; *out_disp = e->name;
+            }
+        }
+        if (total_matches > 0u) {
+            if (live_matches == 0u && out_dead_or_hostile) *out_dead_or_hostile = true;
+            return total_matches == 1u && live_matches == 1u;
+        }
+        if (pass == 0u) {
+            for (uint32_t i = 0u; i < ctx->p->retail_pop.agent_count; ++i) {
+                const div_retail_agent_t *ag = &ctx->p->retail_pop.agents[i];
+                if (ag->unique_name[0] && play_ci_eq(npc_name, ag->unique_name)) {
+                    uint32_t cur_map = ctx->sim->current_map_or_act;
+                    uint64_t inst_id = (UINT64_C(0x52455400) << 32) | (uint64_t)i;
+                    bool cleared = false;
+                    if (cur_map < 6u) {
+                        for (uint32_t j = 0u; j < ctx->sim->cleared_instance_count[cur_map]; ++j) {
+                            if (ctx->sim->cleared_instances[cur_map][j] == inst_id) {
+                                cleared = true;
+                                break;
+                            }
+                        }
+                    }
+                    if ((ag->is_hostile || cleared) && out_dead_or_hostile) *out_dead_or_hostile = true;
+                    return false;
+                }
+            }
+            if (ctx->story) {
+                for (uint32_t i = 0u; i < ctx->story->alias_count; ++i) {
+                    if (play_ci_eq(npc_name, ctx->story->aliases[i].osiris_name))
+                        return false;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static void sync_default_dialog_alias(story_cb_ctx_t *ctx, const char *npc_name)
+{
+    uint32_t eid, nidx, live_idx;
+    uint64_t wid;
+    const char *disp;
+    if (resolve_story_dialog_target(ctx, npc_name, &eid, &wid, &nidx, &live_idx, &disp, NULL)) {
+        const char *on = live_idx < ctx->sim->entity_count ? ctx_entity_osiris_name(ctx, &ctx->sim->entities[live_idx]) : NULL;
+        if ((!on || !on[0]) && (!disp || !disp[0] || !play_ci_eq(npc_name, disp))) {
+            if (!div_story_runtime_set_alias(ctx->story, ctx->sim->current_map_or_act, eid, wid, nidx, npc_name))
+                fprintf(stderr, "story alias storage failed for %s\n", npc_name);
+        }
+    }
+}
+
+static void cb_story_set_default_dialog(void *user, const char *npc_name, const char *dlg_name)
 {
     story_cb_ctx_t *ctx = user;
     if (!ctx || !npc_name || !npc_name[0] || !dlg_name || !dlg_name[0]) return;
-    div_osiris_rt_set_default_dialog(&ctx->story->osiris_rt, npc_name, dlg_name);
+    if (strlen(dlg_name) >= sizeof(((div_story_pending_dialog_t *)0)->dialog_name)) return;
+    if (ctx->story && ctx->sim && (ctx->story->has_dd1_dialogs || ctx->story->all_bd_dialog_count > 0u) &&
+        !div_story_runtime_dialog_defined(ctx->story, ctx->sim->is_bd, dlg_name))
+        return;
+    if (!div_osiris_rt_set_default_dialog(&ctx->story->osiris_rt, npc_name, dlg_name)) {
+        fprintf(stderr, "osiris rt: failed to set default dialog for %s\n", npc_name);
+        return;
+    }
+    sync_default_dialog_alias(ctx, npc_name);
+    ++ctx->callbacks_fired;
+}
+
+static bool cb_story_resolve_dialog_target(void *user, const char *npc_name, const char *dlg_name,
+                                           uint32_t *out_map_id, uint32_t *out_entity_id, uint64_t *out_world_instance_id,
+                                           uint32_t *out_npc_index, bool *out_active, bool *out_needs_alias)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !npc_name || !npc_name[0] || !dlg_name || !dlg_name[0]) return false;
+    if (strlen(npc_name) >= sizeof(((div_story_pending_dialog_t *)0)->npc_name) ||
+        strlen(dlg_name) >= sizeof(((div_story_pending_dialog_t *)0)->dialog_name)) return false;
+    if (ctx->story && ctx->sim && (ctx->story->has_dd1_dialogs || ctx->story->all_bd_dialog_count > 0u) &&
+        !div_story_runtime_dialog_defined(ctx->story, ctx->sim->is_bd, dlg_name))
+        return false;
+    uint32_t eid = 0u, nidx = 0u, live_idx = UINT32_MAX;
+    uint64_t wid = 0u;
+    const char *disp = NULL;
+    bool dead_or_hostile = false;
+    if (!resolve_story_dialog_target(ctx, npc_name, &eid, &wid, &nidx, &live_idx, &disp, &dead_or_hostile)) {
+        if (dead_or_hostile) {
+            if (out_active) *out_active = true;
+            if (out_needs_alias) *out_needs_alias = false;
+            return true;
+        }
+        return false;
+    }
+    if (out_map_id) *out_map_id = ctx->sim->current_map_or_act;
+    if (out_entity_id) *out_entity_id = eid;
+    if (out_world_instance_id) *out_world_instance_id = wid;
+    if (out_npc_index) *out_npc_index = nidx;
+    if (out_active) *out_active = is_active_dialog_match(ctx->p, ctx->story,
+                                                        ctx->sim ? ctx->sim->is_bd : false,
+                                                        ctx->sim->current_map_or_act, eid, wid, nidx, dlg_name);
+    if (out_needs_alias) {
+        const char *on = live_idx < ctx->sim->entity_count ? ctx_entity_osiris_name(ctx, &ctx->sim->entities[live_idx]) : NULL;
+        *out_needs_alias = ((!on || !on[0]) && (!disp || !disp[0] || !play_ci_eq(npc_name, disp)));
+    }
+    return true;
+}
+
+static void cb_story_start_dialog(void *user, const char *npc_name, const char *dlg_name)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !ctx->story || !ctx->sim || !npc_name || !npc_name[0] || !dlg_name || !dlg_name[0]) return;
+    if (strlen(npc_name) >= sizeof(((div_story_pending_dialog_t *)0)->npc_name) ||
+        strlen(dlg_name) >= sizeof(((div_story_pending_dialog_t *)0)->dialog_name)) return;
+    if ((ctx->story->has_dd1_dialogs || ctx->story->all_bd_dialog_count > 0u) &&
+        !div_story_runtime_dialog_defined(ctx->story, ctx->sim->is_bd, dlg_name))
+        return;
+    if (!div_osiris_rt_set_default_dialog(&ctx->story->osiris_rt, npc_name, dlg_name)) {
+        fprintf(stderr, "osiris rt: failed to set default dialog for %s\n", npc_name);
+        return;
+    }
     ++ctx->callbacks_fired;
 }
 
@@ -994,7 +1323,10 @@ static void cb_story_set_flag(void *user, const char *flag_name, int32_t val)
 {
     story_cb_ctx_t *ctx = user;
     if (!ctx || !flag_name || !flag_name[0]) return;
-    div_osiris_rt_set_flag(&ctx->story->osiris_rt, flag_name, val);
+    if (!div_osiris_rt_set_flag(&ctx->story->osiris_rt, flag_name, val)) {
+        fprintf(stderr, "osiris rt: failed to set flag %s\n", flag_name);
+        return;
+    }
     ++ctx->callbacks_fired;
 }
 
@@ -1002,9 +1334,11 @@ static void cb_story_resurrect(void *user, const char *npc_name)
 {
     story_cb_ctx_t *ctx = user;
     if (!ctx || !npc_name || !npc_name[0]) return;
-    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[i];
-        if (e->name[0] && strstr(npc_name, e->name) != NULL && !e->alive) {
+    uint32_t matched[DIV_SIM_MAX_ENTITIES];
+    uint32_t n = match_story_entities(ctx, npc_name, (1u << DIV_ENT_NPC) | (1u << DIV_ENT_ENEMY), "NPC", 3u, true, matched, DIV_SIM_MAX_ENTITIES);
+    for (uint32_t i = 0; i < n; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[matched[i]];
+        if (!e->alive) {
             e->alive = true;
             e->hp = e->max_hp > 0 ? e->max_hp : 50;
         }
@@ -1016,63 +1350,12 @@ static void cb_story_open_door(void *user, const char *obj_name)
 {
     story_cb_ctx_t *ctx = user;
     if (!ctx || !obj_name || !obj_name[0]) return;
-    bool matched = false;
-    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[i];
-        if (e->kind != DIV_ENT_DOOR) continue;
-        const char *oname = (ctx->p && e->world_instance_id != 0u)
-            ? div_retail_world_pop_find_osiris_name(&ctx->p->retail_pop, (uint32_t)(e->world_instance_id & 0xFFFFFFFFu))
-            : NULL;
-        if (oname && oname[0] && play_ci_eq(obj_name, oname)) {
-            e->open = true;
-            e->lock_level = 0u;
-            matched = true;
-        }
-    }
-    uint32_t exact_count = 0u;
-    div_sim_entity_t *exact_door = NULL;
-    if (!matched) {
-        for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
-            div_sim_entity_t *e = &ctx->sim->entities[i];
-            if (e->kind != DIV_ENT_DOOR) continue;
-            if (!e->name[0]) continue;
-            if (play_ci_eq(obj_name, e->name)) {
-                ++exact_count;
-                exact_door = e;
-            }
-        }
-        if (exact_count == 1u) {
-            exact_door->open = true;
-            exact_door->lock_level = 0u;
-            matched = true;
-        }
-    }
-    if (!matched && exact_count == 0u) {
-        uint32_t unique_count = 0u;
-        div_sim_entity_t *unique_door = NULL;
-        for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
-            div_sim_entity_t *e = &ctx->sim->entities[i];
-            if (e->kind != DIV_ENT_DOOR) continue;
-            if (!e->name[0] || play_ci_eq(e->name, "Door")) continue;
-            for (const char *p = obj_name; *p; ++p) {
-                if (p != obj_name && isalnum((unsigned char)p[-1])) continue;
-                const char *a = p;
-                const char *b = e->name;
-                while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-                    ++a;
-                    ++b;
-                }
-                if (!*b && (!*a || !isalnum((unsigned char)*a))) {
-                    ++unique_count;
-                    unique_door = e;
-                    break;
-                }
-            }
-        }
-        if (unique_count == 1u) {
-            unique_door->open = true;
-            unique_door->lock_level = 0u;
-        }
+    uint32_t matched[DIV_SIM_MAX_ENTITIES];
+    uint32_t n = match_story_entities(ctx, obj_name, 1u << DIV_ENT_DOOR, "Door", 1u, false, matched, DIV_SIM_MAX_ENTITIES);
+    for (uint32_t i = 0; i < n; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[matched[i]];
+        e->open = true;
+        e->lock_level = 0u;
     }
     ++ctx->callbacks_fired;
 }
@@ -1082,9 +1365,11 @@ static void cb_story_set_enemy(void *user, const char *npc_name, const char *ali
     story_cb_ctx_t *ctx = user;
     (void)alignment;
     if (!ctx || !npc_name || !npc_name[0]) return;
-    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[i];
-        if (e->name[0] && strstr(npc_name, e->name) != NULL && e->kind == DIV_ENT_NPC) {
+    uint32_t matched[DIV_SIM_MAX_ENTITIES];
+    uint32_t n = match_story_entities(ctx, npc_name, 1u << DIV_ENT_NPC, "NPC", 3u, true, matched, DIV_SIM_MAX_ENTITIES);
+    for (uint32_t i = 0; i < n; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[matched[i]];
+        if (e->kind == DIV_ENT_NPC) {
             e->kind = DIV_ENT_ENEMY;
             e->aggro = true;
             if (e->atk <= 0) e->atk = 8;
@@ -1120,11 +1405,6 @@ static void cb_story_rete_action(void *user, const char *action_name)
     }
 }
 
-static void cb_story_rete_action_rt(void *user, const div_osi_rt_action_t *act)
-{
-    if (act && act->action_name[0]) cb_story_rete_action(user, act->action_name);
-}
-
 static div_story_callbacks_t make_story_cbs(void)
 {
     return (div_story_callbacks_t){
@@ -1134,12 +1414,23 @@ static div_story_callbacks_t make_story_cbs(void)
         .on_quest_update = cb_story_quest_update,
         .on_add_xp = cb_story_add_xp,
         .on_teleport = cb_story_teleport,
+        .on_resolve_dialog_target = cb_story_resolve_dialog_target,
         .on_start_dialog = cb_story_start_dialog,
+        .on_set_default_dialog = cb_story_set_default_dialog,
         .on_set_enemy = cb_story_set_enemy,
         .on_open_door = cb_story_open_door,
         .on_set_flag = cb_story_set_flag,
         .on_rete_action = cb_story_rete_action
     };
+}
+
+static void fire_dialog_ended(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story,
+                              const char *speaker, uint32_t npc)
+{
+    if (!p || !sim || !story || !speaker || !speaker[0]) return;
+    story_cb_ctx_t sctx = {p, sim, story, 0};
+    div_story_callbacks_t cbs = make_story_cbs();
+    (void)div_story_runtime_fire_event(story, DIV_OSI_EV_DIALOG_ENDED, speaker, (int32_t)npc, 0, &cbs, &sctx);
 }
 
 static void sync_paused(play_t *p, div_world_sim_t *sim)
@@ -1156,12 +1447,6 @@ static void choose_dialog(play_t *p, div_world_sim_t *sim, div_story_runtime_t *
     uint8_t effect=ch->effect; char msg[128]={0};
     uint32_t before_done = div_story_runtime_completed_count(story);
     if (div_story_runtime_choose(story,ch,msg,sizeof msg)!=DIV_OK) return;
-    {
-        story_cb_ctx_t sctx = {p, sim, story, 0};
-        div_story_callbacks_t cbs = make_story_cbs();
-        if (effect == DIV_DLG_EFF_CLOSE)
-            (void)div_story_runtime_fire_event(story, DIV_OSI_EV_DIALOG_ENDED, dlg->speaker, (int32_t)npc, 0, &cbs, &sctx);
-    }
     if (msg[0]) set_toast(p,msg);
     switch (effect) {
     case DIV_DLG_EFF_HEAL: sim->hero.hp=sim->hero.max_hp; sim->hero.mp=sim->hero.max_mp; break;
@@ -1197,13 +1482,78 @@ static void choose_dialog(play_t *p, div_world_sim_t *sim, div_story_runtime_t *
             }
         }
         *stage=ch->next_stage;
-        div_story_runtime_build_dialog_for_npc(story,bd,p->active_dialog_npc_name,npc,*stage,dlg);
+        if (!p->active_dialog_name[0] ||
+            !div_story_runtime_build_dialog_by_name(story, bd, p->active_dialog_name, *stage, dlg))
+            div_story_runtime_build_dialog_for_npc(story, bd, p->active_dialog_npc_name, npc, *stage, dlg);
+        snprintf(p->active_dialog_speaker, sizeof(p->active_dialog_speaker), "%s", dlg->speaker);
         return;
     default: break;
     }
-    close_modal(p);
+    close_modal(p, sim, story);
 }
 static float sfx_gain(const play_t *p, float base);
+static void prune_active_dialog_from_pending(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story, bool bd)
+{
+    if (!p || !sim || !story || !p->active_dialog_open || story->pending_dialog_count == 0u) return;
+    bool has_catalog = (story->has_dd1_dialogs || story->all_bd_dialog_count > 0u);
+    story_cb_ctx_t rctx = {p, sim, story, 0};
+    uint32_t w = 0u;
+    for (uint32_t i = 0u; i < story->pending_dialog_count; ++i) {
+        const div_story_pending_dialog_t *e = &story->pending_dialogs[i];
+        uint32_t emap = e->map_id, enidx = e->npc_index;
+        uint32_t eeid = e->entity_id;
+        uint64_t ewid = e->world_instance_id;
+        bool was_unres = (ewid == 0u && enidx == DIV_STORY_PENDING_UNRESOLVED_NPC);
+        bool resolved = !was_unres;
+        if (!resolved) {
+            uint32_t reid = 0u, rlive = UINT32_MAX;
+            const char *rdisp = NULL;
+            if (resolve_story_dialog_target(&rctx, e->npc_name, &reid, &ewid, &enidx, &rlive, &rdisp, NULL)) {
+                emap = sim->current_map_or_act;
+                eeid = reid;
+                resolved = true;
+            }
+        }
+        bool match = false;
+        if (resolved && same_pending_entity(p->active_dialog_map_id, p->active_dialog_entity_id,
+                                            p->active_dialog_world_instance_id, p->active_dialog_npc_index,
+                                            emap, eeid, ewid, enidx)) {
+            if (!has_catalog) {
+                if (e->dialog_name[0])
+                    match = is_active_dialog_match(p, story, bd, emap, eeid, ewid, enidx, e->dialog_name);
+                else
+                    match = !p->active_dialog_request_name[0];
+            } else {
+                char resolved_def[64] = {0};
+                const char *ec = NULL;
+                if (e->dialog_name[0]) {
+                    ec = div_story_runtime_canonical_dialog_name(story, bd, e->dialog_name);
+                } else if (div_story_runtime_resolve_npc_dialog_name(story, bd, e->npc_name, enidx,
+                                                                     resolved_def, sizeof(resolved_def))) {
+                    ec = div_story_runtime_canonical_dialog_name(story, bd, resolved_def);
+                }
+                if (ec && ec[0]) {
+                    match = is_active_dialog_match(p, story, bd, emap, eeid, ewid, enidx, ec) ||
+                            (p->active_dialog_name[0] &&
+                             play_ci_eq(div_story_runtime_canonical_dialog_name(story, bd, p->active_dialog_name), ec));
+                } else {
+                    match = !p->active_dialog_name[0] && !p->active_dialog_request_name[0];
+                }
+            }
+        }
+        if (match) {
+            if (was_unres) sync_default_dialog_alias(&rctx, e->npc_name);
+            continue;
+        }
+        if (w != i) story->pending_dialogs[w] = *e;
+        ++w;
+    }
+    if (w != story->pending_dialog_count) {
+        story->pending_dialog_count = w;
+        ++story->pending_dialog_gen;
+    }
+}
+
 static void interact(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story,
                      bool bd, uint32_t id, uint32_t *npc, uint32_t *stage, div_story_dialog_t *dlg)
 {
@@ -1212,21 +1562,42 @@ static void interact(play_t *p, div_world_sim_t *sim, div_story_runtime_t *story
         if (msg[0]) set_toast(p,msg);
         div_live_audio_play_sfx(&p->audio,1,sfx_gain(p,0.4f));
         if (dialog) {
+            uint32_t eid = 0u, nidx = 0u;
+            uint64_t wid = 0u;
+            p->active_dialog_open = false;
+            p->active_dialog_request_name[0] = '\0';
             *stage=0;
             story->bd_choice_page=0;
             p->dlg_history_count=0;
             p->active_dialog_npc_name[0]='\0';
+            p->active_dialog_name[0]='\0';
             for (uint32_t i=0;i<sim->entity_count;i++) {
                 if (sim->entities[i].id==id) {
-                    snprintf(p->active_dialog_npc_name, sizeof(p->active_dialog_npc_name), "%s", sim->entities[i].name);
+                    eid = sim->entities[i].id;
+                    wid = sim->entities[i].world_instance_id;
+                    nidx = sim->entities[i].npc_index;
+                    resolve_npc_dialog_name(p, sim, story, bd, &sim->entities[i],
+                                            p->active_dialog_npc_name, sizeof(p->active_dialog_npc_name));
                     break;
                 }
             }
             div_story_runtime_build_dialog_for_npc(story,bd,p->active_dialog_npc_name,*npc,*stage,dlg);
+            if (story->current_dialog_name[0]) {
+                snprintf(p->active_dialog_name, sizeof(p->active_dialog_name), "%s", story->current_dialog_name);
+                snprintf(p->active_dialog_request_name, sizeof(p->active_dialog_request_name), "%s", story->current_dialog_name);
+            }
+            p->active_dialog_open = true;
+            p->active_dialog_map_id = sim->current_map_or_act;
+            snprintf(p->active_dialog_speaker, sizeof(p->active_dialog_speaker), "%s", dlg->speaker);
+            p->active_dialog_entity_id = eid;
+            p->active_dialog_world_instance_id = wid;
+            p->active_dialog_npc_index = nidx;
             story_cb_ctx_t sctx = {p, sim, story, 0};
             div_story_callbacks_t cbs = make_story_cbs();
             (void)div_story_runtime_fire_event(story, DIV_OSI_EV_DIALOG_STARTED, dlg->speaker, (int32_t)*npc, 0, &cbs, &sctx);
             open_modal(p,5);
+            if (p->modal == 5 && p->active_dialog_open) prune_active_dialog_from_pending(p, sim, story, bd);
+            if (p->modal != 5) { p->active_dialog_open = false; p->active_dialog_speaker[0] = '\0'; }
         } else {
             story_cb_ctx_t sctx = {p, sim, story, 0};
             div_story_callbacks_t cbs = make_story_cbs();
@@ -1572,11 +1943,25 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
     uint32_t prev_rules=story->osiris_rules_executed, prev_goals=story->osiris_goals_completed;
     div_osiris_runtime_t *prev_osiris = malloc(sizeof *prev_osiris);
     if (prev_osiris) *prev_osiris = story->osiris_rt;
+    uint32_t prev_alias_count = story->alias_count;
+    div_story_alias_t *prev_aliases = NULL;
+    if (prev_alias_count > 0u && sizeof *prev_aliases <= SIZE_MAX / prev_alias_count) {
+        prev_aliases = malloc((size_t)prev_alias_count * sizeof *prev_aliases);
+        if (prev_aliases) memcpy(prev_aliases, story->aliases, (size_t)prev_alias_count * sizeof *prev_aliases);
+    }
+    uint32_t prev_pending_count = story->pending_dialog_count;
+    div_story_pending_dialog_t *prev_pending = NULL;
+    if (prev_pending_count > 0u && sizeof *prev_pending <= SIZE_MAX / prev_pending_count) {
+        prev_pending = malloc((size_t)prev_pending_count * sizeof *prev_pending);
+        if (prev_pending) memcpy(prev_pending, story->pending_dialogs, (size_t)prev_pending_count * sizeof *prev_pending);
+    }
     uint64_t prev_dd1_flags[32];
     memcpy(prev_dd1_flags, story->dd1_flags, sizeof prev_dd1_flags);
     size_t snapshot_len=0;
     uint8_t *snapshot=malloc(1024u*1024u);
-    bool ok=prev_osiris && snapshot && div_ada_serialize_snapshot(snapshot,1024u*1024u,&snapshot_len)==DIV_OK;
+    bool ok=prev_osiris && snapshot && (prev_alias_count == 0u || prev_aliases != NULL) &&
+            (prev_pending_count == 0u || prev_pending != NULL) &&
+            div_ada_serialize_snapshot(snapshot,1024u*1024u,&snapshot_len)==DIV_OK;
     if (ok) ok=div_world_sim_load_file_ex(&loaded_sim,story,save_path,allow_symlink,expected_sha256)==DIV_OK;
     bool map_failed=false;
     bool change_map=ok && loaded_sim.current_map_or_act!=div_world_scene_current_map(scene);
@@ -1606,8 +1991,27 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
         story->osiris_rules_executed=prev_rules; story->osiris_goals_completed=prev_goals;
         if (prev_osiris) story->osiris_rt = *prev_osiris;
         memcpy(story->dd1_flags, prev_dd1_flags, sizeof prev_dd1_flags);
+        if (prev_alias_count == 0u || prev_aliases != NULL) {
+            free(story->aliases);
+            story->aliases = prev_aliases;
+            story->alias_count = prev_alias_count;
+            story->alias_cap = prev_alias_count;
+            prev_aliases = NULL;
+        }
+        if (prev_pending_count == 0u) {
+            div_story_runtime_clear_pending_dialogs(story);
+        } else if (prev_pending) {
+            free(story->pending_dialogs);
+            story->pending_dialogs = prev_pending;
+            story->pending_dialog_count = prev_pending_count;
+            story->pending_dialog_cap = prev_pending_count;
+            ++story->pending_dialog_gen;
+            prev_pending = NULL;
+        }
     }
     free(prev_osiris);
+    free(prev_aliases);
+    free(prev_pending);
     free(snapshot);
     sync_paused(p,sim);
     set_toast(p,ok?"Quickloaded":map_failed?"Load failed: map unavailable":"Load failed");
@@ -1624,7 +2028,11 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
     bool sfx = false;
     switch (act) {
     case DIV_UI_ACT_CLOSE:
+        div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+        break;
     case DIV_UI_ACT_NEW_GAME:
+        div_story_runtime_clear_aliases(story);
+        div_story_runtime_clear_pending_dialogs(story);
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
         break;
     case DIV_UI_ACT_OPEN_CHARGEN:
@@ -1903,6 +2311,60 @@ static void resolve_streamed_portals(const play_t *p, div_world_sim_t *sim)
     }
 }
 
+typedef struct {
+    uint32_t map_id;
+    uint32_t entity_id;
+    uint64_t world_instance_id;
+    uint32_t npc_index;
+    char dialog_name[64];
+} scan_res_key_t;
+
+static uint64_t scan_res_hash(uint32_t map_id, uint32_t eid, uint64_t wid, uint32_t nidx, const char *canon_dlg)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    uint32_t key_eid = (wid == 0u) ? eid : 0u;
+    for (unsigned b = 0u; b < 4u; ++b) h = (h ^ (((uint64_t)map_id >> (b * 8u)) & 0xFFu)) * UINT64_C(1099511628211);
+    for (unsigned b = 0u; b < 4u; ++b) h = (h ^ (((uint64_t)key_eid >> (b * 8u)) & 0xFFu)) * UINT64_C(1099511628211);
+    for (unsigned b = 0u; b < 8u; ++b) h = (h ^ ((wid >> (b * 8u)) & 0xFFu)) * UINT64_C(1099511628211);
+    for (unsigned b = 0u; b < 4u; ++b) h = (h ^ (((uint64_t)nidx >> (b * 8u)) & 0xFFu)) * UINT64_C(1099511628211);
+    if (canon_dlg) {
+        for (const char *p = canon_dlg; *p; ++p) {
+            unsigned char c = (unsigned char)*p;
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+            h = (h ^ (uint64_t)c) * UINT64_C(1099511628211);
+        }
+    }
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h *= UINT64_C(0x94d049bb133111eb);
+    h ^= h >> 31;
+    return h;
+}
+
+static bool scan_res_insert(uint32_t *slots, size_t cap, scan_res_key_t *keys, uint32_t *key_count,
+                            uint32_t map_id, uint32_t eid, uint64_t wid, uint32_t nidx, const char *canon_dlg)
+{
+    uint32_t key_eid = (wid == 0u) ? eid : 0u;
+    size_t mask = cap - 1u;
+    size_t s = (size_t)scan_res_hash(map_id, eid, wid, nidx, canon_dlg) & mask;
+    while (slots[s] != UINT32_MAX) {
+        const scan_res_key_t *k = &keys[slots[s]];
+        if (k->map_id == map_id && k->entity_id == key_eid && k->world_instance_id == wid && k->npc_index == nidx &&
+            play_ci_eq(k->dialog_name, canon_dlg ? canon_dlg : ""))
+            return false;
+        s = (s + 1u) & mask;
+    }
+    uint32_t idx = (*key_count)++;
+    keys[idx].map_id = map_id;
+    keys[idx].entity_id = key_eid;
+    keys[idx].world_instance_id = wid;
+    keys[idx].npc_index = nidx;
+    snprintf(keys[idx].dialog_name, sizeof(keys[idx].dialog_name), "%s", canon_dlg ? canon_dlg : "");
+    slots[s] = idx;
+    return true;
+}
+
 int div_play_run_interactive(const div_play_config_t *cfg)
 {
     if (!cfg || !cfg->data_dir || !cfg->width || !cfg->height) return 1;
@@ -1911,6 +2373,12 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     play_t p={0}; p.loaded_thumb_slot = UINT32_MAX; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
     p.book_cached_idx=UINT32_MAX; p.book_cached_scroll=UINT32_MAX;
     uint32_t dialog_npc=0, dialog_stage=0, frame=0, last_voiced_cue=0; div_story_dialog_t active_dlg={0};
+    bool pending_scan_valid = false;
+    uint32_t prev_pending_count = 0u, prev_alias_count = 0u, prev_events_dispatched = 0u;
+    uint32_t prev_map_act = 0u, prev_cleared_count = 0u, prev_pending_modal = 0u;
+    uint64_t prev_npc_sig = 0u;
+    uint64_t prev_pending_gen = 0u;
+    uint64_t prev_dd1_flags[32] = {0};
     input_script_t script={0}; bool script_active=false;
     coop_state_t coop={0};
     int result=1; int64_t sx=0,sy=0,camx=0,camy=0;
@@ -2058,8 +2526,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         story_cb_ctx_t sctx = {&p, &sim, &story, 0};
         div_story_callbacks_t cbs = make_story_cbs();
         (void)div_story_runtime_execute_init_goals(&story, &cbs, &sctx);
-        uint32_t story_start_fired = div_osiris_rt_fire_event_cb(&story.osiris_rt, story.has_story_db ? &story.story_db : NULL, "StoryStarts", NULL, 0, cb_story_rete_action_rt, &sctx);
-        if (story_start_fired == DIV_OSI_RT_FIRE_OOM)
+        if (div_story_runtime_fire_event(&story, DIV_OSI_EV_STORY_STARTS, NULL, 0, 0, &cbs, &sctx) == DIV_OSI_RT_FIRE_OOM)
             fprintf(stderr, "osiris rete: out of memory firing StoryStarts\n");
         (void)div_story_runtime_fire_event(&story, DIV_OSI_EV_NEW_HOUR, "Time", 0, 0, &cbs, &sctx);
         if (story.has_story_db && story.story_db.xp_table_count > 0u)
@@ -2141,7 +2608,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 else if (down && !e.key_repeat) {
                     if (e.key==DIV_KEY_ESCAPE) {
                         if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) div_retail_ui_set_screen(&p.retail_ui,DIV_UI_SCREEN_GAMEPLAY);
-                        else if (p.modal) close_modal(&p);
+                        else if (p.modal) close_modal(&p, &sim, &story);
                         else p.platform.should_quit=true;
                     }
                     else if (e.key==DIV_KEY_I && !p.modal) {
@@ -2170,7 +2637,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     else if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
                         /* Gameplay controls are inactive on retail screens. */
                     }
-                    else if (e.key==DIV_KEY_B && (!p.modal || p.modal==6)) { if (p.modal==6) close_modal(&p); else open_modal(&p,6); }
+                    else if (e.key==DIV_KEY_B && (!p.modal || p.modal==6)) { if (p.modal==6) close_modal(&p, &sim, &story); else open_modal(&p,6); }
                     else if (p.modal==6 && p.retail_data.books.count>0u && (e.key==DIV_KEY_LEFT || e.key==DIV_KEY_RIGHT)) {
                         uint32_t count=p.retail_data.books.count, bi=sim.active_book_idx%count;
                         sim.active_book_idx=e.key==DIV_KEY_LEFT ? (bi ? bi-1u : count-1u) : (bi+1u)%count;
@@ -2260,7 +2727,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         continue;
                     }
                     if (p.modal) {
-                        if (gx>=left+mw-36 && gx<left+mw && gy>=top && gy<top+32) close_modal(&p);
+                        if (gx>=left+mw-36 && gx<left+mw && gy>=top && gy<top+32) close_modal(&p, &sim, &story);
                         else if (p.modal==1) { int sw=(mw-32)/4,sh=(mh-90)/2; if (sw>0 && sh>0 && gx>=left+16 && gx<left+16+4*sw && gy>=top+40 && gy<top+40+2*sh) { uint32_t idx=(uint32_t)((gy-top-40)/sh*4+(gx-left-16)/sw); char msg[128]={0}; bool ok=false; if (sim.paused) { div_world_sim_queue_cmd(&sim,DIV_CMD_USE_ITEM,idx,0,0); set_toast(&p,"PAUSED - COMMAND QUEUED"); } else ok=div_world_sim_use_item(&sim,idx,msg,sizeof msg); if (msg[0]) set_toast(&p,msg); if (ok) div_live_audio_play_sfx(&p.audio,1,sfx_gain(&p,0.4f)); } }
                         else if (p.modal==2) {
                             uint32_t jcnt=div_story_runtime_journal_count(&story);
@@ -2370,19 +2837,352 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             div_live_audio_update_zone(&p.audio, reg ? reg->name : NULL, (int32_t)floor(ax/64.0), (int32_t)floor(ay/64.0), in_combat);
             div_live_audio_tick(&p.audio,800);
         }
-        if (sim.pending_dialog) {
-            sim.pending_dialog = false; dialog_npc = sim.pending_dialog_npc; dialog_stage = 0;
-            story.bd_choice_page = 0; p.dlg_history_count = 0;
-            p.active_dialog_npc_name[0] = '\0';
-            for (uint32_t i = 0; i < sim.entity_count; ++i) {
-                if (sim.entities[i].kind == DIV_ENT_NPC && sim.entities[i].npc_index == dialog_npc) {
-                    snprintf(p.active_dialog_npc_name, sizeof(p.active_dialog_npc_name), "%s", sim.entities[i].name);
-                    break;
+        if ((story.pending_dialog_count > 0u || sim.pending_dialog) && p.retail_ui.screen == DIV_UI_SCREEN_GAMEPLAY && p.modal == 0u) {
+            bool have_queued_dialog = false;
+            uint32_t selected_pending_idx = UINT32_MAX;
+            div_story_pending_dialog_t req = {0};
+            bool has_dialog_catalog = (story.has_dd1_dialogs || story.all_bd_dialog_count > 0u);
+            if (story.pending_dialog_count > 0u) {
+                uint64_t npc_sig = UINT64_C(14695981039346656037);
+                npc_sig = (npc_sig ^ p.windows.depth) * UINT64_C(1099511628211);
+                for (uint32_t i = 0u; i < sim.entity_count; ++i) {
+                    const div_sim_entity_t *e = &sim.entities[i];
+                    npc_sig = (npc_sig ^ e->kind) * UINT64_C(1099511628211);
+                    npc_sig = (npc_sig ^ e->id) * UINT64_C(1099511628211);
+                    npc_sig = (npc_sig ^ e->world_instance_id) * UINT64_C(1099511628211);
+                    npc_sig = (npc_sig ^ e->npc_index) * UINT64_C(1099511628211);
+                    npc_sig = (npc_sig ^ (e->alive ? 1u : 0u)) * UINT64_C(1099511628211);
+                }
+                uint32_t cur_cleared = sim.current_map_or_act < 6u ? sim.cleared_instance_count[sim.current_map_or_act] : 0u;
+                bool need_scan = !pending_scan_valid ||
+                                 story.pending_dialog_count != prev_pending_count ||
+                                 story.alias_count != prev_alias_count ||
+                                 story.pending_dialog_gen != prev_pending_gen ||
+                                 story.events_dispatched != prev_events_dispatched ||
+                                 sim.current_map_or_act != prev_map_act ||
+                                 cur_cleared != prev_cleared_count ||
+                                 npc_sig != prev_npc_sig ||
+                                 prev_pending_modal != 0u ||
+                                 memcmp(prev_dd1_flags, story.dd1_flags, sizeof(prev_dd1_flags)) != 0;
+                if (need_scan) {
+                    uint32_t w = 0u;
+                    bool queue_mutated = false;
+                    uint32_t scan_start_alias_count = story.alias_count;
+                    bool need_dedup = false;
+                    for (uint32_t i = 0u; i < story.pending_dialog_count; ++i) {
+                        const div_story_pending_dialog_t *entry = &story.pending_dialogs[i];
+                        if (entry->world_instance_id == 0u &&
+                            (entry->npc_index == DIV_STORY_PENDING_UNRESOLVED_NPC ||
+                             (entry->entity_id == 0u && entry->map_id == sim.current_map_or_act))) {
+                            need_dedup = true;
+                            break;
+                        }
+                    }
+                    uint32_t *res_slots = NULL;
+                    scan_res_key_t *res_keys = NULL;
+                    size_t res_cap = 0u;
+                    uint32_t res_key_count = 0u;
+                    bool res_oom = false;
+                    if (need_dedup) {
+                        size_t count = (size_t)story.pending_dialog_count;
+                        if (count > SIZE_MAX / 2u || count > SIZE_MAX / sizeof(*res_keys)) {
+                            res_oom = true;
+                        } else {
+                            size_t needed = count * 2u;
+                            res_cap = 4u;
+                            while (res_cap < needed && res_cap <= SIZE_MAX / 2u) res_cap *= 2u;
+                            if (res_cap < needed || res_cap > SIZE_MAX / sizeof(*res_slots)) {
+                                res_oom = true;
+                            } else {
+                                res_slots = malloc(res_cap * sizeof(*res_slots));
+                                res_keys = malloc(count * sizeof(*res_keys));
+                                if (!res_slots || !res_keys) {
+                                    free(res_slots);
+                                    free(res_keys);
+                                    res_slots = NULL;
+                                    res_keys = NULL;
+                                    res_oom = true;
+                                } else {
+                                    memset(res_slots, 0xFF, res_cap * sizeof(*res_slots));
+                                }
+                            }
+                        }
+                    }
+                    for (uint32_t pi = 0u; pi < story.pending_dialog_count; ++pi) {
+                        div_story_pending_dialog_t cand = story.pending_dialogs[pi];
+                        bool dlg_defined = (!cand.dialog_name[0] || !has_dialog_catalog ||
+                                            div_story_runtime_dialog_defined(&story, bd, cand.dialog_name));
+                        if (!dlg_defined) {
+                            queue_mutated = true;
+                            continue;
+                        }
+                        bool was_newly_resolved = false;
+                        if (cand.world_instance_id == 0u && cand.npc_index == DIV_STORY_PENDING_UNRESOLVED_NPC) {
+                            if (res_oom || !res_slots) {
+                                if (w != pi) story.pending_dialogs[w] = cand;
+                                ++w;
+                                continue;
+                            }
+                            story_cb_ctx_t rctx = {&p, &sim, &story, 0};
+                            uint32_t reid = 0u, rnidx = 0u, rlive = UINT32_MAX;
+                            uint64_t rwid = 0u;
+                            const char *rdisp = NULL;
+                            bool dead_or_hostile = false;
+                            if (!resolve_story_dialog_target(&rctx, cand.npc_name, &reid, &rwid,
+                                                             &rnidx, &rlive, &rdisp, &dead_or_hostile)) {
+                                if (dead_or_hostile) {
+                                    queue_mutated = true;
+                                    continue;
+                                }
+                                if (w != pi) story.pending_dialogs[w] = cand;
+                                ++w;
+                                continue;
+                            }
+                            sync_default_dialog_alias(&rctx, cand.npc_name);
+                            cand.map_id = sim.current_map_or_act;
+                            cand.entity_id = reid;
+                            cand.world_instance_id = rwid;
+                            cand.npc_index = rnidx;
+                            was_newly_resolved = true;
+                            queue_mutated = true;
+                        }
+                        const char *cand_canon = div_story_runtime_canonical_dialog_name(&story, bd, cand.dialog_name);
+                        if (cand.map_id != sim.current_map_or_act) {
+                            if (res_slots && !scan_res_insert(res_slots, res_cap, res_keys, &res_key_count,
+                                                              cand.map_id, cand.entity_id, cand.world_instance_id,
+                                                              cand.npc_index, cand_canon)) {
+                                queue_mutated = true;
+                                continue;
+                            }
+                            if (w != pi || queue_mutated) story.pending_dialogs[w] = cand;
+                            ++w;
+                            continue;
+                        }
+                        const div_sim_entity_t *matched_npc = NULL;
+                        bool turned_hostile_or_non_npc = false;
+                        for (uint32_t i = 0; i < sim.entity_count; ++i) {
+                            const div_sim_entity_t *e = &sim.entities[i];
+                            if (e->world_instance_id != cand.world_instance_id || e->npc_index != cand.npc_index)
+                                continue;
+                            if (cand.world_instance_id == 0u && cand.entity_id != 0u && e->id != cand.entity_id)
+                                continue;
+                            if (e->kind == DIV_ENT_NPC) {
+                                if (!matched_npc || (cand.entity_id != 0u && e->id == cand.entity_id)) {
+                                    matched_npc = e;
+                                    if (cand.entity_id != 0u && e->id == cand.entity_id) break;
+                                }
+                            } else if (cand.world_instance_id != 0u || (cand.entity_id != 0u && e->id == cand.entity_id)) {
+                                turned_hostile_or_non_npc = true;
+                            }
+                        }
+                        bool npc_found = (matched_npc != NULL) || turned_hostile_or_non_npc;
+                        bool npc_alive = (matched_npc != NULL && matched_npc->alive);
+                        if (matched_npc && npc_alive && cand.entity_id != matched_npc->id) {
+                            if (cand.world_instance_id == 0u && cand.entity_id == 0u &&
+                                (res_oom || !res_slots)) {
+                                if (w != pi) story.pending_dialogs[w] = cand;
+                                ++w;
+                                continue;
+                            }
+                            cand.entity_id = matched_npc->id;
+                            queue_mutated = true;
+                        }
+                        if (npc_found && !npc_alive) {
+                            queue_mutated = true;
+                            continue;
+                        }
+                        if (!npc_found) {
+                            if (cand.world_instance_id == 0u) {
+                                queue_mutated = true;
+                                continue;
+                            }
+                            bool cleared = false;
+                            if (sim.current_map_or_act < 6u) {
+                                for (uint32_t i = 0; i < sim.cleared_instance_count[sim.current_map_or_act]; ++i) {
+                                    if (sim.cleared_instances[sim.current_map_or_act][i] == cand.world_instance_id) {
+                                        cleared = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (cleared) {
+                                queue_mutated = true;
+                                continue;
+                            }
+                            if ((cand.world_instance_id >> 32) == UINT64_C(0x52455400) && p.retail_pop.agents) {
+                                uint32_t ag_idx = (uint32_t)(cand.world_instance_id & 0xFFFFFFFFu);
+                                if (ag_idx >= p.retail_pop.agent_count || p.retail_pop.agents[ag_idx].is_hostile) {
+                                    queue_mutated = true;
+                                    continue;
+                                }
+                            }
+                            if ((was_newly_resolved && is_active_dialog_match(&p, &story, bd, cand.map_id,
+                                    cand.entity_id, cand.world_instance_id, cand.npc_index, cand_canon)) ||
+                                (res_slots && !scan_res_insert(res_slots, res_cap, res_keys, &res_key_count,
+                                    cand.map_id, cand.entity_id, cand.world_instance_id, cand.npc_index, cand_canon))) {
+                                queue_mutated = true;
+                                continue;
+                            }
+                            if (w != pi || queue_mutated) story.pending_dialogs[w] = cand;
+                            ++w;
+                            continue;
+                        }
+                        if ((was_newly_resolved && is_active_dialog_match(&p, &story, bd, cand.map_id,
+                                cand.entity_id, cand.world_instance_id, cand.npc_index, cand_canon)) ||
+                            (res_slots && !scan_res_insert(res_slots, res_cap, res_keys, &res_key_count,
+                                cand.map_id, cand.entity_id, cand.world_instance_id, cand.npc_index, cand_canon))) {
+                            queue_mutated = true;
+                            continue;
+                        }
+                        if (!have_queued_dialog &&
+                            (!cand.dialog_name[0] || !has_dialog_catalog ||
+                             div_story_runtime_dialog_exists(&story, bd, cand.dialog_name))) {
+                            req = cand;
+                            have_queued_dialog = true;
+                            selected_pending_idx = w;
+                        }
+                        if (w != pi || queue_mutated) story.pending_dialogs[w] = cand;
+                        ++w;
+                    }
+                    free(res_keys);
+                    free(res_slots);
+                    if (w != story.pending_dialog_count || queue_mutated) {
+                        story.pending_dialog_count = w;
+                        ++story.pending_dialog_gen;
+                    }
+                    if (story.alias_count != scan_start_alias_count || res_oom) {
+                        pending_scan_valid = false;
+                    } else {
+                        pending_scan_valid = true;
+                        prev_alias_count = story.alias_count;
+                    }
+                    prev_pending_count = story.pending_dialog_count;
+                    prev_pending_gen = story.pending_dialog_gen;
+                    prev_events_dispatched = story.events_dispatched;
+                    prev_map_act = sim.current_map_or_act;
+                    prev_cleared_count = cur_cleared;
+                    prev_npc_sig = npc_sig;
+                    memcpy(prev_dd1_flags, story.dd1_flags, sizeof(prev_dd1_flags));
                 }
             }
-            div_story_runtime_build_dialog_for_npc(&story, bd, p.active_dialog_npc_name, dialog_npc, dialog_stage, &active_dlg);
-            open_modal(&p, 5);
+            if ((have_queued_dialog || sim.pending_dialog) && p.windows.depth < DIV_UI_WINDOW_STACK_MAX) {
+                bool open_dlg = true;
+                uint32_t open_eid = 0u, open_nidx = 0u;
+                uint64_t open_wid = 0u;
+                dialog_stage = 0;
+                story.bd_choice_page = 0; p.dlg_history_count = 0;
+                p.active_dialog_npc_name[0] = '\0';
+                p.active_dialog_open = false;
+                p.active_dialog_name[0] = '\0';
+                p.active_dialog_request_name[0] = '\0';
+                bool sim_matches_req_ent = false;
+                bool has_sim_dlg = false;
+                char sim_dlg_name[64] = {0};
+                if (have_queued_dialog && sim.pending_dialog && sim.pending_dialog_npc == req.npc_index) {
+                    for (uint32_t i = 0; i < sim.entity_count; ++i) {
+                        if (sim.entities[i].kind == DIV_ENT_NPC && sim.entities[i].alive && sim.entities[i].npc_index == sim.pending_dialog_npc) {
+                            if (same_pending_entity(req.map_id, req.entity_id, req.world_instance_id, req.npc_index,
+                                                    sim.current_map_or_act, sim.entities[i].id,
+                                                    sim.entities[i].world_instance_id, sim.entities[i].npc_index)) {
+                                char sim_npc_name[512] = {0};
+                                sim_matches_req_ent = true;
+                                resolve_npc_dialog_name(&p, &sim, &story, bd, &sim.entities[i],
+                                                        sim_npc_name, sizeof(sim_npc_name));
+                                has_sim_dlg = div_story_runtime_resolve_npc_dialog_name(
+                                    &story, bd, sim_npc_name, sim.pending_dialog_npc, sim_dlg_name, sizeof(sim_dlg_name));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (have_queued_dialog) {
+                    open_eid = req.entity_id;
+                    open_wid = req.world_instance_id;
+                    open_nidx = req.npc_index;
+                    dialog_npc = req.npc_index;
+                    snprintf(p.active_dialog_npc_name, sizeof(p.active_dialog_npc_name), "%s", req.npc_name);
+                    if (req.dialog_name[0] != '\0' && has_dialog_catalog) {
+                        bool built = div_story_runtime_build_dialog_by_name(&story, bd, req.dialog_name, dialog_stage, &active_dlg);
+                        if (built) {
+                            const char *canon_dlg = story.current_dialog_name[0] ? story.current_dialog_name :
+                                div_story_runtime_canonical_dialog_name(&story, bd, req.dialog_name);
+                            snprintf(p.active_dialog_name, sizeof(p.active_dialog_name), "%s", canon_dlg);
+                            if (open_dlg)
+                                snprintf(p.active_dialog_request_name, sizeof(p.active_dialog_request_name), "%s", canon_dlg);
+                        } else
+                            open_dlg = false;
+                    } else {
+                        div_story_runtime_build_dialog_for_npc(&story, bd, p.active_dialog_npc_name, dialog_npc, dialog_stage, &active_dlg);
+                        if (story.current_dialog_name[0])
+                            snprintf(p.active_dialog_name, sizeof(p.active_dialog_name), "%s", story.current_dialog_name);
+                    }
+                    if (open_dlg && !(req.dialog_name[0] != '\0' && has_dialog_catalog))
+                        snprintf(p.active_dialog_request_name, sizeof(p.active_dialog_request_name), "%s",
+                                 req.dialog_name[0] ? req.dialog_name : p.active_dialog_name);
+                } else {
+                    dialog_npc = sim.pending_dialog_npc;
+                    open_nidx = dialog_npc;
+                    bool found_live = false;
+                    for (uint32_t i = 0; i < sim.entity_count; ++i) {
+                        if (sim.entities[i].kind == DIV_ENT_NPC && sim.entities[i].alive && sim.entities[i].npc_index == dialog_npc) {
+                            found_live = true;
+                            open_eid = sim.entities[i].id;
+                            open_wid = sim.entities[i].world_instance_id;
+                            open_nidx = sim.entities[i].npc_index;
+                            resolve_npc_dialog_name(&p, &sim, &story, bd, &sim.entities[i],
+                                                    p.active_dialog_npc_name, sizeof(p.active_dialog_npc_name));
+                            break;
+                        }
+                    }
+                    if (!found_live) {
+                        sim.pending_dialog = false;
+                        open_dlg = false;
+                    } else {
+                        div_story_runtime_build_dialog_for_npc(&story, bd, p.active_dialog_npc_name, dialog_npc, dialog_stage, &active_dlg);
+                        if (story.current_dialog_name[0])
+                            snprintf(p.active_dialog_name, sizeof(p.active_dialog_name), "%s", story.current_dialog_name);
+                        snprintf(p.active_dialog_request_name, sizeof(p.active_dialog_request_name), "%s", p.active_dialog_name);
+                    }
+                }
+                if (open_dlg) {
+                    open_modal(&p, 5);
+                    if (p.modal == 5) {
+                        if (have_queued_dialog && selected_pending_idx < story.pending_dialog_count) {
+                            memmove(&story.pending_dialogs[selected_pending_idx],
+                                    &story.pending_dialogs[selected_pending_idx + 1u],
+                                    (story.pending_dialog_count - selected_pending_idx - 1u) * sizeof(story.pending_dialogs[0]));
+                            --story.pending_dialog_count;
+                            ++story.pending_dialog_gen;
+                            prev_pending_count = story.pending_dialog_count;
+                            prev_pending_gen = story.pending_dialog_gen;
+                        }
+                        if (!have_queued_dialog || (sim_matches_req_ent &&
+                            (!has_dialog_catalog || !req.dialog_name[0] ||
+                             (has_sim_dlg && ((p.active_dialog_name[0] && play_ci_eq(sim_dlg_name, p.active_dialog_name)) ||
+                                              (story.current_dialog_name[0] && play_ci_eq(sim_dlg_name, story.current_dialog_name)))))))
+                            sim.pending_dialog = false;
+                        p.active_dialog_open = true;
+                        p.active_dialog_map_id = sim.current_map_or_act;
+                        snprintf(p.active_dialog_speaker, sizeof(p.active_dialog_speaker), "%s", active_dlg.speaker);
+                        p.active_dialog_entity_id = open_eid;
+                        p.active_dialog_world_instance_id = open_wid;
+                        p.active_dialog_npc_index = open_nidx;
+                        story_cb_ctx_t sctx = {&p, &sim, &story, 0};
+                        div_story_callbacks_t cbs = make_story_cbs();
+                        (void)div_story_runtime_fire_event(&story, DIV_OSI_EV_DIALOG_STARTED, active_dlg.speaker, (int32_t)dialog_npc, 0, &cbs, &sctx);
+                        if (p.modal == 5 && p.active_dialog_open) prune_active_dialog_from_pending(&p, &sim, &story, bd);
+                        if (p.modal != 5) { p.active_dialog_open = false; p.active_dialog_speaker[0] = '\0'; }
+                    } else {
+                        p.active_dialog_open = false;
+                        p.active_dialog_speaker[0] = '\0';
+                        p.active_dialog_npc_name[0] = '\0';
+                        p.active_dialog_name[0] = '\0';
+                        p.active_dialog_request_name[0] = '\0';
+                    }
+                }
+            }
         }
+        prev_pending_modal = p.modal;
         if (p.modal == 5 && active_dlg.voice_cue_id != 0u && active_dlg.voice_cue_id != last_voiced_cue) {
             (void)div_live_audio_play_voice_cue(&p.audio, active_dlg.voice_cue_id);
             last_voiced_cue = active_dlg.voice_cue_id;

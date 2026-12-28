@@ -9,6 +9,186 @@
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "CHECK failed at line %d: %s\n", __LINE__, #expr); abort(); } } while (0)
 
 typedef struct {
+    int open_calls, flag_calls, tp_calls, quest_calls, defdlg_calls, startdlg_calls, res_calls, rete_calls;
+    const char *last_open, *last_flag, *last_tp, *last_quest, *last_dlg, *last_start_dlg, *last_res, *last_rete;
+    int32_t last_flag_val, last_qstat;
+} dispatch_log_t;
+
+static void log_open(void *u, const char *s) { dispatch_log_t *l = u; ++l->open_calls; l->last_open = s; }
+static void log_flag(void *u, const char *s, int32_t v) { dispatch_log_t *l = u; ++l->flag_calls; l->last_flag = s; l->last_flag_val = v; }
+static void log_tp(void *u, const char *s) { dispatch_log_t *l = u; ++l->tp_calls; l->last_tp = s; }
+static void log_quest(void *u, const char *s, int32_t v) { dispatch_log_t *l = u; ++l->quest_calls; l->last_quest = s; l->last_qstat = v; }
+static void log_default_dialog(void *u, const char *npc, const char *s) { dispatch_log_t *l = u; (void)npc; ++l->defdlg_calls; l->last_dlg = s; }
+static void log_start_dialog(void *u, const char *npc, const char *s) { dispatch_log_t *l = u; (void)npc; ++l->startdlg_calls; l->last_start_dlg = s; }
+static void noop_start_dialog(void *u, const char *n, const char *d) { (void)u; (void)n; (void)d; }
+static void log_resurrect(void *u, const char *s) { dispatch_log_t *l = u; ++l->res_calls; l->last_res = s; }
+static void log_rete(void *u, const char *s) { dispatch_log_t *l = u; ++l->rete_calls; l->last_rete = s; }
+static bool resolve_dup_dialog(void *u, const char *npc, const char *dialog,
+                               uint32_t *out_map_id, uint32_t *entity, uint64_t *world, uint32_t *index, bool *active, bool *out_needs_alias)
+{
+    (void)u;
+    if (out_needs_alias) *out_needs_alias = false;
+    if (out_map_id) *out_map_id = 0u;
+    if (strcmp(npc, "Dup Display Name") != 0 || strcmp(dialog, "dlg_dup") != 0) return false;
+    *entity = 0u; *world = 100u; *index = 1u; *active = false;
+    return true;
+}
+
+typedef struct { div_story_runtime_t *rt; uint32_t calls; } pop_dialog_ctx_t;
+
+static bool resolve_pop_dialog(void *u, const char *npc, const char *dialog,
+                               uint32_t *map, uint32_t *entity, uint64_t *world,
+                               uint32_t *index, bool *active, bool *needs_alias)
+{
+    (void)u;
+    if (strcmp(npc, "Dup_2") == 0 && strcmp(dialog, "dlg_dup") == 0) {
+        *entity = 0u; *world = 102u; *index = 1u;
+    } else if (strcmp(npc, "NPC_Up") == 0 && strcmp(dialog, "dlg_up") == 0) {
+        *entity = 5u; *world = 500u; *index = 9u;
+    } else return false;
+    *map = 0u; *active = false; *needs_alias = false;
+    return true;
+}
+
+static void pop_start_dialog(void *u, const char *npc, const char *dialog)
+{
+    pop_dialog_ctx_t *ctx = u;
+    (void)npc; (void)dialog;
+    if (++ctx->calls == 1u) (void)div_story_runtime_pop_pending_dialog(ctx->rt, NULL);
+}
+
+static bool resolve_same_dialog(void *u, const char *npc, const char *dialog,
+                                uint32_t *out_map_id, uint32_t *entity, uint64_t *world, uint32_t *index, bool *active, bool *out_needs_alias)
+{
+    (void)u;
+    if (out_needs_alias) *out_needs_alias = false;
+    if (strcmp(npc, "NPC_Same") != 0 || strcmp(dialog, "dlg_same") != 0) return false;
+    *out_map_id = 0u; *entity = 0u; *world = 999999u; *index = 7u; *active = false;
+    return true;
+}
+
+static bool resolve_distinct_dialog(void *u, const char *npc, const char *dialog,
+                                    uint32_t *map, uint32_t *entity, uint64_t *world,
+                                    uint32_t *index, bool *active, bool *out_needs_alias)
+{
+    (void)u;
+    if (out_needs_alias) *out_needs_alias = false;
+    if (strcmp(npc, "NPC_Dup_A") == 0 && strcmp(dialog, "dlg_dup") == 0) {
+        *world = 100u; *index = 1u;
+    } else if (strcmp(npc, "NPC_Dup_B") == 0 && strcmp(dialog, "dlg_dup") == 0) {
+        *world = 101u; *index = 1u;
+    } else if (strcmp(npc, "NPC_New_A") == 0 && strcmp(dialog, "dlg_new_a") == 0) {
+        *world = 900001u; *index = 2u;
+    } else if (strcmp(npc, "NPC_New_B") == 0 && strcmp(dialog, "dlg_new_b") == 0) {
+        *world = 900002u; *index = 3u;
+    } else {
+        return false;
+    }
+    *map = 0u; *entity = 0u; *active = false;
+    return true;
+}
+
+typedef struct {
+    dispatch_log_t log;
+    div_story_runtime_t *rt;
+} alias_dialog_ctx_t;
+
+static void alias_default_dialog(void *u, const char *npc, const char *dialog)
+{
+    alias_dialog_ctx_t *ctx = u;
+    log_default_dialog(&ctx->log, npc, dialog);
+    CHECK(div_story_runtime_set_alias(ctx->rt, 0u, 0u, 200u, 1u, "NPC_East_Guard"));
+}
+
+static bool resolve_alias_dialog(void *u, const char *npc, const char *dialog,
+                                 uint32_t *out_map_id, uint32_t *entity, uint64_t *world, uint32_t *index, bool *active, bool *out_needs_alias)
+{
+    alias_dialog_ctx_t *ctx = u;
+    if (out_needs_alias) *out_needs_alias = false;
+    if (out_map_id) *out_map_id = 0u;
+    if (strcmp(npc, "NPC_East_Guard") == 0 && strcmp(dialog, "dlg1") == 0) {
+        *world = 200u; *index = 1u;
+    } else if (strcmp(npc, "NPC_Guard") == 0 && strcmp(dialog, "dlg2") == 0 &&
+               div_story_runtime_find_alias(ctx->rt, 0u, 0u, 200u, 1u) != NULL) {
+        *world = 201u; *index = 2u;
+    } else {
+        return false;
+    }
+    *entity = 0u; *active = false;
+    return true;
+}
+
+typedef struct {
+    dispatch_log_t log;
+    div_story_runtime_t *rt;
+    bool new_target;
+} sync_alias_ctx_t;
+
+static bool resolve_sync_alias_dialog(void *u, const char *npc, const char *dialog,
+                                      uint32_t *map, uint32_t *entity, uint64_t *world,
+                                      uint32_t *index, bool *active, bool *out_needs_alias)
+{
+    sync_alias_ctx_t *ctx = u;
+    if (out_needs_alias) *out_needs_alias = false;
+    if (strcmp(dialog, "dlg_dup") != 0) return false;
+    if (strcmp(npc, "NPC_Alias_A") == 0) {
+        if (out_needs_alias) *out_needs_alias = true;
+        *world = 100u; *index = 1u;
+    } else if (strcmp(npc, "NPC_Alias_B") == 0 &&
+               div_story_runtime_find_alias(ctx->rt, 0u, 0u, 100u, 1u) != NULL) {
+        *world = ctx->new_target ? 999999u : 101u;
+        *index = ctx->new_target ? 5u : 1u;
+    } else {
+        return false;
+    }
+    *map = 0u; *entity = 0u; *active = false;
+    return true;
+}
+
+typedef struct { uint32_t map_id, nidx; uint64_t wid; } live_target_ctx_t;
+
+static void mutate_target(void *u, const char *npc)
+{
+    live_target_ctx_t *ctx = u;
+    CHECK(strcmp(npc, "NPC_Target") == 0);
+    ctx->map_id = 3u; ctx->wid = 777u; ctx->nidx = 9u;
+}
+
+static bool resolve_live_target(void *u, const char *npc, const char *dialog,
+                                uint32_t *map, uint32_t *entity, uint64_t *world,
+                                uint32_t *index, bool *active, bool *out_needs_alias)
+{
+    live_target_ctx_t *ctx = u;
+    if (out_needs_alias) *out_needs_alias = false;
+    CHECK(strcmp(npc, "NPC_Target") == 0 && strcmp(dialog, "dlg_live") == 0);
+    *map = ctx->map_id; *entity = 1u; *world = ctx->wid; *index = ctx->nidx; *active = false;
+    return true;
+}
+
+typedef struct {
+    div_story_runtime_t *rt;
+    int start_calls, rete_calls, flag_on_first, flag_on_second;
+} ordered_dialog_ctx_t;
+
+static void ordered_start_dialog(void *u, const char *npc, const char *dialog)
+{
+    ordered_dialog_ctx_t *ctx = u;
+    int32_t val = 0;
+    (void)npc; (void)dialog;
+    int flag_set = div_osiris_rt_get_flag(&ctx->rt->osiris_rt, "FLAG_LATER", &val) && val == 1;
+    ++ctx->start_calls;
+    if (ctx->start_calls == 1) ctx->flag_on_first = flag_set;
+    if (ctx->start_calls == 2) ctx->flag_on_second = flag_set;
+}
+
+static void ordered_rete_action(void *u, const char *action)
+{
+    ordered_dialog_ctx_t *ctx = u;
+    (void)action;
+    ++ctx->rete_calls;
+}
+
+typedef struct {
     div_osiris_runtime_t *rt;
     const div_osiris_story_db_t *db;
     uint32_t calls;
@@ -217,10 +397,115 @@ static void build_proc_story(buf_t *b)
     put_u32(b, 2u); /* rule input */
     for (uint32_t i = 0u; i < 21u; ++i) put_u8(b, 0u);
     put_u32(b, 1u); put_xstr(b, "ProcAction");
+    put_u8(b, 1u); put_u8(b, 0u); put_u8(b, 1u); put_u32(b, 0u);
 
     put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "ProcGoal");
     put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
     put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u); /* init, exit, trailer */
+}
+
+static void build_action_arg_story(buf_t *b, bool phantom_header)
+{
+    put_story_header(b);
+    put_u32(b, 0u); put_u32(b, 1u); put_u32(b, 2u);
+    for (uint32_t i = 0u; i < 8u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u); put_u8(b, 1u);
+    for (uint32_t i = 0u; i < 16u; ++i) put_u8(b, 0u);
+    put_xstr(b, "OpenEv"); put_u32(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 2u); put_u32(b, 1u); put_u32(b, 0u);
+    put_xstr(b, "OpenEv"); put_u8(b, 0u); put_u32(b, 1u);
+    put_u32(b, 2u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 7u); put_u32(b, 2u); put_u32(b, 0u); put_xstr(b, "");
+    for (uint32_t i = 0u; i < 12u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u);
+    for (uint32_t i = 0u; i < 21u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u); put_xstr(b, "Open");
+    put_u8(b, 1u); put_u8(b, 1u);
+    if (phantom_header) {
+        put_u8(b, 1u); put_u8(b, 0x30u); put_u32(b, 1u);
+        /* Raw bytes: 02 | 03 00 00 00 | 00 00 00 00 | AD (looks like nt=2, id=3, ref=0, name=""). */
+        put_u32(b, 0x00000302u);
+        put_u8(b, 0u); put_u8(b, 0u); put_u8(b, 0u); put_u8(b, 0u);
+        put_u8(b, 0u); put_u8(b, DIV_OSIRIS_XOR_KEY);
+    } else {
+        put_u8(b, 0u); put_u8(b, 0x30u); put_u32(b, 5u);
+        put_xstr(b, "OBJECT_Test_Door");
+        put_u8(b, 1u); put_u8(b, 0u); put_u8(b, 0u);
+    }
+    put_u8(b, 1u); put_u32(b, 0u);
+    put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "Goal");
+    put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
+    put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u);
+}
+
+static void build_partial_action_arg_story(buf_t *b, uint32_t mode)
+{
+    put_story_header(b);
+    put_u32(b, 0u); put_u32(b, 1u); put_u32(b, 3u);
+    for (uint32_t i = 0u; i < 8u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u); put_u8(b, 1u);
+    for (uint32_t i = 0u; i < 16u; ++i) put_u8(b, 0u);
+    put_xstr(b, "OpenEv"); put_u32(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 2u); put_u32(b, 1u); put_u32(b, 0u);
+    put_xstr(b, "OpenEv"); put_u8(b, 0u); put_u32(b, 1u);
+    put_u32(b, 3u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 2u); put_u32(b, 2u); put_u32(b, 0u);
+    put_xstr(b, "OtherEv"); put_u8(b, 0u); put_u32(b, 0u);
+    put_u8(b, 7u); put_u32(b, 3u); put_u32(b, 0u); put_xstr(b, "");
+    for (uint32_t i = 0u; i < 12u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u);
+    for (uint32_t i = 0u; i < 21u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u); put_xstr(b, "SetLocation");
+    put_u8(b, 1u); put_u8(b, mode == 2u ? 3u : 2u);
+    for (uint32_t i = 0u; i < (mode == 2u ? 3u : 2u); ++i) {
+        put_u8(b, mode == 0u && i == 1u ? 1u : 0u); put_u8(b, 0x30u);
+        put_u32(b, 5u); put_xstr(b, i == 0u ? "OBJECT_Test_Door" : "Var1");
+        if (mode == 0u && i == 1u) {
+            put_u8(b, 0u); put_u8(b, 0u); put_u8(b, 1u);
+            put_u8(b, 0u); put_u8(b, 0u); put_u8(b, 1u);
+        } else {
+            put_u8(b, mode == 1u && i == 1u ? 2u : 1u);
+            put_u8(b, 0u); put_u8(b, 0u);
+        }
+    }
+    put_u8(b, 1u); put_u32(b, 0u);
+    put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "Goal");
+    put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
+    put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u);
+}
+
+static void build_multi_action_story(buf_t *b)
+{
+    put_story_header(b);
+    put_u32(b, 0u); put_u32(b, 1u); put_u32(b, 2u);
+    for (uint32_t i = 0u; i < 8u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u); put_u8(b, 1u);
+    for (uint32_t i = 0u; i < 16u; ++i) put_u8(b, 0u);
+    put_xstr(b, "OpenEv"); put_u32(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 2u); put_u32(b, 1u); put_u32(b, 0u);
+    put_xstr(b, "OpenEv"); put_u8(b, 0u); put_u32(b, 1u);
+    put_u32(b, 2u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 7u); put_u32(b, 2u); put_u32(b, 0u); put_xstr(b, "");
+    for (uint32_t i = 0u; i < 12u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u);
+    for (uint32_t i = 0u; i < 21u; ++i) put_u8(b, 0u);
+    put_u32(b, 2u); put_xstr(b, "Open");
+    put_u8(b, 1u); put_u8(b, 1u);
+    put_u8(b, 0u); put_u8(b, 0x30u); put_u32(b, 5u); put_xstr(b, "OBJECT_Door_1");
+    put_u8(b, 1u); put_u8(b, 0u); put_u8(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u);
+    put_xstr(b, "SetFlag"); put_u8(b, 1u); put_u8(b, 2u);
+    put_u8(b, 0u); put_u8(b, 0x30u); put_u32(b, 5u); put_xstr(b, "FL_DoorOpened");
+    put_u8(b, 1u); put_u8(b, 0u); put_u8(b, 0u);
+    put_u8(b, 0u); put_u8(b, 0x30u); put_u32(b, 1u); put_u32(b, 1u);
+    put_u8(b, 1u); put_u8(b, 0u); put_u8(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u);
+    put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "Goal");
+    put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
+    put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u);
 }
 
 typedef struct {
@@ -270,12 +555,12 @@ int main(void)
     CHECK(bad.goals == NULL && bad.calls == NULL);
 
     /* Exercise div_story_runtime callback bridge */
-    div_story_runtime_t rt = {0};
+    static div_story_runtime_t rt; memset(&rt, 0, sizeof(rt));
     rt.story_db = db;
     rt.has_story_db = true;
     cb_log_t log = {0};
     div_story_callbacks_t cbs = {
-        .on_set_hp = cb_hp, .on_start_dialog = cb_dlg,
+        .on_set_hp = cb_hp, .on_start_dialog = cb_dlg, .on_set_default_dialog = cb_dlg,
         .on_set_trader = cb_tr, .on_quest_update = cb_q, .on_set_flag = cb_flag,
         .on_set_enemy = cb_enemy, .on_rete_action = cb_rete
     };
@@ -290,7 +575,7 @@ int main(void)
     /* Verify Aleroth alias fallback cleanly matches retail npc_name substrings */
     {
         div_osiris_npc_dialog_bind_t alias_bind = {.npc_name = "ALE_Mardaneus_01", .dialog_name = "DLG_Mard"};
-        div_story_runtime_t art = {0};
+        static div_story_runtime_t art; memset(&art, 0, sizeof(art));
         art.has_story_db = true;
         art.story_db.npc_dialog_count = 1;
         art.story_db.npc_dialogs = &alias_bind;
@@ -309,7 +594,7 @@ int main(void)
             { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
             { .id = 2u, .node_type = 7u, .action_name = "SetHitpoints" }
         };
-        div_story_runtime_t bridge = {0};
+        static div_story_runtime_t bridge; memset(&bridge, 0, sizeof(bridge));
         bridge.has_story_db = true;
         bridge.story_db.rete_graph = nodes;
         bridge.story_db.parsed_rete_count = 2u;
@@ -323,7 +608,7 @@ int main(void)
             { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "GlobalFlagSet" },
             { .id = 2u, .node_type = 7u, .action_name = "GlobalClearFlag" }
         };
-        div_story_runtime_t bridge = {0};
+        static div_story_runtime_t bridge; memset(&bridge, 0, sizeof(bridge));
         int32_t value = -1;
         bridge.has_story_db = true;
         bridge.story_db.rete_graph = nodes;
@@ -350,7 +635,7 @@ int main(void)
             { .id = 7u, .node_type = 7u, .action_name = "NotAnd" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 7u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[4];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "First", "Alice", 0, acts, 4) == 0u);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fact", "Alice", 0, acts, 4) == 0u);
@@ -391,7 +676,7 @@ int main(void)
             { .id = 6u, .node_type = 7u, .action_name = "Joined" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 6u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB1", NULL, 0, NULL, 0) == 0u);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB2", NULL, 0, NULL, 0) == 0u);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "DB3", NULL, 0, NULL, 0) == 1u);
@@ -409,7 +694,7 @@ int main(void)
             { .id = 4u, .node_type = 7u, .action_name = "Joined" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         for (int32_t i = 0; i < 45; ++i)
             (void)div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, i, NULL, 0);
@@ -428,7 +713,7 @@ int main(void)
             { .id = 6u, .node_type = 7u, .action_name = "Rule" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 6u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Left", NULL, 0, NULL, 0) == 0u);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Trigger", NULL, 0, NULL, 0) == 1u);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Right", NULL, 0, NULL, 0) == 0u);
@@ -445,7 +730,7 @@ int main(void)
         syn_nodes[3] = (div_osiris_rete_node_t){ .id = 4u, .node_type = 7u, .left_id = 3u, .action_name = "UpdateTime" };
         syn_nodes[4] = (div_osiris_rete_node_t){ .id = 5u, .node_type = 5u, .left_id = 1u, .right_id = 2u, .target_id = 4u };
         div_osiris_story_db_t rdb = { .parsed_rete_count = 5u, .rete_graph = syn_nodes };
-        div_osiris_runtime_t ort;
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osiris_rt_init(&ort);
         div_osi_rt_action_t acts[8];
         /* Only Time active -> AND does not fire */
@@ -456,9 +741,9 @@ int main(void)
         CHECK(nf == 1u && strcmp(acts[0].action_name, "UpdateTime") == 0);
         CHECK(ort.total_rules_fired == 1u && ort.total_steps > 0u && ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
         int32_t fval = 0;
-        div_osiris_rt_set_flag(&ort, "QUEST_FLAG_SYN", 7);
+        CHECK(div_osiris_rt_set_flag(&ort, "QUEST_FLAG_SYN", 7));
         CHECK(div_osiris_rt_get_flag(&ort, "quest_flag_syn", &fval) && fval == 7);
-        div_osiris_rt_set_default_dialog(&ort, "NPC_Hero", "DLG_Updated");
+        CHECK(div_osiris_rt_set_default_dialog(&ort, "NPC_Hero", "DLG_Updated"));
         const char *dd = div_osiris_rt_get_default_dialog(&ort, "npc_hero");
         CHECK(dd != NULL && strcmp(dd, "DLG_Updated") == 0);
         CHECK(div_osiris_rt_has_fact(&ort, "NewHour"));
@@ -473,7 +758,7 @@ int main(void)
             { .id = 4u, .node_type = 7u, .left_id = 3u, .action_name = "Allowed" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
         (void)div_osiris_rt_assert_fact(&ort, "Fact", NULL, 0);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
@@ -489,7 +774,7 @@ int main(void)
             { .id = 5u, .node_type = 7u, .action_name = "Blocked" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 5u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Go", NULL, 0, NULL, 0) == 0u);
     }
 
@@ -502,7 +787,7 @@ int main(void)
             { .id = 4u, .node_type = 7u, .action_name = "Action" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
         (void)div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, 0, NULL, 0);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
@@ -516,7 +801,7 @@ int main(void)
             { .id = 3u, .node_type = 7u, .left_id = 1u, .action_name = "Action" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 3u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
         (void)div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, 0, NULL, 0);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
@@ -530,7 +815,7 @@ int main(void)
             { .id = 3u, .node_type = 7u, .action_name = "Second" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 3u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 2u);
     }
 
@@ -543,7 +828,7 @@ int main(void)
             { .id = 4u, .node_type = 7u, .left_id = 1u, .action_name = "Action" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
         div_osiris_rete_node_t swap = nodes[0]; nodes[0] = nodes[1]; nodes[1] = swap;
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
@@ -559,7 +844,7 @@ int main(void)
         nodes[size] = (div_osiris_rete_node_t){ .id = size + 1u, .node_type = 2u, .target_id = 1u, .name = "Event" };
         nodes[size + 1u] = (div_osiris_rete_node_t){ .id = size + 2u, .node_type = 7u, .left_id = size, .action_name = "Rule" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = size + 2u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         uint32_t fired = div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0);
         CHECK(fired == 1u && ort.total_steps < 512u);
         free(nodes);
@@ -574,7 +859,7 @@ int main(void)
             { .id = 2u, .node_type = 7u, .target_id = 3u, .action_name = "First" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t actions[2];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, actions, 2u) == 2u &&
               actions[0].rule_node_id == 2u && actions[1].rule_node_id == 4u);
@@ -587,7 +872,7 @@ int main(void)
             nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 3u, .left_id = i, .target_id = i + 2u };
         nodes[141] = (div_osiris_rete_node_t){ .id = 142u, .node_type = 7u, .left_id = 141u, .action_name = "End140" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 142u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Chain140", NULL, 0, acts, 1u) == 1u);
         CHECK(strcmp(acts[0].action_name, "End140") == 0);
@@ -598,7 +883,7 @@ int main(void)
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .target_id = 2u, .name = "HighIdx" };
         nodes[16384] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 7u, .action_name = "HighRule" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 16385u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "HighIdx", NULL, 0, acts, 1u) == 1u);
         CHECK(strcmp(acts[0].action_name, "HighRule") == 0);
@@ -615,7 +900,7 @@ int main(void)
             { .id = 5u, .node_type = 7u, .left_id = 1u, .action_name = "Action" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 5u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         (void)div_osiris_rt_fire_event(&ort, &graph, "Fact", NULL, 0, NULL, 0);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
     }
@@ -629,7 +914,7 @@ int main(void)
             { .id = 4u, .node_type = 7u, .left_id = 2u, .right_id = 1u, .action_name = "Second" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         reentrant_ctx_t ctx = { .rt = &ort, .db = &graph };
         CHECK(div_osiris_rt_fire_event_cb(&ort, &graph, "Event", NULL, 0, reentrant_action, &ctx) == 1u && ctx.calls == 1u);
     }
@@ -647,7 +932,7 @@ int main(void)
             { .id = 20u, .node_type = 7u, .left_id = 16u, .action_name = "ChainAction" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 9u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Seed", NULL, 0, NULL, 0) == 0u);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Chain", NULL, 0, NULL, 0) == 1u);
     }
@@ -659,7 +944,7 @@ int main(void)
             { .id = 4u, .node_type = 7u, .action_name = "Unexpected" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Trigger", NULL, 0, NULL, 0) == 0u);
     }
     {
@@ -667,7 +952,7 @@ int main(void)
             { .id = 1u, .node_type = 2u, .name = "Known" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 1u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Known", NULL, 0, NULL, 0) == 0u);
         uint64_t steps_before = ort.total_steps;
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Unknown", NULL, 0, NULL, 0) == 0u);
@@ -681,7 +966,7 @@ int main(void)
             { .id = 3u, .node_type = 7u, .left_id = 2u, .action_name = "Rule" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 1u);
     }
     {
@@ -693,7 +978,7 @@ int main(void)
             { .id = 5u, .node_type = 7u, .left_id = 3u, .action_name = "Rule" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
         div_osiris_rete_node_t swap = nodes[2]; nodes[2] = nodes[3]; nodes[3] = swap;
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Event", NULL, 0, NULL, 0) == 0u);
@@ -707,7 +992,7 @@ int main(void)
             { .id = 5u, .node_type = 7u, .action_name = "Allowed" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t action = {0};
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", NULL, 0, &action, 1u) == 1u);
         CHECK(strcmp(action.action_name, "Allowed") == 0);
@@ -720,7 +1005,7 @@ int main(void)
         for (uint32_t i = 0u; i < rules; ++i)
             nodes[i + 1u] = (div_osiris_rete_node_t){ .id = i + 2u, .node_type = 7u, .left_id = 1u, .action_name = "Rule" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = rules + 1u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fanout", NULL, 0, NULL, 0) <= DIV_OSI_RT_MAX_STEPS);
         CHECK(ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
         free(nodes);
@@ -734,10 +1019,10 @@ int main(void)
             { .id = 4u, .node_type = 7u, .left_id = 2u, .action_name = "FalseBinding" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Start", NULL, 0, NULL, 0) == 0u);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Other", NULL, 0, NULL, 0) == 2u);
-        div_osiris_rt_set_flag(&ort, "Flag", 1);
+        CHECK(div_osiris_rt_set_flag(&ort, "Flag", 1));
         CHECK(div_osiris_rt_assert_fact(&ort, "Fact", NULL, 0));
         div_osiris_rt_init(&ort);
         CHECK(ort.fact_count == 0u && ort.flag_count == 0u && ort.total_steps == 0u);
@@ -747,7 +1032,7 @@ int main(void)
     {
         const char *long_pred_a = "123456789012345678901234567890123456789012345678abcdefghijkl";
         const char *long_pred_b = "123456789012345678901234567890123456789012345678abcdefghijkm";
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_assert_fact(&ort, long_pred_a, NULL, 0));
         CHECK(div_osiris_rt_assert_fact(&ort, long_pred_b, NULL, 0));
         CHECK(ort.fact_count == 2u);
@@ -769,7 +1054,7 @@ int main(void)
             { .id = 6u, .node_type = 2u, .target_id = 3u, .name = "Go" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 6u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Go", NULL, 0, NULL, 0) == 1u);
     }
     /* The negated entry edge is outside the positive cycle. */
@@ -782,7 +1067,7 @@ int main(void)
             { .id = 5u, .node_type = 7u, .action_name = "Allowed" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t action = {0};
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check", NULL, 0, &action, 1u) == 1u);
         CHECK(strcmp(action.action_name, "Allowed") == 0);
@@ -803,7 +1088,7 @@ int main(void)
         nodes[65] = (div_osiris_rete_node_t){ .id = 66u, .node_type = 7u,
                                                .left_id = 64u, .right_id = 65u, .action_name = "Diamond" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 66u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Dia", NULL, 0, NULL, 0) == 1u);
         CHECK(ort.total_steps < 256u);
     }
@@ -817,7 +1102,7 @@ int main(void)
         nodes[602] = (div_osiris_rete_node_t){ .id = 603u, .node_type = 2u, .target_id = 604u, .name = "Fan" };
         nodes[603] = (div_osiris_rete_node_t){ .id = 604u, .node_type = 7u, .left_id = 603u, .action_name = "Direct" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 604u };
-        div_osiris_runtime_t ort = {0}; div_osi_rt_action_t acts[1];
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort)); div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fan", NULL, 0, acts, 1u) == 1u);
         CHECK(strcmp(acts[0].action_name, "Direct") == 0);
     }
@@ -828,7 +1113,7 @@ int main(void)
         nodes[17433].target_id = 17435u;
         nodes[17434] = (div_osiris_rete_node_t){ .id = 17435u, .node_type = 7u, .left_id = 17434u, .action_name = "LastMany" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 17500u };
-        div_osiris_runtime_t ort = {0}; div_osi_rt_action_t acts[1];
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort)); div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Many", NULL, 0, acts, 1u) == 1u);
         CHECK(strcmp(acts[0].action_name, "LastMany") == 0);
         free(nodes);
@@ -841,7 +1126,7 @@ int main(void)
         nodes[201] = (div_osiris_rete_node_t){ .id = 202u, .node_type = 7u, .left_id = 201u, .action_name = "Deep200" };
         nodes[202] = (div_osiris_rete_node_t){ .id = 203u, .node_type = 2u, .target_id = 202u, .name = "Check200" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 203u };
-        div_osiris_runtime_t ort = {0}; div_osi_rt_action_t acts[1];
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort)); div_osi_rt_action_t acts[1];
         (void)div_osiris_rt_fire_event(&ort, &graph, "Seed200", NULL, 0, NULL, 0);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Check200", NULL, 0, acts, 1u) == 1u);
         CHECK(strcmp(acts[0].action_name, "Deep200") == 0);
@@ -854,7 +1139,7 @@ int main(void)
         nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 7u, .target_id = 3u, .action_name = "First" };
         nodes[2] = (div_osiris_rete_node_t){ .id = 3u, .node_type = 7u, .action_name = "Second" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         free_graph_ctx_t ctx = { .db = &graph };
         uint32_t fired = div_osiris_rt_fire_event_cb(&ort, &graph, "FreeEv", NULL, 0, free_graph_action, &ctx);
         CHECK(fired == 2u && ctx.calls == 2u);
@@ -875,7 +1160,7 @@ int main(void)
         }
         nodes[52] = (div_osiris_rete_node_t){ .id = 53u, .node_type = 7u, .left_id = a, .action_name = "CycEnd" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 53u };
-        div_osiris_runtime_t ort = {0}; div_osi_rt_action_t acts[1];
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort)); div_osi_rt_action_t acts[1];
         (void)div_osiris_rt_fire_event(&ort, &graph, "CycSeed", NULL, 0, NULL, 0);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "CycGo", NULL, 0, acts, 1u) == 1u);
         CHECK(strcmp(acts[0].action_name, "CycEnd") == 0);
@@ -890,7 +1175,7 @@ int main(void)
             { .id = 5u, .node_type = 3u }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t actions[2];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Order", NULL, 0, actions, 2u) == 2u);
         CHECK(actions[0].rule_node_id == 3u && actions[1].rule_node_id == 4u);
@@ -906,7 +1191,7 @@ int main(void)
             { .id = 5u, .node_type = 3u }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 6u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t actions[2];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Order2", NULL, 0, actions, 2u) == 2u &&
               actions[0].rule_node_id == 3u && actions[1].rule_node_id == 4u);
@@ -923,7 +1208,7 @@ int main(void)
             { .id = 7u, .node_type = 3u }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 7u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t actions[2];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "CycOrd", NULL, 0, actions, 2u) == 2u &&
               actions[0].rule_node_id == 5u && actions[1].rule_node_id == 6u);
@@ -944,7 +1229,7 @@ int main(void)
         nodes[NODE_COUNT - 1] = (div_osiris_rete_node_t){ .id = 3u + COUNT * 2u,
             .node_type = 7u, .left_id = 2u + COUNT * 2u, .action_name = "Reached" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Ev", NULL, 0, acts, 1u) == 1u &&
               strcmp(acts[0].action_name, "Reached") == 0 && ort.total_steps < 500u);
@@ -959,7 +1244,7 @@ int main(void)
             { .id = 4u, .node_type = 7u, .action_name = "BadRule" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Ev", NULL, 0, acts, 1u) == 0u);
     }
@@ -971,7 +1256,7 @@ int main(void)
             { .id = 4u, .node_type = 7u, .left_id = 2u, .action_name = "Second" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Tie", NULL, 0, acts, 1u) == 2u &&
               acts[0].rule_node_id == 3u && strcmp(acts[0].action_name, "First") == 0);
@@ -989,7 +1274,7 @@ int main(void)
                 .node_type = 7u, .left_id = 2u, .right_id = 2u + COUNT, .action_name = "Leaf" };
         }
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fan", NULL, 0, acts, 1u) == 0u);
         free(nodes);
@@ -1008,7 +1293,7 @@ int main(void)
                 .left_id = 1u, .right_id = 4u };
         }
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Ev", NULL, 0, acts, 1u) == 1u &&
               strcmp(acts[0].action_name, "TargetWon") == 0 && ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
@@ -1026,7 +1311,7 @@ int main(void)
         nodes[1001] = (div_osiris_rete_node_t){ .id = 1002u, .node_type = 7u,
             .left_id = 1001u, .action_name = "PChainEnd" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         uint32_t fired = div_osiris_rt_fire_event(&ort, &graph, "PChain", NULL, 0, acts, 1u);
         CHECK(fired == 1u && strcmp(acts[0].action_name, "PChainEnd") == 0 && ort.total_steps <= 1002u);
@@ -1039,7 +1324,7 @@ int main(void)
             { .id = 3u, .node_type = 7u, .action_name = "RMarkDone" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         uint32_t fired = div_osiris_rt_fire_event(&ort, &graph, "RMark", NULL, 0, acts, 1u);
         CHECK(fired == 1u && (ort.active_node_marks[2u >> 5] & (UINT32_C(1) << (2u & 31u))) != 0u);
@@ -1053,7 +1338,7 @@ int main(void)
             { .id = 4u, .node_type = 3u, .target_id = 3u }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Ev", NULL, 0, NULL, 0) == 0u && ort.total_steps == 2u);
     }
 
@@ -1070,7 +1355,7 @@ int main(void)
             nodes[5u + i] = (div_osiris_rete_node_t){ .id = 6u + i, .node_type = 3u,
                 .target_id = i + 1u < 4096u ? 7u + i : 0u };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "Burst", NULL, 0, acts, 1u) == 1u &&
               strcmp(acts[0].action_name, "EarlyNotAnd") == 0 && ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
@@ -1086,7 +1371,7 @@ int main(void)
             { .id = 5u, .node_type = 7u, .action_name = "LaterRule" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[2];
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "CycFirst", NULL, 0, acts, 2u) == 2u &&
               acts[0].rule_node_id == 3u && acts[1].rule_node_id == 5u);
@@ -1107,7 +1392,7 @@ int main(void)
         nodes[40] = (div_osiris_rete_node_t){ .id = 41u, .node_type = 7u, .action_name = "SavedRule", .left_id = 39u, .right_id = 42u };
         nodes[41] = (div_osiris_rete_node_t){ .id = 42u, .node_type = 3u };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 42u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];
         (void)div_osiris_rt_fire_event(&ort, &graph, "SavedFact", NULL, 0, NULL, 0);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "NegDia", NULL, 0, acts, 1u) == 1u &&
@@ -1124,12 +1409,83 @@ int main(void)
         CHECK(graph.parsed_rete_count == 3u);
         CHECK(strcmp(graph.rete_graph[0].name, "EvStart") == 0 && graph.rete_graph[0].is_proc == 0u);
         CHECK(strcmp(graph.rete_graph[1].name, "SubProc") == 0 && graph.rete_graph[1].is_proc == 1u);
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t action;
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "SubProc", NULL, 0, NULL, 0) == 0u);
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "EvStart", NULL, 0, &action, 1u) == 1u);
         CHECK(strcmp(action.action_name, "ProcAction") == 0);
         div_story000_db_free(&graph);
+    }
+
+    {
+        buf_t story;
+        build_action_arg_story(&story, false);
+        div_osiris_story_db_t graph = {0};
+        CHECK(div_story000_parse_full(story.data, story.len, &graph) == DIV_OK);
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        CHECK(ort != NULL);
+        div_osi_rt_action_t act;
+        uint32_t fired = div_osiris_rt_fire_event(ort, &graph, "OpenEv", NULL, 0, &act, 1u);
+        CHECK(fired == 1u);
+        CHECK(strcmp(act.action_name, "Open") == 0);
+        CHECK(strcmp(act.arg0, "OBJECT_Test_Door") == 0);
+        free(ort);
+        div_story000_db_free(&graph);
+        free(story.data);
+    }
+
+    {
+        buf_t story;
+        build_action_arg_story(&story, true);
+        div_osiris_story_db_t graph = {0};
+        div_status_t st = div_story000_parse_full(story.data, story.len, &graph);
+        CHECK(st == DIV_OK && graph.parsed_rete_count == 2u);
+        div_story000_db_free(&graph);
+        free(story.data);
+    }
+
+    {
+        buf_t story;
+        for (uint32_t mode = 0u; mode < 3u; ++mode) {
+            build_partial_action_arg_story(&story, mode);
+            div_osiris_story_db_t graph = {0};
+            if (mode == 1u) {
+                CHECK(div_story000_parse_full(story.data, story.len, &graph) == DIV_ERR_INVALID);
+                div_story000_db_free(&graph);
+                free(story.data);
+                continue;
+            }
+            CHECK(div_story000_parse_full(story.data, story.len, &graph) == DIV_OK);
+            CHECK(graph.parsed_rete_count >= 3u);
+            const div_osiris_rete_node_t *rn = NULL;
+            for (uint32_t i = 0u; i < graph.parsed_rete_count; ++i) {
+                if (graph.rete_graph[i].node_type == 7u) rn = &graph.rete_graph[i];
+            }
+            CHECK(rn != NULL);
+            CHECK(strcmp(rn->action_name, "SetLocation") == 0 && rn->action_arg0[0] == '\0' &&
+                  rn->action_arg1[0] == '\0' && rn->action_has_iarg == 0u);
+            div_story000_db_free(&graph);
+            free(story.data);
+        }
+    }
+
+    {
+        buf_t story;
+        build_multi_action_story(&story);
+        div_osiris_story_db_t graph = {0};
+        CHECK(div_story000_parse_full(story.data, story.len, &graph) == DIV_OK);
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        CHECK(ort != NULL);
+        div_osi_rt_action_t acts[4];
+        uint32_t fired = div_osiris_rt_fire_event(ort, &graph, "OpenEv", NULL, 0, acts, 4u);
+        CHECK(fired == 2u);
+        CHECK(ort->total_rules_fired == 1u);
+        CHECK(strcmp(acts[0].action_name, "Open") == 0 && strcmp(acts[0].arg0, "OBJECT_Door_1") == 0);
+        CHECK(strcmp(acts[1].action_name, "SetFlag") == 0 && strcmp(acts[1].arg0, "FL_DoorOpened") == 0 &&
+              acts[1].has_iarg == 1u && acts[1].iarg == 1);
+        free(ort);
+        div_story000_db_free(&graph);
+        free(story.data);
     }
 
     {
@@ -1139,7 +1495,7 @@ int main(void)
             { .id = 3u, .node_type = 7u, .action_name = "RouteAction" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
-        div_osiris_runtime_t ort = {0};
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "RouteStart", NULL, 0, NULL, 0) == 0u);
         CHECK(div_osiris_rt_assert_fact(&ort, "RouteDB", NULL, 0));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "RouteStart", NULL, 0, NULL, 0) == 1u);
@@ -1162,7 +1518,7 @@ int main(void)
         };
         for (uint32_t i = 0u; i < 2u; ++i) {
             nodes[2] = conditions[i];
-            div_osiris_runtime_t ort = {0};
+            static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
             div_osi_rt_action_t action;
             CHECK(div_osiris_rt_fire_event(&ort, &graph, "Active", NULL, 0, NULL, 0) == 0u);
             CHECK(div_osiris_rt_fire_event(&ort, &graph, "Inactive", NULL, 0, &action, 1u) == 1u);
@@ -1180,19 +1536,19 @@ int main(void)
         div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
         div_osiris_runtime_t *dst = calloc(1u, sizeof(*dst));
         CHECK(ort != NULL && dst != NULL);
-        div_osiris_rt_set_flag(ort, long_a, 11);
-        div_osiris_rt_set_flag(ort, long_b, 22);
-        div_osiris_rt_set_flag(ort, long_a, 33);
-        div_osiris_rt_set_flag(ort, long_b, 44);
+        CHECK(div_osiris_rt_set_flag(ort, long_a, 11));
+        CHECK(div_osiris_rt_set_flag(ort, long_b, 22));
+        CHECK(div_osiris_rt_set_flag(ort, long_a, 33));
+        CHECK(div_osiris_rt_set_flag(ort, long_b, 44));
         int32_t value = 0;
         CHECK(ort->flag_count == 2u);
         CHECK(div_osiris_rt_get_flag(ort, long_a, &value) && value == 33);
         CHECK(div_osiris_rt_get_flag(ort, long_b, &value) && value == 44);
         CHECK(div_osiris_rt_get_flag(ort, upper_a, &value) && value == 33);
-        div_osiris_rt_set_default_dialog(ort, long_a, "First");
-        div_osiris_rt_set_default_dialog(ort, long_b, "Second");
-        div_osiris_rt_set_default_dialog(ort, long_a, dialog);
-        div_osiris_rt_set_default_dialog(ort, long_b, "Updated");
+        CHECK(div_osiris_rt_set_default_dialog(ort, long_a, "First"));
+        CHECK(div_osiris_rt_set_default_dialog(ort, long_b, "Second"));
+        CHECK(div_osiris_rt_set_default_dialog(ort, long_a, dialog));
+        CHECK(div_osiris_rt_set_default_dialog(ort, long_b, "Updated"));
         CHECK(ort->defdlg_count == 2u);
         const char *got = div_osiris_rt_get_default_dialog(ort, long_a);
         CHECK(got != NULL && strlen(got) == 60u && strcmp(got, dialog) == 0);
@@ -1207,15 +1563,15 @@ int main(void)
         memcpy(k200b, k200a, sizeof(k200a)); k200b[199] = 'b';
         k200a[199] = 'a';
         memset(dlg70, (int)'D', 70u); dlg70[70] = '\0';
-        div_osiris_rt_set_flag(ort, k200a, 1);
-        div_osiris_rt_set_flag(ort, k200b, 2);
-        div_osiris_rt_set_flag(ort, k200a, 3);
+        CHECK(div_osiris_rt_set_flag(ort, k200a, 1));
+        CHECK(div_osiris_rt_set_flag(ort, k200b, 2));
+        CHECK(div_osiris_rt_set_flag(ort, k200a, 3));
         CHECK(ort->flag_count == 4u);
         CHECK(div_osiris_rt_get_flag(ort, k200a, &value) && value == 3);
         CHECK(div_osiris_rt_get_flag(ort, k200b, &value) && value == 2);
         CHECK(div_osiris_rt_assert_fact(ort, k200a, k200b, 42));
         CHECK(div_osiris_rt_has_fact(ort, k200a));
-        div_osiris_rt_set_default_dialog(ort, k200a, dlg70);
+        CHECK(div_osiris_rt_set_default_dialog(ort, k200a, dlg70));
         got = div_osiris_rt_get_default_dialog(ort, k200a);
         CHECK(got != NULL && strlen(got) == 63u && strncmp(got, dlg70, 63u) == 0);
         CHECK(ort->fact_count == 2u && ort->defdlg_count == 3u);
@@ -1228,6 +1584,7 @@ int main(void)
         CHECK(buf != NULL);
         CHECK(div_osiris_rt_serialize(ort, buf, sz, &written) == DIV_OK && written == sz);
         CHECK(div_osiris_rt_deserialize(NULL, buf, sz) == DIV_OK);
+        memset(dst, 0xA5, sizeof(*dst));
         CHECK(div_osiris_rt_deserialize(dst, buf, sz) == DIV_OK);
         CHECK(dst->fact_count == 2u && div_osiris_rt_has_fact(dst, k200a));
         CHECK(dst->flag_count == 4u && div_osiris_rt_get_flag(dst, long_a, &value) && value == 33);
@@ -1243,6 +1600,7 @@ int main(void)
         CHECK(got != NULL && strcmp(got, "Updated") == 0);
         CHECK(dst->total_steps == 17u && dst->total_rules_fired == 5u);
         CHECK(memcmp(dst->active_node_marks, ort->active_node_marks, sizeof(ort->active_node_marks)) == 0);
+        CHECK(div_osiris_rt_deserialize(dst, buf, sz) == DIV_OK);
         CHECK(div_osiris_rt_deserialize(dst, buf, sz - 1u) != DIV_OK && dst->total_steps == 17u);
         uint8_t *trailing = malloc(sz + 1u);
         CHECK(trailing != NULL);
@@ -1288,7 +1646,556 @@ int main(void)
         div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
         CHECK(ort != NULL);
         CHECK(div_osiris_rt_fire_event(ort, &graph, "InvEv", NULL, 0, NULL, 0u) == 0u);
+        nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 6u };
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "InvEv", NULL, 0, NULL, 0u) == 0u);
         free(ort);
+    }
+
+    {
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        div_osiris_runtime_t *dst = calloc(1u, sizeof(*dst));
+        CHECK(ort != NULL && dst != NULL);
+        char key[48], dialog[48];
+        CHECK(div_osiris_rt_set_flag(ort, "Flag0", 0));
+        CHECK(div_osiris_rt_set_default_dialog(ort, "Npc0", "Dialog0"));
+        const char *p0 = div_osiris_rt_get_default_dialog(ort, "Npc0");
+        CHECK(p0 != NULL && strcmp(p0, "Dialog0") == 0);
+        for (uint32_t i = 1u; i < DIV_OSI_RT_MAX_FLAGS; ++i) {
+            (void)snprintf(key, sizeof(key), "Flag%u", i);
+            CHECK(div_osiris_rt_set_flag(ort, key, (int32_t)i));
+        }
+        for (uint32_t i = 1u; i < DIV_OSI_RT_MAX_DEF_DLGS; ++i) {
+            (void)snprintf(key, sizeof(key), "Npc%u", i);
+            (void)snprintf(dialog, sizeof(dialog), "Dialog%u", i);
+            CHECK(div_osiris_rt_set_default_dialog(ort, key, dialog));
+        }
+        CHECK(p0 == div_osiris_rt_get_default_dialog(ort, "Npc0") && strcmp(p0, "Dialog0") == 0);
+        CHECK(!div_osiris_rt_set_flag(ort, "Flag1024", 1024));
+        CHECK(!div_osiris_rt_set_default_dialog(ort, "Npc1024", "Dialog1024"));
+        CHECK(ort->flag_count == DIV_OSI_RT_MAX_FLAGS && ort->defdlg_count == DIV_OSI_RT_MAX_DEF_DLGS);
+        int32_t value;
+        CHECK(div_osiris_rt_get_flag(ort, "Flag0", &value) && value == 0);
+        CHECK(div_osiris_rt_get_default_dialog(ort, "Npc0") == p0 && strcmp(p0, "Dialog0") == 0);
+        CHECK(div_osiris_rt_set_default_dialog(ort, "Npc1", p0));
+        CHECK(strcmp(div_osiris_rt_get_default_dialog(ort, "Npc1"), "Dialog0") == 0);
+        CHECK(div_osiris_rt_set_flag(ort, "Flag0", 9999));
+        CHECK(div_osiris_rt_set_default_dialog(ort, "Npc0", "Updated0"));
+        CHECK(div_osiris_rt_get_flag(ort, "Flag0", &value) && value == 9999);
+        CHECK(strcmp(div_osiris_rt_get_default_dialog(ort, "Npc0"), "Updated0") == 0);
+        size_t size = 0u, written = 0u;
+        CHECK(div_osiris_rt_serialize(ort, NULL, 0u, &size) == DIV_OK);
+        uint8_t *serialized = malloc(size);
+        CHECK(serialized != NULL);
+        CHECK(div_osiris_rt_serialize(ort, serialized, size, &written) == DIV_OK && written == size);
+        CHECK(div_osiris_rt_deserialize(dst, serialized, size) == DIV_OK);
+        CHECK(dst->flag_count == DIV_OSI_RT_MAX_FLAGS && dst->defdlg_count == DIV_OSI_RT_MAX_DEF_DLGS);
+        CHECK(div_osiris_rt_get_flag(dst, "Flag0", &value) && value == 9999);
+        CHECK(strcmp(div_osiris_rt_get_default_dialog(dst, "Npc0"), "Updated0") == 0);
+        CHECK(div_osiris_rt_get_flag(dst, "Flag1023", &value) && value == 1023);
+        CHECK(strcmp(div_osiris_rt_get_default_dialog(dst, "Npc1023"), "Dialog1023") == 0);
+        free(serialized);
+        free(dst);
+        free(ort);
+    }
+
+    {
+        div_story_runtime_t *srt = calloc(1u, sizeof(*srt));
+        CHECK(srt != NULL);
+        dispatch_log_t log = {0};
+        const div_story_callbacks_t cbs = {
+            .on_open_door = log_open, .on_set_flag = log_flag, .on_teleport = log_tp,
+            .on_quest_update = log_quest, .on_set_default_dialog = log_default_dialog,
+            .on_start_dialog = log_start_dialog, .on_resurrect = log_resurrect,
+            .on_rete_action = log_rete
+        };
+        div_osi_rt_action_t act = {0};
+        int32_t v = 0;
+        strcpy(act.action_name, "Open"); strcpy(act.arg0, "OBJECT_Cell_Door");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.open_calls == 1 && strcmp(log.last_open, "OBJECT_Cell_Door") == 0);
+
+        strcpy(act.action_name, "SetFlag"); strcpy(act.arg0, "Quest_Flag"); act.has_iarg = 1; act.iarg = 7;
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.flag_calls == 1 && strcmp(log.last_flag, "Quest_Flag") == 0 && log.last_flag_val == 7);
+        CHECK(div_osiris_rt_get_flag(&srt->osiris_rt, "Quest_Flag", &v) && v == 7);
+
+        act = (div_osi_rt_action_t){0};
+        strcpy(act.action_name, "SetDialogEvent"); strcpy(act.arg0, "DLG_Lanilor"); strcpy(act.arg1, "HealDone");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.flag_calls == 2 && strcmp(log.last_flag, "HealDone") == 0 && log.last_flag_val == 1);
+        CHECK(div_osiris_rt_get_flag(&srt->osiris_rt, "HealDone", &v) && v == 1);
+
+        strcpy(act.action_name, "TeleportToLocation"); strcpy(act.arg0, "PLAYER"); strcpy(act.arg1, "LOC_Aleroth");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.tp_calls == 1 && strcmp(log.last_tp, "LOC_Aleroth") == 0);
+        strcpy(act.arg0, "NPC_Lanilor");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.tp_calls == 1);
+
+        strcpy(act.action_name, "SetQuestCompleted"); strcpy(act.arg0, "Quest_A");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.quest_calls == 1 && strcmp(log.last_quest, "Quest_A") == 0 && log.last_qstat == 2);
+
+        strcpy(act.action_name, "DefaultDialog"); strcpy(act.arg0, "NPC_Lanilor"); strcpy(act.arg1, "DLG_After");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.defdlg_calls == 1 && log.startdlg_calls == 0 && strcmp(log.last_dlg, "DLG_After") == 0);
+        const char *dialog = div_osiris_rt_get_default_dialog(&srt->osiris_rt, "NPC_Lanilor");
+        CHECK(dialog != NULL && strcmp(dialog, "DLG_After") == 0);
+
+        const div_story_callbacks_t default_only_cbs = {
+            .on_set_default_dialog = NULL, .on_start_dialog = log_start_dialog
+        };
+        strcpy(act.arg0, "NPC_DefaultOnly"); strcpy(act.arg1, "DLG_DefaultOnly");
+        int startdlg_calls = log.startdlg_calls;
+        div_story_runtime_dispatch_rete_action(srt, &act, &default_only_cbs, &log);
+        dialog = div_osiris_rt_get_default_dialog(&srt->osiris_rt, "NPC_DefaultOnly");
+        CHECK(log.startdlg_calls == startdlg_calls && dialog != NULL && strcmp(dialog, "DLG_DefaultOnly") == 0);
+
+        strcpy(act.arg0, "NPC_Lanilor");
+        strcpy(act.action_name, "StartDialog"); strcpy(act.arg1, "DLG_Urgent");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.startdlg_calls == 1 && log.defdlg_calls == 1 && strcmp(log.last_start_dlg, "DLG_Urgent") == 0);
+        dialog = div_osiris_rt_get_default_dialog(&srt->osiris_rt, "NPC_Lanilor");
+        CHECK(dialog != NULL && strcmp(dialog, "DLG_Urgent") == 0);
+
+        strcpy(act.action_name, "Resurrect");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.res_calls == 1 && strcmp(log.last_res, "NPC_Lanilor") == 0);
+        CHECK(log.rete_calls == 9);
+        div_story_runtime_free(srt);
+        free(srt);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char action_strings[] = "\0GlobalFlagSet\0FLAG_AFTER_DUP\0StartDialog\0Dup Display Name\0dlg_dup";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("GlobalFlagSet"), .has_iarg = 1u, .iarg = 1 },
+            { .name_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_AFTER_DUP"),
+              .arg0_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_AFTER_DUP") + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_AFTER_DUP") + sizeof("StartDialog") + sizeof("Dup Display Name") }
+        };
+        static div_story_runtime_t dup_rt;
+        dup_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*dup_rt.pending_dialogs));
+        CHECK(dup_rt.pending_dialogs != NULL);
+        for (uint32_t i = 0u; i < DIV_STORY_MAX_PENDING_DIALOGS; ++i) {
+            div_story_pending_dialog_t *entry = &dup_rt.pending_dialogs[i];
+            entry->world_instance_id = 100u + i; entry->npc_index = 1u;
+            strcpy(entry->npc_name, "NPC_Dup"); strcpy(entry->dialog_name, "dlg_dup");
+        }
+        dup_rt.pending_dialog_count = dup_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+        dup_rt.has_story_db = true;
+        dup_rt.story_db.rete_graph = nodes; dup_rt.story_db.parsed_rete_count = 2u;
+        dup_rt.story_db.rete_actions = actions; dup_rt.story_db.rete_action_count = 2u;
+        dup_rt.story_db.rete_action_strings = action_strings;
+        dup_rt.story_db.rete_action_strings_len = sizeof(action_strings);
+        dispatch_log_t dup_log = {0};
+        const div_story_callbacks_t dup_cbs = {
+            .on_resolve_dialog_target = resolve_dup_dialog, .on_start_dialog = log_start_dialog
+        };
+        int32_t value = 0;
+        CHECK(div_story_runtime_fire_event(&dup_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0,
+                                           &dup_cbs, &dup_log) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(div_osiris_rt_get_flag(&dup_rt.osiris_rt, "FLAG_AFTER_DUP", &value) && value == 1);
+        dup_rt.has_story_db = false;
+        div_story_runtime_free(&dup_rt);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char action_strings[] = "\0DefaultDialog\0NPC_East_Guard\0dlg1\0StartDialog\0NPC_Guard\0dlg2";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("DefaultDialog"),
+              .arg1_off = 1u + sizeof("DefaultDialog") + sizeof("NPC_East_Guard") },
+            { .name_off = 1u + sizeof("DefaultDialog") + sizeof("NPC_East_Guard") + sizeof("dlg1"),
+              .arg0_off = 1u + sizeof("DefaultDialog") + sizeof("NPC_East_Guard") + sizeof("dlg1") + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("DefaultDialog") + sizeof("NPC_East_Guard") + sizeof("dlg1") + sizeof("StartDialog") + sizeof("NPC_Guard") }
+        };
+        static div_story_runtime_t alias_rt;
+        alias_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*alias_rt.pending_dialogs));
+        CHECK(alias_rt.pending_dialogs != NULL);
+        for (uint32_t i = 0u; i < DIV_STORY_MAX_PENDING_DIALOGS; ++i) {
+            div_story_pending_dialog_t *entry = &alias_rt.pending_dialogs[i];
+            entry->world_instance_id = 100u + i; entry->npc_index = 1u;
+            strcpy(entry->npc_name, "NPC_Dup"); strcpy(entry->dialog_name, "dlg_dup");
+        }
+        alias_rt.pending_dialog_count = alias_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+        alias_rt.has_story_db = true;
+        alias_rt.story_db.rete_graph = nodes; alias_rt.story_db.parsed_rete_count = 2u;
+        alias_rt.story_db.rete_actions = actions; alias_rt.story_db.rete_action_count = 2u;
+        alias_rt.story_db.rete_action_strings = action_strings;
+        alias_rt.story_db.rete_action_strings_len = sizeof(action_strings);
+        alias_dialog_ctx_t ctx = { .rt = &alias_rt };
+        const div_story_callbacks_t alias_cbs = {
+            .on_resolve_dialog_target = resolve_alias_dialog,
+            .on_set_default_dialog = alias_default_dialog, .on_start_dialog = log_start_dialog
+        };
+        uint32_t result = div_story_runtime_fire_event(&alias_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0,
+                                                       &alias_cbs, &ctx);
+        CHECK(result != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.log.defdlg_calls == 1 && ctx.log.startdlg_calls == 1);
+        CHECK(alias_rt.pending_dialog_count == DIV_STORY_MAX_PENDING_DIALOGS);
+        CHECK(alias_rt.pending_dialogs[0].world_instance_id == 101u);
+        CHECK(alias_rt.pending_dialogs[DIV_STORY_MAX_PENDING_DIALOGS - 1u].world_instance_id == 201u &&
+              alias_rt.pending_dialogs[DIV_STORY_MAX_PENDING_DIALOGS - 1u].npc_index == 2u);
+        alias_rt.has_story_db = false;
+        div_story_runtime_free(&alias_rt);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_name = "StartDialog",
+              .action_arg0 = "NPC_New", .action_arg1 = "dlg_new" }
+        };
+        static div_story_runtime_t full_rt;
+        full_rt.has_story_db = true;
+        full_rt.story_db.rete_graph = nodes; full_rt.story_db.parsed_rete_count = 2u;
+        for (uint32_t i = 0u; i < DIV_OSI_RT_MAX_DEF_DLGS; ++i) {
+            char npc[32];
+            (void)snprintf(npc, sizeof(npc), "NPC_%u", i);
+            CHECK(div_osiris_rt_set_default_dialog(&full_rt.osiris_rt, npc, "dlg_existing"));
+        }
+        dispatch_log_t full_log = {0};
+        const div_story_callbacks_t full_cbs = {
+            .on_start_dialog = log_start_dialog, .on_rete_action = log_rete
+        };
+        const char *names[] = { "StartDialog", "StartDialogForNpc" };
+        for (size_t i = 0u; i < 2u; ++i) {
+            strcpy(nodes[1].action_name, names[i]);
+            CHECK(div_story_runtime_fire_event(&full_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0,
+                                               &full_cbs, &full_log) == DIV_OSI_RT_FIRE_OOM);
+            CHECK(full_log.startdlg_calls == 0 && full_log.rete_calls == 0);
+            div_osi_rt_action_t act = {0};
+            strcpy(act.action_name, names[i]); strcpy(act.arg0, "NPC_New"); strcpy(act.arg1, "dlg_new");
+            div_story_runtime_dispatch_rete_action(&full_rt, &act, &full_cbs, &full_log);
+            CHECK(full_log.startdlg_calls == 0 && full_log.rete_calls == 0);
+        }
+        full_rt.has_story_db = false;
+        div_story_runtime_free(&full_rt);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char strings[] = "\0Resurrect\0NPC_Target\0StartDialog\0dlg_live";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("Resurrect") },
+            { .name_off = 1u + sizeof("Resurrect") + sizeof("NPC_Target"),
+              .arg0_off = 1u + sizeof("Resurrect"),
+              .arg1_off = 1u + sizeof("Resurrect") + sizeof("NPC_Target") + sizeof("StartDialog") }
+        };
+        static div_story_runtime_t live_rt;
+        live_rt.has_story_db = true;
+        live_rt.story_db.rete_graph = nodes; live_rt.story_db.parsed_rete_count = 2u;
+        live_rt.story_db.rete_actions = actions; live_rt.story_db.rete_action_count = 2u;
+        live_rt.story_db.rete_action_strings = strings; live_rt.story_db.rete_action_strings_len = sizeof(strings);
+        live_target_ctx_t ctx = {0};
+        const div_story_callbacks_t cbs = { .on_resurrect = mutate_target, .on_resolve_dialog_target = resolve_live_target, .on_start_dialog = noop_start_dialog };
+        CHECK(div_story_runtime_fire_event(&live_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &ctx) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(live_rt.pending_dialog_count == 1u);
+        CHECK(live_rt.pending_dialogs[0].map_id == 3u && live_rt.pending_dialogs[0].world_instance_id == 777u &&
+              live_rt.pending_dialogs[0].npc_index == 9u);
+        live_rt.has_story_db = false;
+        div_story_runtime_free(&live_rt);
+    }
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char strings[] = "\0GlobalFlagSet\0FLAG_NO_RESOLVER\0StartDialog\0NPC_Log\0dlg_log";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("GlobalFlagSet"), .has_iarg = 1u, .iarg = 1 },
+            { .name_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_NO_RESOLVER"),
+              .arg0_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_NO_RESOLVER") + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_NO_RESOLVER") + sizeof("StartDialog") + sizeof("NPC_Log") }
+        };
+        static div_story_runtime_t queue_rt;
+        queue_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*queue_rt.pending_dialogs));
+        CHECK(queue_rt.pending_dialogs != NULL);
+        queue_rt.pending_dialog_count = queue_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+        queue_rt.has_story_db = true;
+        queue_rt.story_db.rete_graph = nodes; queue_rt.story_db.parsed_rete_count = 2u;
+        queue_rt.story_db.rete_actions = actions; queue_rt.story_db.rete_action_count = 2u;
+        queue_rt.story_db.rete_action_strings = strings; queue_rt.story_db.rete_action_strings_len = sizeof(strings);
+        dispatch_log_t log = {0};
+        const div_story_callbacks_t cbs = { .on_start_dialog = log_start_dialog };
+        int32_t value = 0;
+        CHECK(div_story_runtime_fire_event(&queue_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &log) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(div_osiris_rt_get_flag(&queue_rt.osiris_rt, "FLAG_NO_RESOLVER", &value) && value == 1);
+        CHECK(log.startdlg_calls == 1 && queue_rt.pending_dialog_count == DIV_STORY_MAX_PENDING_DIALOGS);
+        queue_rt.has_story_db = false;
+        div_story_runtime_free(&queue_rt);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char strings[] = "\0StartDialog\0NPC_Same\0dlg_same";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_Same") },
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_Same") }
+        };
+        static div_story_runtime_t same_rt;
+        same_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*same_rt.pending_dialogs));
+        CHECK(same_rt.pending_dialogs != NULL);
+        same_rt.pending_dialog_count = DIV_STORY_MAX_PENDING_DIALOGS - 1u;
+        same_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+        same_rt.has_story_db = true;
+        same_rt.story_db.rete_graph = nodes; same_rt.story_db.parsed_rete_count = 2u;
+        same_rt.story_db.rete_actions = actions; same_rt.story_db.rete_action_count = 2u;
+        same_rt.story_db.rete_action_strings = strings; same_rt.story_db.rete_action_strings_len = sizeof(strings);
+        dispatch_log_t log = {0};
+        const div_story_callbacks_t cbs = {
+            .on_resolve_dialog_target = resolve_same_dialog, .on_start_dialog = log_start_dialog
+        };
+        CHECK(div_story_runtime_fire_event(&same_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &log) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(same_rt.pending_dialog_count == DIV_STORY_MAX_PENDING_DIALOGS);
+        CHECK(log.startdlg_calls == 2);
+        same_rt.has_story_db = false;
+        div_story_runtime_free(&same_rt);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char dup_strings[] = "\0StartDialog\0NPC_Dup_A\0dlg_dup\0NPC_Dup_B";
+        static char new_strings[] = "\0StartDialog\0NPC_New_A\0dlg_new_a\0NPC_New_B\0dlg_new_b";
+        div_osiris_rete_action_t dup_actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_Dup_A") },
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog") + sizeof("NPC_Dup_A") + sizeof("dlg_dup"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_Dup_A") }
+        };
+        div_osiris_rete_action_t new_actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_New_A") },
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog") + sizeof("NPC_New_A") + sizeof("dlg_new_a"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_New_A") + sizeof("dlg_new_a") + sizeof("NPC_New_B") }
+        };
+        const div_story_callbacks_t cbs = {
+            .on_resolve_dialog_target = resolve_distinct_dialog, .on_start_dialog = log_start_dialog
+        };
+        for (uint32_t scenario = 0u; scenario < 2u; ++scenario) {
+            static div_story_runtime_t distinct_rt;
+            uint32_t count = DIV_STORY_MAX_PENDING_DIALOGS - scenario;
+            distinct_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*distinct_rt.pending_dialogs));
+            CHECK(distinct_rt.pending_dialogs != NULL);
+            for (uint32_t i = 0u; i < count; ++i) {
+                div_story_pending_dialog_t *entry = &distinct_rt.pending_dialogs[i];
+                entry->world_instance_id = 100u + i; entry->npc_index = 1u;
+                strcpy(entry->npc_name, "NPC_Dup"); strcpy(entry->dialog_name, "dlg_dup");
+            }
+            distinct_rt.pending_dialog_count = count;
+            distinct_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+            distinct_rt.has_story_db = true;
+            distinct_rt.story_db.rete_graph = nodes; distinct_rt.story_db.parsed_rete_count = 2u;
+            distinct_rt.story_db.rete_actions = scenario == 0u ? dup_actions : new_actions;
+            distinct_rt.story_db.rete_action_count = 2u;
+            distinct_rt.story_db.rete_action_strings = scenario == 0u ? dup_strings : new_strings;
+            distinct_rt.story_db.rete_action_strings_len = scenario == 0u ? sizeof(dup_strings) : sizeof(new_strings);
+            dispatch_log_t log = {0};
+            uint32_t result = div_story_runtime_fire_event(&distinct_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &log);
+            if (scenario == 0u) {
+                CHECK(result != DIV_OSI_RT_FIRE_OOM);
+                CHECK(log.startdlg_calls == 2);
+            } else {
+                CHECK(result != DIV_OSI_RT_FIRE_OOM);
+                CHECK(log.startdlg_calls == 2);
+                CHECK(distinct_rt.pending_dialog_count == DIV_STORY_MAX_PENDING_DIALOGS);
+                CHECK(distinct_rt.pending_dialogs[0].world_instance_id == 101u);
+                CHECK(distinct_rt.pending_dialogs[DIV_STORY_MAX_PENDING_DIALOGS - 2u].world_instance_id == 900001u);
+                CHECK(distinct_rt.pending_dialogs[DIV_STORY_MAX_PENDING_DIALOGS - 1u].world_instance_id == 900002u);
+            }
+            if (scenario == 0u) CHECK(distinct_rt.pending_dialog_count == count);
+            distinct_rt.has_story_db = false;
+            div_story_runtime_free(&distinct_rt);
+        }
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char strings[] = "\0StartDialog\0NPC_Alias_A\0dlg_dup\0NPC_Alias_B";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_Alias_A") },
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog") + sizeof("NPC_Alias_A") + sizeof("dlg_dup"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_Alias_A") }
+        };
+        const div_story_callbacks_t cbs = {
+            .on_resolve_dialog_target = resolve_sync_alias_dialog,
+            .on_start_dialog = log_start_dialog
+        };
+        for (uint32_t scenario = 0u; scenario < 2u; ++scenario) {
+            static div_story_runtime_t sync_rt;
+            sync_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*sync_rt.pending_dialogs));
+            CHECK(sync_rt.pending_dialogs != NULL);
+            for (uint32_t i = 0u; i < DIV_STORY_MAX_PENDING_DIALOGS; ++i) {
+                div_story_pending_dialog_t *entry = &sync_rt.pending_dialogs[i];
+                entry->world_instance_id = 100u + i; entry->npc_index = 1u;
+                strcpy(entry->npc_name, "NPC_Dup"); strcpy(entry->dialog_name, "dlg_dup");
+            }
+            sync_rt.pending_dialog_count = sync_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+            sync_rt.has_story_db = true;
+            sync_rt.story_db.rete_graph = nodes; sync_rt.story_db.parsed_rete_count = 2u;
+            sync_rt.story_db.rete_actions = actions; sync_rt.story_db.rete_action_count = 2u;
+            sync_rt.story_db.rete_action_strings = strings; sync_rt.story_db.rete_action_strings_len = sizeof(strings);
+            sync_alias_ctx_t ctx = { .rt = &sync_rt, .new_target = scenario != 0u };
+            uint32_t result = div_story_runtime_fire_event(&sync_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &ctx);
+            if (scenario == 0u) {
+                CHECK(result != DIV_OSI_RT_FIRE_OOM);
+                CHECK(ctx.log.startdlg_calls == 2 && sync_rt.alias_count == 1u);
+            } else {
+                CHECK(result != DIV_OSI_RT_FIRE_OOM);
+                CHECK(ctx.log.startdlg_calls == 2 && sync_rt.alias_count == 1u);
+                CHECK(sync_rt.pending_dialog_count == DIV_STORY_MAX_PENDING_DIALOGS);
+                CHECK(sync_rt.pending_dialogs[DIV_STORY_MAX_PENDING_DIALOGS - 1u].world_instance_id == 999999u);
+            }
+            sync_rt.has_story_db = false;
+            div_story_runtime_free(&sync_rt);
+        }
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 3u }
+        };
+        static char strings[] = "\0StartDialog\0NPC_Dup_A\0dlg_dup\0GlobalFlagSet\0FLAG_LATER\0NPC_Dup_B";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_Dup_A") },
+            { .name_off = 1u + sizeof("StartDialog") + sizeof("NPC_Dup_A") + sizeof("dlg_dup"),
+              .arg0_off = 1u + sizeof("StartDialog") + sizeof("NPC_Dup_A") + sizeof("dlg_dup") + sizeof("GlobalFlagSet"),
+              .has_iarg = 1u, .iarg = 1 },
+            { .name_off = 1u,
+              .arg0_off = 1u + sizeof("StartDialog") + sizeof("NPC_Dup_A") + sizeof("dlg_dup") + sizeof("GlobalFlagSet") + sizeof("FLAG_LATER"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("NPC_Dup_A") }
+        };
+        static div_story_runtime_t ordered_rt;
+        ordered_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*ordered_rt.pending_dialogs));
+        CHECK(ordered_rt.pending_dialogs != NULL);
+        for (uint32_t i = 0u; i < DIV_STORY_MAX_PENDING_DIALOGS; ++i) {
+            div_story_pending_dialog_t *entry = &ordered_rt.pending_dialogs[i];
+            entry->world_instance_id = 100u + i; entry->npc_index = 1u;
+            strcpy(entry->npc_name, "NPC_Dup"); strcpy(entry->dialog_name, "dlg_dup");
+        }
+        ordered_rt.pending_dialog_count = ordered_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+        ordered_rt.has_story_db = true;
+        ordered_rt.story_db.rete_graph = nodes; ordered_rt.story_db.parsed_rete_count = 2u;
+        ordered_rt.story_db.rete_actions = actions; ordered_rt.story_db.rete_action_count = 3u;
+        ordered_rt.story_db.rete_action_strings = strings; ordered_rt.story_db.rete_action_strings_len = sizeof(strings);
+        ordered_dialog_ctx_t ctx = { .rt = &ordered_rt };
+        const div_story_callbacks_t cbs = {
+            .on_resolve_dialog_target = resolve_distinct_dialog,
+            .on_start_dialog = ordered_start_dialog, .on_rete_action = ordered_rete_action
+        };
+        uint32_t result = div_story_runtime_fire_event(&ordered_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &ctx);
+        CHECK(result != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.start_calls == 2 && ctx.rete_calls == 3);
+        CHECK(ctx.flag_on_first == 0 && ctx.flag_on_second == 1);
+        ordered_rt.has_story_db = false;
+        div_story_runtime_free(&ordered_rt);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char strings[] = "\0Open\0Door_1\0StartDialog\0Dup Display Name\0dlg_dup";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("Open") },
+            { .name_off = 1u + sizeof("Open") + sizeof("Door_1"),
+              .arg0_off = 1u + sizeof("Open") + sizeof("Door_1") + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("Open") + sizeof("Door_1") + sizeof("StartDialog") + sizeof("Dup Display Name") }
+        };
+        static div_story_runtime_t test_rt;
+        test_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*test_rt.pending_dialogs));
+        CHECK(test_rt.pending_dialogs != NULL);
+        for (uint32_t i = 0u; i < DIV_STORY_MAX_PENDING_DIALOGS; ++i) {
+            div_story_pending_dialog_t *entry = &test_rt.pending_dialogs[i];
+            entry->world_instance_id = 100u + i; entry->npc_index = 1u;
+            strcpy(entry->npc_name, "NPC_Dup"); strcpy(entry->dialog_name, "dlg_dup");
+        }
+        test_rt.pending_dialog_count = test_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+        test_rt.has_story_db = true;
+        test_rt.story_db.rete_graph = nodes; test_rt.story_db.parsed_rete_count = 2u;
+        test_rt.story_db.rete_actions = actions; test_rt.story_db.rete_action_count = 2u;
+        test_rt.story_db.rete_action_strings = strings; test_rt.story_db.rete_action_strings_len = sizeof(strings);
+        dispatch_log_t log = {0};
+        const div_story_callbacks_t cbs = {
+            .on_open_door = log_open, .on_resolve_dialog_target = resolve_dup_dialog,
+            .on_start_dialog = log_start_dialog
+        };
+        uint32_t result = div_story_runtime_fire_event(&test_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &log);
+        CHECK(result != DIV_OSI_RT_FIRE_OOM);
+        CHECK(log.open_calls == 1 && log.startdlg_calls == 1);
+        test_rt.has_story_db = false;
+        div_story_runtime_free(&test_rt);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 2u }
+        };
+        static char strings[] = "\0StartDialog\0Dup_2\0dlg_dup\0NPC_Up\0dlg_up";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("Dup_2") },
+            { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog") + sizeof("Dup_2") + sizeof("dlg_dup"),
+              .arg1_off = 1u + sizeof("StartDialog") + sizeof("Dup_2") + sizeof("dlg_dup") + sizeof("NPC_Up") }
+        };
+        static div_story_runtime_t test_rt;
+        test_rt.pending_dialogs = calloc(DIV_STORY_MAX_PENDING_DIALOGS, sizeof(*test_rt.pending_dialogs));
+        CHECK(test_rt.pending_dialogs != NULL);
+        for (uint32_t i = 0u; i < DIV_STORY_MAX_PENDING_DIALOGS; ++i) {
+            div_story_pending_dialog_t *entry = &test_rt.pending_dialogs[i];
+            if (i < 2u) {
+                entry->npc_index = DIV_STORY_PENDING_UNRESOLVED_NPC;
+                strcpy(entry->npc_name, i == 0u ? "NPC_Popped" : "NPC_Up");
+                strcpy(entry->dialog_name, i == 0u ? "dlg_pop" : "dlg_up");
+            } else {
+                entry->world_instance_id = 100u + i; entry->npc_index = 1u;
+                strcpy(entry->npc_name, "NPC_Dup"); strcpy(entry->dialog_name, "dlg_dup");
+            }
+        }
+        test_rt.pending_dialog_count = test_rt.pending_dialog_cap = DIV_STORY_MAX_PENDING_DIALOGS;
+        test_rt.has_story_db = true;
+        test_rt.story_db.rete_graph = nodes; test_rt.story_db.parsed_rete_count = 2u;
+        test_rt.story_db.rete_actions = actions; test_rt.story_db.rete_action_count = 2u;
+        test_rt.story_db.rete_action_strings = strings; test_rt.story_db.rete_action_strings_len = sizeof(strings);
+        pop_dialog_ctx_t ctx = { .rt = &test_rt };
+        const div_story_callbacks_t cbs = {
+            .on_resolve_dialog_target = resolve_pop_dialog, .on_start_dialog = pop_start_dialog
+        };
+        uint32_t result = div_story_runtime_fire_event(&test_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &ctx);
+        CHECK(result != DIV_OSI_RT_FIRE_OOM);
+        CHECK(test_rt.pending_dialog_count == DIV_STORY_MAX_PENDING_DIALOGS - 1u);
+        CHECK(test_rt.pending_dialogs[0].world_instance_id == 500u &&
+              test_rt.pending_dialogs[0].npc_index == 9u &&
+              strcmp(test_rt.pending_dialogs[0].npc_name, "NPC_Up") == 0);
+        test_rt.has_story_db = false;
+        div_story_runtime_free(&test_rt);
     }
 
     div_story_runtime_free(&rt);

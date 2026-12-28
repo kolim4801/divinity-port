@@ -288,8 +288,9 @@ static void test_embedded_thumb(void)
     CHECK(memcmp(DIV_SIM_THUMB_MAGIC, "DVTH1\x00\x00\x00", 8u) == 0);
     CHECK(div_world_sim_payload_size(6u) == div_world_sim_payload_size(7u) &&
           div_world_sim_payload_size(7u) == div_world_sim_payload_size(8u) &&
+          div_world_sim_payload_size(8u) == div_world_sim_payload_size(9u) &&
           div_world_sim_payload_size(6u) > 0u && div_world_sim_payload_size(0u) == 0u &&
-          div_world_sim_payload_size(9u) == 0u);
+          div_world_sim_payload_size(10u) == 0u);
     CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
     bool has_thumb = true;
     CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, NULL, NULL, &has_thumb, NULL) == DIV_OK);
@@ -378,10 +379,19 @@ static void test_embedded_thumb(void)
     div_osiris_rt_set_flag(&story.osiris_rt, long_flag, 99);
     div_osiris_rt_set_default_dialog(&story.osiris_rt, "Elder", "DLG_PreSave");
     div_story_runtime_set_dd1_flag(&story, 5u, true);
+    CHECK(div_story_runtime_set_alias(&story, 0u, 10u, 0u, 1u, "NPC_Lanilor"));
+    CHECK(div_story_runtime_set_alias(&story, 0u, 11u, 0u, 1u, "NPC_Second"));
+    div_story_pending_dialog_t pending = {
+        .map_id = 2u, .entity_id = 42u, .world_instance_id = 7u, .npc_index = 1u,
+        .npc_name = "NPC_Lanilor", .dialog_name = "DLG_PreSave"
+    };
+    uint64_t pending_gen = story.pending_dialog_gen;
+    CHECK(div_story_runtime_push_pending_dialog(&story, &pending));
+    CHECK(story.pending_dialog_gen == ++pending_gen);
     CHECK(div_world_sim_save_file_with_thumb(&sim, &story, path, thumb, sizeof thumb) == DIV_OK);
     f = fopen(path, "rb");
     CHECK(f != NULL && fread(header, 1, sizeof header, f) == sizeof header && fclose(f) == 0);
-    CHECK(header[8] == 8u);
+    CHECK(header[8] == 9u);
     has_thumb = false;
     CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, preview, &has_thumb, NULL) == DIV_OK);
     CHECK(has_thumb && memcmp(preview, thumb, sizeof thumb) == 0);
@@ -389,17 +399,44 @@ static void test_embedded_thumb(void)
     CHECK(div_world_sim_save_file(&sim, &story, path) == DIV_OK);
     f = fopen(path, "rb");
     CHECK(f != NULL && fread(header, 1, sizeof header, f) == sizeof header && fclose(f) == 0);
-    CHECK(header[8] == 8u);
+    CHECK(header[8] == 9u);
     has_thumb = true;
     CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, &has_thumb, NULL) == DIV_OK);
     CHECK(!has_thumb);
+    div_story_runtime_clear_pending_dialogs(&story);
+    CHECK(story.pending_dialog_gen == ++pending_gen);
+    div_story_pending_dialog_t post_save = {
+        .entity_id = 99u, .npc_name = "NPC_Other", .dialog_name = "DLG_PostSave"
+    };
+    CHECK(div_story_runtime_push_pending_dialog(&story, &post_save));
+    CHECK(story.pending_dialog_gen == ++pending_gen);
     CHECK(div_osiris_rt_assert_fact(&story.osiris_rt, "PostSaveFact", "arg", 7));
     div_osiris_rt_set_flag(&story.osiris_rt, "ShortFlag", 555);
     div_osiris_rt_set_flag(&story.osiris_rt, long_flag, 888);
     div_osiris_rt_set_default_dialog(&story.osiris_rt, "Elder", "DLG_PostSave");
     div_story_runtime_set_dd1_flag(&story, 5u, false);
     div_story_runtime_set_dd1_flag(&story, 6u, true);
+    CHECK(div_story_runtime_set_alias(&story, 0u, 10u, 0u, 1u, "NPC_Other"));
+    CHECK(div_story_runtime_set_alias(&story, 0u, 0u, (UINT64_C(0x52455400) << 32) | 1u, 1u, "NPC_Streamed"));
+    const char *a = div_story_runtime_find_alias(&story, 0u, 10u, 0u, 1u);
+    CHECK(a && strcmp(a, "NPC_Other") == 0);
+    a = div_story_runtime_find_alias(&story, 0u, 11u, 0u, 1u);
+    CHECK(a && strcmp(a, "NPC_Second") == 0);
+    a = div_story_runtime_find_alias(&story, 0u, 0u, (UINT64_C(0x52455400) << 32) | 1u, 1u);
+    CHECK(a && strcmp(a, "NPC_Streamed") == 0);
     CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);
+    CHECK(story.pending_dialog_gen == ++pending_gen);
+    CHECK(story.pending_dialog_count == 1u);
+    div_story_pending_dialog_t popped = {0};
+    CHECK(div_story_runtime_pop_pending_dialog(&story, &popped));
+    CHECK(story.pending_dialog_gen == ++pending_gen);
+    CHECK(popped.map_id == 2u && popped.entity_id == 42u && popped.world_instance_id == 7u && popped.npc_index == 1u &&
+          strcmp(popped.npc_name, "NPC_Lanilor") == 0 && strcmp(popped.dialog_name, "DLG_PreSave") == 0);
+    a = div_story_runtime_find_alias(&story, 0u, 10u, 0u, 1u);
+    CHECK(a && strcmp(a, "NPC_Lanilor") == 0);
+    a = div_story_runtime_find_alias(&story, 0u, 11u, 0u, 1u);
+    CHECK(a && strcmp(a, "NPC_Second") == 0);
+    CHECK(div_story_runtime_find_alias(&story, 0u, 0u, (UINT64_C(0x52455400) << 32) | 1u, 1u) == NULL);
     CHECK(!div_osiris_rt_assert_fact(&story.osiris_rt, "SavedFact", "arg", 7));
     CHECK(!div_osiris_rt_has_fact(&story.osiris_rt, "PostSaveFact"));
     int32_t flag_value = 0;
@@ -410,7 +447,7 @@ static void test_embedded_thumb(void)
     CHECK(div_story_runtime_get_dd1_flag(&story, 5u) && !div_story_runtime_get_dd1_flag(&story, 6u));
     f = fopen(path, "r+b");
     CHECK(f != NULL);
-    CHECK(fseek(f, 52L + (long)div_world_sim_payload_size(8u) + 4L + (long)before_len + 24L + 1L, SEEK_SET) == 0);
+    CHECK(fseek(f, 52L + (long)div_world_sim_payload_size(9u) + 4L + (long)before_len + 24L + 1L, SEEK_SET) == 0);
     CHECK(fgetc(f) == 'D' && fseek(f, -1L, SEEK_CUR) == 0 && fputc('X', f) != EOF);
     CHECK(fseek(f, 52L, SEEK_SET) == 0);
     div_sha256_init(&ctx);
@@ -422,7 +459,10 @@ static void test_embedded_thumb(void)
     CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
     CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
     CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
+    CHECK(div_story_runtime_push_pending_dialog(&story, &post_save));
     CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);
+    CHECK(story.pending_dialog_count == 0u);
+    CHECK(story.alias_count == 0u);
     CHECK(story.osiris_rt.fact_count == 0 && story.osiris_rt.flag_count == 0 && story.osiris_rt.defdlg_count == 0);
     CHECK(!div_story_runtime_get_dd1_flag(&story, 5u));
     free(before);
@@ -705,6 +745,46 @@ static void test_video(void)
     CHECK(div_mpeg1_video_decode_es_iframe(garbage, sizeof garbage, &frame) != DIV_OK);
 }
 
+static void test_bd_save_catalog_independence(void)
+{
+    char dir[512], path[1024];
+    temp_dir(dir, sizeof dir);
+    path_join(path, sizeof path, dir, "bd-v9.sav");
+    div_world_sim_t bd_sim;
+    div_world_sim_init(&bd_sim, true, true, 100.0, 100.0);
+    div_story_runtime_t bd_story = {0};
+    bd_story.is_bd = true;
+    div_story_pending_dialog_t pending = {
+        .map_id = 1u, .entity_id = 1u, .world_instance_id = 55u, .npc_index = 2u,
+        .npc_name = "NPC_Alias", .dialog_name = "SpeakerAlias"
+    };
+    CHECK(bd_story.all_bd_dialog_count == 0u);
+    CHECK(div_story_runtime_push_pending_dialog(&bd_story, &pending));
+    strcpy(pending.dialog_name, "dlg_canon.dlg");
+    CHECK(div_story_runtime_push_pending_dialog(&bd_story, &pending));
+    CHECK(bd_story.pending_dialog_count == 2u);
+    CHECK(div_world_sim_save_file(&bd_sim, &bd_story, path) == DIV_OK);
+    unsigned char header[9];
+    FILE *save = fopen(path, "rb");
+    CHECK(save != NULL && fread(header, 1u, sizeof header, save) == sizeof header && fclose(save) == 0);
+    CHECK(header[8] == 9u);
+    bd_story.all_bd_dialogs = calloc(1u, sizeof(*bd_story.all_bd_dialogs));
+    CHECK(bd_story.all_bd_dialogs != NULL);
+    bd_story.all_bd_dialog_count = bd_story.all_bd_dialog_cap = 1u;
+    strcpy(bd_story.all_bd_dialogs[0].speaker, "SpeakerAlias");
+    strcpy(bd_story.all_bd_dialogs[0].filename, "dlg_canon.dlg");
+    bd_story.all_bd_dialogs[0].npc_lines = calloc(1u, sizeof(*bd_story.all_bd_dialogs[0].npc_lines)); CHECK(bd_story.all_bd_dialogs[0].npc_lines != NULL); bd_story.all_bd_dialogs[0].npc_line_count = 1u; bd_story.all_bd_dialogs[0].npc_line_cap = 1u; strcpy(bd_story.all_bd_dialogs[0].npc_lines[0], "Hello");
+    div_story_runtime_clear_pending_dialogs(&bd_story);
+    CHECK(div_world_sim_probe_save_file(true, &bd_story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&bd_sim, &bd_story, path, false, NULL) == DIV_OK);
+    CHECK(bd_story.pending_dialog_count == 1u);
+    CHECK(strcmp(bd_story.pending_dialogs[0].dialog_name, "dlg_canon.dlg") == 0);
+    CHECK(remove(path) == 0);
+    remove_dir(dir);
+    div_story_runtime_free(&bd_story);
+    div_world_sim_free(&bd_sim);
+}
+
 int main(void)
 {
     divinity_init();
@@ -716,6 +796,7 @@ int main(void)
     test_queued_attack();
     test_closed_door();
     test_save();
+    test_bd_save_catalog_independence();
     test_embedded_thumb();
     test_bd_dlg_gsm();
     test_video();

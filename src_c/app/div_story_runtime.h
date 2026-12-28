@@ -8,6 +8,9 @@
 #include "div_osiris_runtime.h"
 
 #define DIV_STORY_MAX_QUESTS 16u
+#define DIV_STORY_MAX_ALIASES 1024u
+#define DIV_STORY_MAX_PENDING_DIALOGS 65536u /* Bounded FIFO queue cap (matches DIVS1 v9 limit); pushing a new distinct entry at capacity evicts the oldest unread entry. */
+#define DIV_STORY_PENDING_UNRESOLVED_NPC UINT32_MAX
 
 enum { DIV_QUEST_INACTIVE = 0, DIV_QUEST_ACTIVE = 1, DIV_QUEST_COMPLETED = 2 };
 enum { DIV_DLG_EFF_CLOSE = 0, DIV_DLG_EFF_NEXT = 1, DIV_DLG_EFF_HEAL = 2,
@@ -17,6 +20,21 @@ enum { DIV_DLG_EFF_CLOSE = 0, DIV_DLG_EFF_NEXT = 1, DIV_DLG_EFF_HEAL = 2,
 typedef struct { uint32_t id; char title[96]; char description[256]; char reward[96]; int32_t morality; uint8_t state; } div_story_quest_t;
 typedef struct { char text[128]; uint32_t osiris_fact_id; uint32_t quest_id; uint32_t next_stage; uint8_t effect; uint32_t node_gidx; uint32_t dialog_id; bool is_dd1; bool is_page_turn; uint32_t choice_page; } div_story_dialog_choice_t;
 typedef struct { char speaker[64]; char body[320]; div_story_dialog_choice_t choices[5]; uint32_t choice_count; uint32_t voice_cue_id; uint32_t dialog_id; } div_story_dialog_t;
+typedef struct {
+    uint32_t map_id;
+    uint32_t entity_id;
+    uint64_t world_instance_id;
+    uint32_t npc_index;
+    char osiris_name[512];
+} div_story_alias_t;
+typedef struct {
+    uint32_t map_id;
+    uint32_t entity_id;
+    uint64_t world_instance_id;
+    uint32_t npc_index;
+    char npc_name[512];
+    char dialog_name[64];
+} div_story_pending_dialog_t;
 typedef struct {
     char speaker[64];
     char filename[64];
@@ -36,6 +54,11 @@ typedef struct {
     void (*on_add_xp)(void *user, int32_t xp);
     void (*on_teleport)(void *user, const char *target_name);
     void (*on_start_dialog)(void *user, const char *npc_name, const char *dialog_name);
+    bool (*on_resolve_dialog_target)(void *user, const char *npc_name, const char *dialog_name,
+                                     uint32_t *out_map_id, uint32_t *out_entity_id,
+                                     uint64_t *out_world_instance_id, uint32_t *out_npc_index,
+                                     bool *out_active, bool *out_needs_alias);
+    void (*on_set_default_dialog)(void *user, const char *npc_name, const char *dialog_name);
     void (*on_set_enemy)(void *user, const char *npc_name, const char *alignment);
     void (*on_play_movie)(void *user, const char *movie_name);
     void (*on_open_door)(void *user, const char *obj_name);
@@ -51,9 +74,11 @@ typedef struct {
     uint32_t init_calls_dispatched;
     uint32_t events_dispatched;
     bool has_dd1_dialogs;
+    bool is_bd;
     bool current_dd1_open;
     uint32_t current_dd1_dialog_id, current_dd1_node_gidx, dd1_choice_page;
     uint32_t bd_choice_page;
+    char current_dialog_name[64];
     div_dd1_dialog_ids_t dd1_ids;
     div_dd1_dialog_txt_t dd1_txt;
     div_dd1_dialogs_div_t dd1_div;
@@ -79,6 +104,13 @@ typedef struct {
     uint32_t npc_dlg_count;
     div_story_bd_dialog_t bd_dialogs[8];
     uint32_t bd_dialog_count;
+    div_story_alias_t *aliases;
+    uint32_t alias_count;
+    uint32_t alias_cap;
+    div_story_pending_dialog_t *pending_dialogs;
+    uint32_t pending_dialog_count;
+    uint32_t pending_dialog_cap;
+    uint64_t pending_dialog_gen;
 } div_story_runtime_t;
 
 /* The caller must initialize divinity and Ada before initializing this runtime. */
@@ -88,16 +120,41 @@ void div_story_runtime_set_dd1_flag(div_story_runtime_t *rt, uint32_t flag_id, b
 bool div_story_runtime_get_dd1_flag(const div_story_runtime_t *rt, uint32_t flag_id);
 void div_story_runtime_build_dialog(div_story_runtime_t *rt, bool is_bd, uint32_t npc_index, uint32_t stage, div_story_dialog_t *out_dlg);
 void div_story_runtime_build_dialog_for_npc(div_story_runtime_t *rt, bool is_bd, const char *npc_name, uint32_t npc_index, uint32_t stage, div_story_dialog_t *out_dlg);
+/* Builds an exact named dialog directly without consulting dynamic overrides or NPC alias bindings. */
+bool div_story_runtime_build_dialog_by_name(div_story_runtime_t *rt, bool is_bd, const char *dialog_name, uint32_t stage, div_story_dialog_t *out_dlg);
+/* Returns true if dialog_name resolves to a buildable DD1 tree or usable BD dialog. */
+bool div_story_runtime_dialog_exists(const div_story_runtime_t *rt, bool is_bd, const char *dialog_name);
+/* Returns true if dialog_name refers to a valid DD1 dialog tree (even if currently flag-gated) or usable BD dialog. */
+bool div_story_runtime_dialog_defined(const div_story_runtime_t *rt, bool is_bd, const char *dialog_name);
+/* Resolves the canonical dialog name that div_story_runtime_build_dialog_for_npc would open without mutating state. */
+bool div_story_runtime_resolve_npc_dialog_name(const div_story_runtime_t *rt, bool is_bd,
+                                               const char *npc_name, uint32_t npc_index,
+                                               char *out_name, size_t cap);
+/* Returns canonical dialog identifier (BD dialog filename when resolved via speaker or filename; otherwise dialog_name). */
+const char *div_story_runtime_canonical_dialog_name(const div_story_runtime_t *rt, bool is_bd,
+                                                    const char *dialog_name);
 uint32_t div_story_runtime_journal_count(const div_story_runtime_t *rt);
 const div_story_quest_t *div_story_runtime_journal_get(const div_story_runtime_t *rt, uint32_t index);
 div_status_t div_story_runtime_choose(div_story_runtime_t *rt, const div_story_dialog_choice_t *choice, char *out_msg, size_t msg_cap);
 void div_story_runtime_on_enemy_killed(div_story_runtime_t *rt, uint32_t enemy_kind);
 uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div_story_callbacks_t *cbs, void *user);
+void div_story_runtime_dispatch_rete_action(div_story_runtime_t *rt, const div_osi_rt_action_t *act,
+                                            const div_story_callbacks_t *cbs, void *user);
+/* Fails closed and returns DIV_OSI_RT_FIRE_OOM without mutating stored flags,
+ * Ada facts, or firing callbacks if flag, default-dialog, or pending-dialog storage
+ * or RETE evaluation runs out of capacity or memory. */
 uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine_event_t ev,
                                       const char *subject, int32_t arg0, int32_t arg1,
                                       const div_story_callbacks_t *cbs, void *user);
 const div_osiris_npc_dialog_bind_t *div_story_runtime_find_npc_dialog(const div_story_runtime_t *rt, const char *npc_name);
 const div_osiris_trade_bind_t *div_story_runtime_find_trader(const div_story_runtime_t *rt, const char *npc_name);
 uint32_t div_story_runtime_completed_count(const div_story_runtime_t *rt);
+bool div_story_runtime_set_alias(div_story_runtime_t *rt, uint32_t map_id, uint32_t entity_id, uint64_t world_instance_id, uint32_t npc_index, const char *osiris_name);
+const char *div_story_runtime_find_alias(const div_story_runtime_t *rt, uint32_t map_id, uint32_t entity_id, uint64_t world_instance_id, uint32_t npc_index);
+void div_story_runtime_clear_aliases(div_story_runtime_t *rt);
+bool div_story_runtime_reserve_pending_dialogs(div_story_runtime_t *rt, uint32_t additional_count);
+bool div_story_runtime_push_pending_dialog(div_story_runtime_t *rt, const div_story_pending_dialog_t *req);
+bool div_story_runtime_pop_pending_dialog(div_story_runtime_t *rt, div_story_pending_dialog_t *out);
+void div_story_runtime_clear_pending_dialogs(div_story_runtime_t *rt);
 void div_story_runtime_free(div_story_runtime_t *rt);
 #endif

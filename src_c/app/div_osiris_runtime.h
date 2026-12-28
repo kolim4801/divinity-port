@@ -12,11 +12,11 @@ extern "C" {
 #endif
 
 #define DIV_OSI_RT_MAX_FACTS 256u
-#define DIV_OSI_RT_MAX_FLAGS 128u
-#define DIV_OSI_RT_MAX_DEF_DLGS 128u
+#define DIV_OSI_RT_MAX_FLAGS 1024u
+#define DIV_OSI_RT_MAX_DEF_DLGS 1024u
 #define DIV_OSI_RT_MAX_STEPS 4096u
 #define DIV_OSI_RT_MAX_ACTIONS 64u
-#define DIV_OSI_RT_MAX_SERIAL_BYTES (128u * 1024u)
+#define DIV_OSI_RT_MAX_SERIAL_BYTES (256u * 1024u)
 #define DIV_OSI_RT_FIRE_OOM UINT32_MAX
 
 typedef struct {
@@ -48,6 +48,11 @@ typedef struct {
 typedef struct {
     char action_name[48];
     uint32_t rule_node_id;
+    char arg0[512];
+    char arg1[512];
+    int32_t iarg;
+    uint8_t has_iarg;
+    uint8_t reserved[3];
 } div_osi_rt_action_t;
 
 typedef struct {
@@ -63,14 +68,19 @@ typedef struct {
     uint32_t active_node_marks[512];
 } div_osiris_runtime_t;
 
+/* Initializes or resets POD runtime storage. */
 void div_osiris_rt_init(div_osiris_runtime_t *rt);
 /* With out == NULL and cap == 0, writes the exact required byte count to *out_len. */
 div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *out, size_t cap, size_t *out_len);
-/* With out_rt == NULL, validates without mutation; errors never partially mutate out_rt. */
+/* With out_rt == NULL, validates without mutation; errors never partially mutate out_rt. Safe on uninitialized or populated out_rt. */
 div_status_t div_osiris_rt_deserialize(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len);
-void div_osiris_rt_set_flag(div_osiris_runtime_t *rt, const char *key, int32_t value);
+/* Reserves a flag/default-dialog slot (active=2) invisible to lookups and serialization; subsequent set upgrades it to active=1. */
+bool div_osiris_rt_reserve_flag(div_osiris_runtime_t *rt, const char *key);
+bool div_osiris_rt_reserve_default_dialog(div_osiris_runtime_t *rt, const char *npc);
+bool div_osiris_rt_set_flag(div_osiris_runtime_t *rt, const char *key, int32_t value);
 bool div_osiris_rt_get_flag(const div_osiris_runtime_t *rt, const char *key, int32_t *out_val);
-void div_osiris_rt_set_default_dialog(div_osiris_runtime_t *rt, const char *npc, const char *dlg);
+bool div_osiris_rt_set_default_dialog(div_osiris_runtime_t *rt, const char *npc, const char *dlg);
+/* Returned pointer remains valid across subsequent insertions. */
 const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, const char *npc);
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0);
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
