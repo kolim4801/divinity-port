@@ -205,7 +205,11 @@ div_status_t div_lore_scan_extras(const char *extras_dir, bool compute_sha256, d
 #define DIV_RETAIL_CHARSEL_MAX 8u
 #define DIV_RETAIL_HEADPIC_MAX 128u
 #define DIV_RETAIL_MAX_ITEMS 64u
-#define DIV_RETAIL_MAX_SAVES 8u
+#define DIV_RETAIL_NUMBERED_SAVES 8u
+#define DIV_RETAIL_MAX_SAVES (DIV_RETAIL_NUMBERED_SAVES + 1u)
+#define DIV_SAVE_THUMB_W 160u
+#define DIV_SAVE_THUMB_H 120u
+#define DIV_SAVE_THUMB_BYTES (DIV_SAVE_THUMB_W * DIV_SAVE_THUMB_H * 3u)
 #define DIV_RETAIL_EQUIP_SLOTS 10u
 
 typedef enum {
@@ -341,6 +345,8 @@ typedef struct {
     uint32_t merchant_count;
     div_retail_ui_item_t merchant_items[DIV_RETAIL_MAX_ITEMS];
     char status_line[96];
+    const uint8_t *load_thumb_rgb;
+    bool has_load_thumb;
 } div_retail_ui_view_t;
 
 typedef struct {
@@ -369,6 +375,11 @@ typedef struct {
     div_cpacked_bank_t portrait_bank;
     bool has_portrait_bank;
 } div_retail_ui_t;
+
+bool div_ui_valid_save_name(const char *name);
+/* Atomic create-only: existing paths return DIV_ERR_INVALID and are never modified. */
+bool div_ui_capture_thumb_rgb(const div_framebuffer_t *fb, uint8_t out_rgb[DIV_SAVE_THUMB_BYTES]);
+
 
 /* Caller owns *ui and must initialize with div_retail_ui_init() before use. */
 void div_retail_ui_init(div_retail_ui_t *ui, bool is_bd);

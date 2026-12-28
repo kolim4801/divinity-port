@@ -341,11 +341,21 @@ package body Divinity.Core is
       end if;
    end State_SHA256;
 
-   procedure Restore (Buffer : Snapshot_Buffer; Status : out I32) is
+   procedure Decode_Snapshot
+     (Buffer : Snapshot_Buffer; Candidate : out Arena; Status : out I32)
+   is
       Cursor : Natural := 0;
       Digest : SHA256_Digest;
-      Candidate : Arena;
    begin
+      Candidate :=
+        (Initialized => False, Tick => 0, Campaign_Id => 0, Rules_Flags => 0,
+         Door_Open_Mask => 0, Light_Version => 0, RNG_State => [others => 0],
+         Players =>
+           [others => (Entity_Id | Reserved => 0,
+                       Pos_X_Q16 | Pos_Y_Q16 | HP | Max_HP => 0,
+                       Mana | Max_Mana => 0,
+                       Status_Flags | Active | Cc_Ticks | Level => 0)],
+         EAX_Preset => 0);
       if Get (Buffer, Cursor, 4) /= U64 (Magic) then
          Status := Div_Err_Invalid;
          return;
@@ -411,7 +421,21 @@ package body Divinity.Core is
          end if;
       end loop;
       pragma Assert (Cursor = Digest_Start);
-      State := Candidate;
       Status := Div_Ok;
+   end Decode_Snapshot;
+
+   procedure Validate (Buffer : Snapshot_Buffer; Status : out I32) is
+      Candidate : Arena;
+   begin
+      Decode_Snapshot (Buffer, Candidate, Status);
+   end Validate;
+
+   procedure Restore (Buffer : Snapshot_Buffer; Status : out I32) is
+      Candidate : Arena;
+   begin
+      Decode_Snapshot (Buffer, Candidate, Status);
+      if Status = Div_Ok then
+         State := Candidate;
+      end if;
    end Restore;
 end Divinity.Core;

@@ -18,6 +18,48 @@
 #define RETAIL_PATH_CAP 4096u
 #define RETAIL_FILE_CAP (8u * 1024u * 1024u)
 
+bool div_ui_valid_save_name(const char *name)
+{
+    if (!name || !*name || *name == '.') return false;
+    size_t n = 0;
+    for (; name[n]; ++n) {
+        unsigned char c = (unsigned char)name[n];
+        if (n >= 47u || c < 32u || c >= 127u || strchr("/\\:*?\"<>|", c) ||
+            (c == '.' && name[n + 1u] == '.')) return false;
+    }
+    if (name[n - 1u] == '.' || name[n - 1u] == ' ') return false;
+    size_t stem = 0;
+    while (stem < n && name[stem] != '.') ++stem;
+    while (stem > 0 && name[stem - 1u] == ' ') --stem;
+    if (stem == 3u || stem == 4u) {
+        char upper[5] = {0};
+        for (size_t i = 0; i < stem; ++i) upper[i] = (char)toupper((unsigned char)name[i]);
+        if (stem == 3u && (!strcmp(upper, "CON") || !strcmp(upper, "PRN") ||
+                           !strcmp(upper, "AUX") || !strcmp(upper, "NUL"))) return false;
+        if (stem == 4u && upper[3] >= '1' && upper[3] <= '9' &&
+            (!memcmp(upper, "COM", 3u) || !memcmp(upper, "LPT", 3u))) return false;
+    }
+    return true;
+}
+
+bool div_ui_capture_thumb_rgb(const div_framebuffer_t *fb, uint8_t out_rgb[DIV_SAVE_THUMB_BYTES])
+{
+    if (!fb || !fb->rgba || !fb->width || !fb->height || !out_rgb ||
+        (uint64_t)fb->stride_bytes < (uint64_t)fb->width * 4u) return false;
+    uint64_t row_end = (uint64_t)fb->width * 4u;
+    if (row_end > fb->capacity_bytes ||
+        (uint64_t)(fb->height - 1u) > (fb->capacity_bytes - row_end) / fb->stride_bytes) return false;
+    for (uint32_t y = 0; y < DIV_SAVE_THUMB_H; ++y) {
+        uint32_t sy = (uint32_t)((uint64_t)y * fb->height / DIV_SAVE_THUMB_H);
+        for (uint32_t x = 0; x < DIV_SAVE_THUMB_W; ++x) {
+            uint32_t sx = (uint32_t)((uint64_t)x * fb->width / DIV_SAVE_THUMB_W);
+            const uint8_t *pixel = fb->rgba + (size_t)sy * fb->stride_bytes + (size_t)sx * 4u;
+            memcpy(out_rgb + (y * DIV_SAVE_THUMB_W + x) * 3u, pixel, 3u);
+        }
+    }
+    return true;
+}
+
 static const char *const k_stat_names[6] = { "STR", "CON", "AGI", "SPD", "SURV", "INT" };
 static const char *const k_slot_names[DIV_RETAIL_EQUIP_SLOTS] = {
     "Head", "Neck", "Chest", "Belt", "Gloves", "Boots", "Ring L", "Ring R", "MAIN HAND", "OFF HAND"
@@ -758,6 +800,20 @@ static void esc_position(bool art_title, uint32_t fw, int32_t l, int32_t t, int3
     *y = art_title ? 12 : t + 6;
 }
 
+static void load_slot_rect(int32_t l, int32_t t, int32_t w, int32_t h, uint32_t i,
+                           int32_t *x, int32_t *y, int32_t *width, int32_t *height)
+{
+    int32_t avail = h - 72;
+    int32_t step = avail >= (int32_t)(DIV_RETAIL_MAX_SAVES * 38u) ? 38 :
+                   (avail > (int32_t)DIV_RETAIL_MAX_SAVES ? avail / (int32_t)DIV_RETAIL_MAX_SAVES : 1);
+    int32_t rh = step > 6 ? step - 6 : step;
+    int32_t rw = (w > 280 && h >= 190) ? w - 216 : (w > 40 ? w - 40 : (w > 2 ? w - 2 : 1));
+    *x = w > 40 ? l + 20 : l + 1;
+    *y = t + 56 + (int32_t)i * step;
+    *width = rw;
+    *height = rh;
+}
+
 static bool hit(int32_t px, int32_t py, int32_t x, int32_t y, int32_t w, int32_t h)
 {
     return px >= x && px < x + w && py >= y && py < y + h;
@@ -861,7 +917,35 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         draw_btn(fb, layout, body_font, l + w - 180, t + h - 46, 156, 30, "BEGIN ADVENTURE", valid_name);
     } else if (ui->screen == DIV_UI_SCREEN_LOAD) {
         for (uint32_t i = 0; i < ui->save_slot_count && i < DIV_RETAIL_MAX_SAVES; ++i) {
-            draw_btn(fb, layout, body_font, l + 40, t + 60 + (int32_t)i * 44, w - 80, 34, ui->save_slots[i], i == ui->selected_idx);
+            int32_t sx, sy, sw, sh;
+            load_slot_rect(l, t, w, h, i, &sx, &sy, &sw, &sh);
+            draw_btn(fb, layout, body_font, sx, sy, sw, sh, ui->save_slots[i], i == ui->selected_idx);
+        }
+        if (w > 280 && h >= 190) {
+            int32_t x = l + w - 184, y = t + 56;
+            draw_box(fb, x, y, 164, 124, 0x100c08u, 0xc8a258u, 255);
+            bool drew_thumb = false;
+            if (view && view->has_load_thumb && view->load_thumb_rgb) {
+                int32_t dx = x + 2, dy = y + 2;
+                if (dx >= 0 && dy >= 0 && (uint64_t)dx + DIV_SAVE_THUMB_W <= fb->width &&
+                    (uint64_t)dy + DIV_SAVE_THUMB_H <= fb->height &&
+                    (uint64_t)fb->stride_bytes >= (uint64_t)fb->width * 4u) {
+                    uint64_t end = ((uint64_t)dx + DIV_SAVE_THUMB_W) * 4u;
+                    uint64_t last = (uint64_t)dy + DIV_SAVE_THUMB_H - 1u;
+                    if (end <= fb->capacity_bytes && last <= (fb->capacity_bytes - end) / fb->stride_bytes) {
+                        drew_thumb = true;
+                        for (uint32_t yy = 0; yy < DIV_SAVE_THUMB_H; ++yy)
+                            for (uint32_t xx = 0; xx < DIV_SAVE_THUMB_W; ++xx) {
+                                uint8_t *dst = fb->rgba + ((size_t)dy + yy) * fb->stride_bytes + ((size_t)dx + xx) * 4u;
+                                const uint8_t *src = view->load_thumb_rgb + (yy * DIV_SAVE_THUMB_W + xx) * 3u;
+                                memcpy(dst, src, 3u); dst[3] = 255u;
+                            }
+                    }
+                }
+            }
+            if (!drew_thumb) {
+                (void)div_ui_draw_text(fb, layout, x + 42, y + 58, "NO PREVIEW", 0xf0e0c0ffu, 1);
+            }
         }
     } else if (ui->screen == DIV_UI_SCREEN_OPTIONS) {
         int32_t ox = l + 40, oy = t + 60;
@@ -1086,7 +1170,9 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
         if (hit(px, py, l + w - 180, t + h - 46, 156, 30)) return DIV_UI_ACT_CONFIRM_CHARGEN;
     } else if (ui->screen == DIV_UI_SCREEN_LOAD) {
         for (uint32_t i = 0; i < ui->save_slot_count && i < DIV_RETAIL_MAX_SAVES; ++i) {
-            if (hit(px, py, l + 40, t + 60 + (int32_t)i * 44, w - 80, 34)) {
+            int32_t sx, sy, sw, sh;
+            load_slot_rect(l, t, w, h, i, &sx, &sy, &sw, &sh);
+            if (hit(px, py, sx, sy, sw, sh)) {
                 if (out_index) *out_index = (int32_t)i;
                 return DIV_UI_ACT_LOAD_SLOT;
             }

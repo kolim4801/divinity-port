@@ -237,6 +237,9 @@ package Divinity.FFI with Preelaborate is
    function Restore_Snapshot
      (Buf : System.Address; Len : Interfaces.C.size_t) return I32
      with Export, Convention => C, External_Name => "div_ada_restore_snapshot";
+   function Validate_Snapshot
+     (Buf : System.Address; Len : Interfaces.C.size_t) return I32
+     with Export, Convention => C, External_Name => "div_ada_validate_snapshot";
 
    procedure Osiris_Reset
      with Export, Convention => C, External_Name => "div_ada_osiris_reset";

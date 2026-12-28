@@ -128,6 +128,17 @@ bool div_world_sim_allocate_stat(div_world_sim_t *, uint32_t);
 void div_world_sim_queue_cmd(div_world_sim_t *, uint32_t, uint32_t, double, double);
 void div_world_sim_apply_enemy_damage(div_world_sim_t *, div_story_runtime_t *, div_sim_entity_t *, int32_t);
 void div_world_sim_tick(div_world_sim_t *, div_world_scene_t *, div_story_runtime_t *, float, double, double, bool *, bool *);
+#define DIV_SIM_THUMB_BYTES (160u * 120u * 3u)
+#define DIV_SIM_THUMB_MAGIC "DVTH1\x00\x00\x00"
+
+typedef struct { uint64_t a, b, c; } div_save_file_id_t;
+
+size_t div_world_sim_payload_size(uint32_t version);
+div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const div_story_runtime_t *story, const char *path, const uint8_t *thumb_rgb, size_t thumb_len);
+div_status_t div_world_sim_probe_save_file(bool expected_is_bd, const div_story_runtime_t *story,
+    const char *path, bool allow_symlink, const div_save_file_id_t *skip_ids, size_t skip_id_count,
+    div_save_file_id_t *out_file_id, uint8_t *out_thumb_rgb, bool *out_has_thumb, uint8_t out_sha256[32]);
+div_status_t div_world_sim_load_file_ex(div_world_sim_t *s, div_story_runtime_t *story, const char *path, bool allow_symlink, const uint8_t expected_sha256[32]);
 div_status_t div_world_sim_save_file(const div_world_sim_t *, const div_story_runtime_t *, const char *);
 /* Caller must pass a zero-initialized or div_world_sim_init()-initialized *s; existing cleared_instances are freed on success. Call div_world_sim_free() when done. */
 div_status_t div_world_sim_load_file(div_world_sim_t *, div_story_runtime_t *, const char *);

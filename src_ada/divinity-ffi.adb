@@ -166,6 +166,29 @@ package body Divinity.FFI is
       when others => return Div_Err_Internal;
    end Restore_Snapshot;
 
+   function Validate_Snapshot
+     (Buf : System.Address; Len : Interfaces.C.size_t) return I32
+   is
+      Buffer : Core.Snapshot_Buffer;
+      Status : I32;
+   begin
+      if Buf = System.Null_Address then
+         return Div_Err_Invalid;
+      elsif Len /= Snapshot_Length then
+         return Div_Err_Bounds;
+      end if;
+
+      declare
+         Input : Core.Snapshot_Buffer with Import, Address => Buf;
+      begin
+         Buffer := Input;
+      end;
+      Core.Validate (Buffer, Status);
+      return Status;
+   exception
+      when others => return Div_Err_Internal;
+   end Validate_Snapshot;
+
    function Valid_U32_Output (Output : System.Address) return Boolean is
      (Output /= System.Null_Address
       and then To_Integer (Output) mod U32'Alignment = 0);

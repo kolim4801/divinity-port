@@ -246,6 +246,7 @@ int32_t div_ada_step_tick(const div_tick_input_batch_t *inputs,
 int32_t div_ada_state_sha256(div_sha256_t *out_hash);
 int32_t div_ada_serialize_snapshot(uint8_t *out_buf, size_t capacity, size_t *out_len);
 int32_t div_ada_restore_snapshot(const uint8_t *buf, size_t len);
+int32_t div_ada_validate_snapshot(const uint8_t *buf, size_t len);
 
 void div_ada_osiris_reset(void);
 int32_t div_ada_osiris_assert_fact(uint32_t id, uint32_t arg0, uint32_t arg1);

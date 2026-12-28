@@ -275,6 +275,148 @@ static void test_closed_door(void)
     CHECK(sim.x > 500.0);
 }
 
+static void test_embedded_thumb(void)
+{
+    char dir[4096], path[4096];
+    temp_dir(dir, sizeof dir);
+    path_join(path, sizeof path, dir, "thumb.divs1");
+    div_world_sim_t sim = {0}, loaded = {0};
+    div_world_sim_init(&sim, false, false, 100.0, 100.0);
+    div_world_sim_init(&loaded, false, false, 100.0, 100.0);
+    uint8_t thumb[DIV_SIM_THUMB_BYTES];
+    for (size_t i = 0; i < sizeof thumb; ++i) thumb[i] = (uint8_t)i;
+    CHECK(memcmp(DIV_SIM_THUMB_MAGIC, "DVTH1\x00\x00\x00", 8u) == 0);
+    CHECK(div_world_sim_payload_size(6u) == div_world_sim_payload_size(7u) &&
+          div_world_sim_payload_size(6u) > 0u && div_world_sim_payload_size(0u) == 0u &&
+          div_world_sim_payload_size(8u) == 0u);
+    CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
+    bool has_thumb = true;
+    CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, NULL, NULL, &has_thumb, NULL) == DIV_OK);
+    CHECK(!has_thumb);
+    FILE *f = fopen(path, "r+b");
+    CHECK(f != NULL);
+    uint8_t header[52];
+    CHECK(fread(header, 1, sizeof header, f) == sizeof header);
+    CHECK(header[8] == 6u && header[9] == 0u && header[10] == 0u && header[11] == 0u);
+    header[8] = 7u;
+    CHECK(fseek(f, 0, SEEK_SET) == 0);
+    CHECK(fwrite(header, 1, sizeof header, f) == sizeof header && fclose(f) == 0);
+    CHECK(div_world_sim_load_file_ex(&loaded, NULL, path, false, NULL) == DIV_ERR_INVALID);
+    f = fopen(path, "r+b");
+    CHECK(f != NULL);
+    header[8] = 6u;
+    uint32_t extra_len = (uint32_t)header[16] | (uint32_t)header[17] << 8 |
+                         (uint32_t)header[18] << 16 | (uint32_t)header[19] << 24;
+    extra_len += 8u + DIV_SIM_THUMB_BYTES;
+    for (unsigned i = 0; i < 4u; ++i) header[16u + i] = (uint8_t)(extra_len >> (i * 8u));
+    CHECK(fseek(f, 0, SEEK_END) == 0);
+    CHECK(fwrite(DIV_SIM_THUMB_MAGIC, 1, 8u, f) == 8u);
+    CHECK(fwrite(thumb, 1, sizeof thumb, f) == sizeof thumb);
+    CHECK(fseek(f, 52, SEEK_SET) == 0);
+    div_sha256_ctx_t ctx;
+    div_sha256_t hash;
+    uint8_t buf[4096];
+    size_t n;
+    div_sha256_init(&ctx);
+    while ((n = fread(buf, 1, sizeof buf, f)) != 0) div_sha256_update(&ctx, buf, n);
+    CHECK(!ferror(f));
+    div_sha256_final(&ctx, &hash);
+    memcpy(header + 20, hash.bytes, sizeof hash.bytes);
+    CHECK(fseek(f, 0, SEEK_SET) == 0);
+    CHECK(fwrite(header, 1, sizeof header, f) == sizeof header && fclose(f) == 0);
+    CHECK(div_world_sim_load_file_ex(&loaded, NULL, path, false, NULL) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_save_file_with_thumb(&sim, NULL, path, thumb, sizeof thumb - 1u) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_save_file_with_thumb(&sim, NULL, path, NULL, 1u) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_save_file_with_thumb(&sim, NULL, path, thumb, sizeof thumb) == DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, NULL, path, false, NULL) == DIV_OK);
+    uint8_t preview[DIV_SIM_THUMB_BYTES];
+    has_thumb = false;
+    uint8_t sha256[32] = {0};
+    div_save_file_id_t fid = {0};
+    CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, &fid, preview, &has_thumb, sha256) == DIV_OK);
+    CHECK(fid.a != 0u || fid.b != 0u || fid.c != 0u);
+    CHECK(div_world_sim_probe_save_file(false, NULL, path, false, &fid, 1u, NULL, NULL, NULL, NULL) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_load_file_ex(&loaded, NULL, path, false, sha256) == DIV_OK);
+    sha256[0] ^= 1u;
+    CHECK(div_world_sim_load_file_ex(&loaded, NULL, path, false, sha256) == DIV_ERR_CHECKSUM);
+    CHECK(has_thumb && memcmp(preview, thumb, sizeof thumb) == 0);
+    has_thumb = false;
+    CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, NULL, NULL, &has_thumb, NULL) == DIV_OK);
+    CHECK(has_thumb);
+    CHECK(div_world_sim_probe_save_file(true, NULL, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    div_story_runtime_t story = {0};
+    CHECK(div_story_runtime_init(&story, NULL, false) == DIV_OK);
+    CHECK(div_world_sim_save_file_with_thumb(&sim, &story, path, thumb, sizeof thumb) == DIV_OK);
+    uint8_t *before = malloc(1024u * 1024u), *after = malloc(1024u * 1024u);
+    CHECK(before != NULL && after != NULL);
+    size_t before_len = 0, after_len = 0;
+    CHECK(div_ada_serialize_snapshot(before, 1024u * 1024u, &before_len) == DIV_OK && before_len > 0);
+    CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    f = fopen(path, "r+b");
+    CHECK(f != NULL);
+    CHECK(fseek(f, 52L + (long)div_world_sim_payload_size(7u) + 4L, SEEK_SET) == 0);
+    int ada_byte = fgetc(f);
+    CHECK(ada_byte != EOF && fseek(f, -1L, SEEK_CUR) == 0);
+    CHECK(fputc(ada_byte ^ 0xff, f) != EOF && fseek(f, 52L, SEEK_SET) == 0);
+    div_sha256_init(&ctx);
+    while ((n = fread(buf, 1, sizeof buf, f)) != 0) div_sha256_update(&ctx, buf, n);
+    CHECK(!ferror(f));
+    div_sha256_final(&ctx, &hash);
+    CHECK(fseek(f, 20L, SEEK_SET) == 0);
+    CHECK(fwrite(hash.bytes, 1, sizeof hash.bytes, f) == sizeof hash.bytes && fclose(f) == 0);
+    memset(preview, 0, sizeof preview);
+    has_thumb = true;
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, preview, &has_thumb, NULL) == DIV_ERR_INVALID);
+    CHECK(!has_thumb && preview[0] == 0 && preview[1] == 0);
+    CHECK(div_ada_serialize_snapshot(after, 1024u * 1024u, &after_len) == DIV_OK);
+    CHECK(after_len == before_len && memcmp(before, after, before_len) == 0);
+    free(before);
+    free(after);
+    div_story_runtime_free(&story);
+    CHECK(div_world_sim_save_file_with_thumb(&sim, NULL, path, thumb, sizeof thumb) == DIV_OK);
+    f = fopen(path, "r+b");
+    CHECK(f != NULL);
+    CHECK(fseek(f, 52L + (long)offsetof(div_world_sim_t, cleared_instance_count), SEEK_SET) == 0);
+    uint32_t bad_count = 1u;
+    CHECK(fwrite(&bad_count, 1, sizeof bad_count, f) == sizeof bad_count);
+    CHECK(fseek(f, 52L, SEEK_SET) == 0);
+    div_sha256_init(&ctx);
+    while ((n = fread(buf, 1, sizeof buf, f)) != 0) div_sha256_update(&ctx, buf, n);
+    CHECK(!ferror(f));
+    div_sha256_final(&ctx, &hash);
+    CHECK(fseek(f, 20L, SEEK_SET) == 0);
+    CHECK(fwrite(hash.bytes, 1, sizeof hash.bytes, f) == sizeof hash.bytes && fclose(f) == 0);
+    CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_save_file_with_thumb(&sim, NULL, path, thumb, sizeof thumb) == DIV_OK);
+
+#ifndef _WIN32
+    char link_path[4096];
+    path_join(link_path, sizeof link_path, dir, "link.divs1");
+    CHECK(symlink(path, link_path) == 0);
+    CHECK(div_world_sim_load_file_ex(&loaded, NULL, link_path, false, NULL) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_load_file_ex(&loaded, NULL, link_path, true, NULL) == DIV_OK);
+    CHECK(unlink(link_path) == 0);
+#endif
+    f = fopen(path, "r+b");
+    CHECK(f != NULL);
+    CHECK(fread(header, 1, sizeof header, f) == sizeof header);
+    CHECK(header[8] == 7u && header[9] == 0u && header[10] == 0u && header[11] == 0u);
+    CHECK(fseek(f, -(long)DIV_SIM_THUMB_BYTES, SEEK_END) == 0);
+    uint8_t saved_thumb[DIV_SIM_THUMB_BYTES];
+    CHECK(fread(saved_thumb, 1, sizeof saved_thumb, f) == sizeof saved_thumb);
+    CHECK(memcmp(saved_thumb, thumb, sizeof thumb) == 0);
+    CHECK(fseek(f, -(long)DIV_SIM_THUMB_BYTES - 8L, SEEK_END) == 0);
+    int byte = fgetc(f);
+    CHECK(byte != EOF && fseek(f, -1L, SEEK_CUR) == 0);
+    CHECK(fputc(byte ^ 1, f) != EOF && fclose(f) == 0);
+    CHECK(div_world_sim_load_file_ex(&loaded, NULL, path, false, NULL) == DIV_ERR_CHECKSUM);
+    div_world_sim_free(&sim);
+    div_world_sim_free(&loaded);
+    CHECK(remove(path) == 0);
+    remove_dir(dir);
+}
+
 static void test_save(void)
 {
     char dir[4096], path[4096], tmp_path[4096];
@@ -520,6 +662,7 @@ int main(void)
     test_queued_attack();
     test_closed_door();
     test_save();
+    test_embedded_thumb();
     test_bd_dlg_gsm();
     test_video();
     printf("test_gameplay_m2: PASS\n");

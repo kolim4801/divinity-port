@@ -696,8 +696,59 @@ static void test_inventory_64_and_v6_save(void)
     div_world_sim_free(&sim);
 }
 
+static void test_save_names_and_thumbs(void)
+{
+    const char *bad[] = {"", "../evil", "a/b", "a\\b", ".hidden", "foo..bar", "bad:name", "end.", "end ", "\x01" "bad"};
+    CHECK(!div_ui_valid_save_name(NULL));
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) CHECK(!div_ui_valid_save_name(bad[i]));
+    CHECK(!div_ui_valid_save_name("NUL.divs1"));
+    CHECK(!div_ui_valid_save_name("con"));
+    CHECK(!div_ui_valid_save_name("COM1.sav"));
+    CHECK(!div_ui_valid_save_name("lpt9.div"));
+    CHECK(!div_ui_valid_save_name("NUL .divs1"));
+    CHECK(div_ui_valid_save_name("console.divs1"));
+    CHECK(div_ui_valid_save_name("slot1.div"));
+    CHECK(div_ui_valid_save_name("quicksave.sav"));
+    static uint8_t rgba[DIV_SAVE_THUMB_W * DIV_SAVE_THUMB_H * 4u];
+    static uint8_t rgb[DIV_SAVE_THUMB_BYTES];
+    for (size_t i = 0; i < DIV_SAVE_THUMB_W * DIV_SAVE_THUMB_H; ++i) {
+        rgba[i * 4u] = (uint8_t)i; rgba[i * 4u + 1u] = (uint8_t)(i >> 3);
+        rgba[i * 4u + 2u] = 123u; rgba[i * 4u + 3u] = 255u;
+    }
+    div_framebuffer_t fb = {.width = DIV_SAVE_THUMB_W, .height = DIV_SAVE_THUMB_H,
+        .stride_bytes = DIV_SAVE_THUMB_W * 4u, .rgba = rgba, .capacity_bytes = sizeof rgba};
+    CHECK(div_ui_capture_thumb_rgb(&fb, rgb));
+    for (size_t i = 0; i < DIV_SAVE_THUMB_W * DIV_SAVE_THUMB_H; ++i)
+        CHECK(memcmp(rgb + i * 3u, rgba + i * 4u, 3u) == 0);
+    CHECK(!div_ui_capture_thumb_rgb(NULL, rgb));
+    CHECK(!div_ui_capture_thumb_rgb(&fb, NULL));
+    div_framebuffer_t invalid = fb;
+    invalid.rgba = NULL; CHECK(!div_ui_capture_thumb_rgb(&invalid, rgb));
+    invalid = fb; invalid.width = 0; CHECK(!div_ui_capture_thumb_rgb(&invalid, rgb));
+    invalid = fb; invalid.height = 0; CHECK(!div_ui_capture_thumb_rgb(&invalid, rgb));
+    invalid = fb; invalid.stride_bytes = fb.stride_bytes - 1u; CHECK(!div_ui_capture_thumb_rgb(&invalid, rgb));
+    invalid = fb; invalid.capacity_bytes = sizeof rgba - 1u; CHECK(!div_ui_capture_thumb_rgb(&invalid, rgb));
+    invalid = fb; invalid.height = 3u;
+    invalid.stride_bytes = SIZE_MAX; invalid.capacity_bytes = SIZE_MAX;
+    CHECK(!div_ui_capture_thumb_rgb(&invalid, rgb));
+    static uint8_t screen[960u * 600u * 4u];
+    div_framebuffer_t target = {.width = 960, .height = 600, .stride_bytes = 960u * 4u,
+        .rgba = screen, .capacity_bytes = sizeof screen};
+    div_retail_ui_t ui; div_retail_ui_init(&ui, false); div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_LOAD);
+    ui.save_slot_count = 8u;
+    div_retail_ui_view_t view = {.load_thumb_rgb = rgb, .has_load_thumb = true};
+    div_ui_layout_t layout; CHECK(div_ui_layout_init(&layout, 960, 600, 1.0f) == DIV_OK);
+    CHECK(div_retail_ui_draw(&ui, &view, &target, &layout) == DIV_OK);
+    CHECK(memcmp(screen + ((60u + 58u) * 960u + (120u + 720u - 182u)) * 4u, rgb, 3u) == 0);
+    int32_t idx = -1;
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, 141, 117, &idx) == DIV_UI_ACT_LOAD_SLOT && idx == 0);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, 141, 117 + 7 * 38, &idx) == DIV_UI_ACT_LOAD_SLOT && idx == 7);
+    div_retail_ui_free(&ui);
+}
+
 int main(void)
 {
+    test_save_names_and_thumbs();
     test_parsers_and_name_rules();
     test_text_input();
     test_ui_draw_and_hit_test();

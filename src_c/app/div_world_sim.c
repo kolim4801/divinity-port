@@ -2,13 +2,16 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #include <unistd.h>
+#include <sys/stat.h>
 #else
 #define WIN32_LEAN_AND_MEAN
 #include <io.h>
+#include <sys/stat.h>
 #include <windows.h>
 #endif
 
 #include "div_world_sim.h"
+#include <fcntl.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -1250,14 +1253,28 @@ typedef struct {
     uint32_t quest_ids[DIV_STORY_MAX_QUESTS];
     uint8_t quest_states[DIV_STORY_MAX_QUESTS];
 } save_payload_t;
+
+size_t div_world_sim_payload_size(uint32_t version)
+{
+    switch (version) {
+    case 1u: return sizeof(save_payload_v1_t);
+    case 2u: return sizeof(save_payload_v2_t);
+    case 3u: return sizeof(save_payload_v3_t);
+    case 4u: return sizeof(save_payload_v4_t);
+    case 5u: return sizeof(save_payload_v5_t);
+    case 6u: case 7u: return sizeof(save_payload_t);
+    default: return 0u;
+    }
+}
 #define ADA_MAX (1024u*1024u)
 static void put32(uint8_t *p,uint32_t n){p[0]=(uint8_t)n;p[1]=(uint8_t)(n>>8);p[2]=(uint8_t)(n>>16);p[3]=(uint8_t)(n>>24);}
 static uint32_t get32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
 static void put64(uint8_t *p,uint64_t n){put32(p,(uint32_t)n);put32(p+4,(uint32_t)(n>>32));}
 static uint64_t get64(const uint8_t *p){return (uint64_t)get32(p)|((uint64_t)get32(p+4)<<32);}
-div_status_t div_world_sim_save_file(const div_world_sim_t *s, const div_story_runtime_t *story,
-                                     const char *path)
+div_status_t div_world_sim_save_file_with_thumb(const div_world_sim_t *s, const div_story_runtime_t *story,
+                                                const char *path, const uint8_t *thumb_rgb, size_t thumb_len)
 {
+    if ((thumb_rgb && thumb_len != DIV_SIM_THUMB_BYTES) || (!thumb_rgb && thumb_len != 0u)) return DIV_ERR_INVALID;
     if (!s || !path || (story && story->quest_count > DIV_STORY_MAX_QUESTS)) return DIV_ERR_INVALID;
     if (!valid_v6_inventory(s)) return DIV_ERR_INVALID;
 #ifdef _WIN32
@@ -1302,7 +1319,8 @@ div_status_t div_world_sim_save_file(const div_world_sim_t *s, const div_story_r
     size_t len = 0;
     if (story && div_ada_serialize_snapshot(ada, ADA_MAX, &len) != DIV_OK) { free(ada); return DIV_ERR_INTERNAL; }
     if (len > ADA_MAX) { free(ada); return DIV_ERR_INVALID; }
-    uint64_t extra_size = 4u + (uint64_t)len + 24u + cleared_total * 8u;
+    uint64_t thumb_extra = thumb_rgb ? 8u + (uint64_t)DIV_SIM_THUMB_BYTES : 0u;
+    uint64_t extra_size = 4u + (uint64_t)len + 24u + cleared_total * 8u + thumb_extra;
     if (extra_size > UINT32_MAX || extra_size > SIZE_MAX) { free(ada); return DIV_ERR_BOUNDS; }
     size_t extra_len = (size_t)extra_size;
     uint8_t *extra = malloc(extra_len ? extra_len : 1u);
@@ -1314,9 +1332,13 @@ div_status_t div_world_sim_save_file(const div_world_sim_t *s, const div_story_r
     for (uint32_t m=0; m<6u; ++m) { put32(extra+offset, s->cleared_instance_count[m]); offset+=4u; }
     for (uint32_t m=0; m<6u; ++m)
         for (uint32_t i=0; i<s->cleared_instance_count[m]; ++i) { put64(extra+offset, s->cleared_instances[m][i]); offset+=8u; }
+    if (thumb_rgb) {
+        memcpy(extra + offset, DIV_SIM_THUMB_MAGIC, 8u);
+        memcpy(extra + offset + 8u, thumb_rgb, DIV_SIM_THUMB_BYTES);
+    }
     uint8_t header[52] = {0};
     memcpy(header, "DIVS1\0\0\0", 8);
-    put32(header + 8, 6);
+    put32(header + 8, thumb_rgb ? 7u : 6u);
     put32(header + 12, (uint32_t)sizeof p);
     put32(header + 16, (uint32_t)extra_len);
     div_sha256_ctx_t ctx;
@@ -1373,16 +1395,63 @@ done:
     free(extra);
     return ok ? DIV_OK : DIV_ERR_INVALID;
 }
+div_status_t div_world_sim_save_file(const div_world_sim_t *s, const div_story_runtime_t *story, const char *path)
+{ return div_world_sim_save_file_with_thumb(s, story, path, NULL, 0u); }
 static bool valid_coord(double v) { return isfinite(v) && fabs(v) <= 1e7; }
 static bool valid_f32(float v) { return isfinite(v) && fabsf(v) <= 1e7f; }
 /* Caller must pass a zero-initialized or div_world_sim_init()-initialized *s; existing cleared_instances are freed on success. Call div_world_sim_free() when done. */
-div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *story,
-                                     const char *path)
+static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *story_mut,
+    const div_story_runtime_t *story_ro, const char *path, bool allow_symlink, bool probe_only,
+    const div_save_file_id_t *skip_ids, size_t skip_id_count, div_save_file_id_t *out_file_id,
+    uint8_t *out_thumb_rgb, bool *out_has_thumb, uint8_t out_sha256[32], const uint8_t expected_sha256[32])
 {
+    if (out_has_thumb) *out_has_thumb = false;
     if (!s || !path) return DIV_ERR_INVALID;
-    FILE *f = fopen(path, "rb");
-    if (!f) return DIV_ERR_INVALID;
-
+    FILE *f;
+    uint64_t file_size;
+#ifdef _WIN32
+    HANDLE handle = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           allow_symlink ? FILE_ATTRIBUTE_NORMAL : FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return DIV_ERR_INVALID;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (!allow_symlink && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(handle); return DIV_ERR_INVALID;
+    }
+    div_save_file_id_t fid = {(uint64_t)info.dwVolumeSerialNumber, (uint64_t)info.nFileIndexHigh, (uint64_t)info.nFileIndexLow};
+    if (probe_only && skip_ids) {
+        for (size_t i = 0; i < skip_id_count; ++i) {
+            if (fid.a == skip_ids[i].a && fid.b == skip_ids[i].b && fid.c == skip_ids[i].c) {
+                CloseHandle(handle); return DIV_ERR_INVALID;
+            }
+        }
+    }
+    file_size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
+    if (fd < 0) { CloseHandle(handle); return DIV_ERR_INVALID; }
+    f = _fdopen(fd, "rb");
+    if (!f) { _close(fd); return DIV_ERR_INVALID; }
+#else
+    int fd = open(path, O_RDONLY | O_NONBLOCK | (allow_symlink ? 0 : O_NOFOLLOW));
+    if (fd < 0) return DIV_ERR_INVALID;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd); return DIV_ERR_INVALID;
+    }
+    div_save_file_id_t fid = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, 0u};
+    if (probe_only && skip_ids) {
+        for (size_t i = 0; i < skip_id_count; ++i) {
+            if (fid.a == skip_ids[i].a && fid.b == skip_ids[i].b && fid.c == skip_ids[i].c) {
+                close(fd); return DIV_ERR_INVALID;
+            }
+        }
+    }
+    file_size = (uint64_t)st.st_size;
+    f = fdopen(fd, "rb");
+    if (!f) { close(fd); return DIV_ERR_INVALID; }
+#endif
+    uint64_t thumb_base = 0u;
     uint8_t h[52];
     save_payload_t p = {0};
     save_payload_v1_t p1;
@@ -1397,19 +1466,15 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
     div_status_t status = DIV_ERR_INVALID;
     if (fread(h, 1, sizeof h, f) != sizeof h || memcmp(h, "DIVS1\0\0\0", 8)) goto done;
     uint32_t version = get32(h + 8);
-    if ((version == 1u && (get32(h + 12) != sizeof p1 || get32(h + 16) > ADA_MAX)) ||
-        (version == 2u && (get32(h + 12) != sizeof p2 || get32(h + 16) < 28u ||
+    if (version < 1u || version > 7u || get32(h + 12) != div_world_sim_payload_size(version) ||
+        (version == 1u && get32(h + 16) > ADA_MAX) ||
+        (version >= 2u && version <= 6u && (get32(h + 16) < 28u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version == 3u && (get32(h + 12) != sizeof p3 || get32(h + 16) < 28u ||
-         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version == 4u && (get32(h + 12) != sizeof p4 || get32(h + 16) < 28u ||
-         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version == 5u && (get32(h + 12) != sizeof p5 || get32(h + 16) < 28u ||
-         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version == 6u && (get32(h + 12) != sizeof p || get32(h + 16) < 28u ||
-         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
-        (version < 1u || version > 6u)) goto done;
+        (version == 7u && (get32(h + 16) < 28u + 8u + DIV_SIM_THUMB_BYTES ||
+         get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u + 8u + DIV_SIM_THUMB_BYTES))) goto done;
     uint32_t extra_len = get32(h + 16);
+    uint64_t body_len = (uint64_t)get32(h + 12) + (uint64_t)extra_len;
+    if (file_size < 52u || body_len != file_size - 52u) goto done;
     extra = malloc(extra_len ? extra_len : 1u);
     if (!extra) {
         status = DIV_ERR_INTERNAL;
@@ -1417,7 +1482,10 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
     }
     void *payload = version == 1u ? (void *)&p1 : version == 2u ? (void *)&p2 : version == 3u ? (void *)&p3 : version == 4u ? (void *)&p4 : version == 5u ? (void *)&p5 : (void *)&p;
     size_t payload_size = version == 1u ? sizeof p1 : version == 2u ? sizeof p2 : version == 3u ? sizeof p3 : version == 4u ? sizeof p4 : version == 5u ? sizeof p5 : sizeof p;
-    if (fread(payload, 1, payload_size, f) != payload_size || fread(extra, 1, extra_len, f) != extra_len ||
+    size_t read_len = fread(payload, 1, payload_size, f);
+    if (read_len != payload_size) goto done;
+    read_len = fread(extra, 1, extra_len, f);
+    if (read_len != extra_len ||
         fgetc(f) != EOF || ferror(f))
         goto done;
     div_sha256_ctx_t ctx;
@@ -1427,6 +1495,10 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
     div_sha256_update(&ctx, extra, extra_len);
     div_sha256_final(&ctx, &hash);
     if (memcmp(hash.bytes, h + 20, 32)) {
+        status = DIV_ERR_CHECKSUM;
+        goto done;
+    }
+    if (expected_sha256 && memcmp(hash.bytes, expected_sha256, 32u) != 0) {
         status = DIV_ERR_CHECKSUM;
         goto done;
     }
@@ -1550,9 +1622,11 @@ div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *st
             if (counts[m] != p2.sim.cleared_instance_count[m]) goto done;
             total += counts[m];
         }
-        if (total > 1048576u || 4u + (uint64_t)len + 24u + total * 8u != extra_len) goto done;
+        if (total > 1048576u) goto done;
+        uint64_t base_extra = 4u + (uint64_t)len + 24u + total * 8u;
+        if (extra_len != base_extra) goto done;
         for (uint32_t m = 0; m < 6u; ++m) {
-            if (counts[m]) {
+            if (!probe_only && counts[m]) {
                 new_cleared[m] = malloc((size_t)counts[m] * sizeof *new_cleared[m]);
                 if (!new_cleared[m]) { status = DIV_ERR_INTERNAL; goto done; }
                 for (uint32_t i = 0; i < counts[m]; ++i) { new_cleared[m][i] = get64(extra + offset); offset += 8u; }
@@ -1656,7 +1730,7 @@ if (version >= 3u && version <= 5u) {
     for (uint32_t i = 0; i < p.sim.item_count && i < DIV_SIM_MAX_ITEMS; ++i)
         if (p.sim.items[i].charm_bonus > 20u) p.sim.items[i].charm_bonus = 20u;
 }
-if (version == 6u) {
+if (version == 6u || version == 7u) {
     if (!valid_v6_inventory(&p.sim)) goto done;
 }
     if (!isfinite(p.sim.day_phase) || p.sim.day_phase < 0.0f || p.sim.day_phase > 1.0f ||
@@ -1699,9 +1773,14 @@ if (version == 6u) {
         if (counts[m] != p.sim.cleared_instance_count[m]) goto done;
         total += counts[m];
     }
-    if (total > 1048576u || 4u + (uint64_t)len + 24u + total * 8u != extra_len) goto done;
+    if (total > 1048576u) goto done;
+        uint64_t base_extra = 4u + (uint64_t)len + 24u + total * 8u;
+        thumb_base = base_extra;
+        if ((version <= 6u && extra_len != base_extra) ||
+            (version == 7u && (extra_len != base_extra + 8u + DIV_SIM_THUMB_BYTES ||
+             memcmp(extra + base_extra, DIV_SIM_THUMB_MAGIC, 8u) != 0))) goto done;
     for (uint32_t m=0; m<6u; ++m) {
-        if (counts[m]) {
+        if (!probe_only && counts[m]) {
             new_cleared[m] = malloc((size_t)counts[m] * sizeof *new_cleared[m]);
             if (!new_cleared[m]) { status = DIV_ERR_INTERNAL; goto done; }
             for (uint32_t i=0; i<counts[m]; ++i) { new_cleared[m][i] = get64(extra + offset); offset += 8u; }
@@ -1725,8 +1804,8 @@ if (version == 6u) {
     if (p.sim.item_count > DIV_SIM_MAX_ITEMS || p.sim.entity_count > DIV_SIM_MAX_ENTITIES ||
         p.sim.cmd_queue_len > DIV_SIM_MAX_CMD_QUEUE || p.sim.path_len > DIV_SIM_MAX_PATH || p.sim.path_idx > p.sim.path_len ||
         p.quest_count > DIV_STORY_MAX_QUESTS ||
-        (story && (story->quest_count > DIV_STORY_MAX_QUESTS || p.quest_count > story->quest_count)) ||
-        (!story && len))
+        (story_ro && (story_ro->quest_count > DIV_STORY_MAX_QUESTS || p.quest_count > story_ro->quest_count)) ||
+        (!story_ro && len))
         goto done;
     uint32_t max_id = 0u;
     for (uint32_t i = 0; i < p.sim.entity_count; ++i)
@@ -1786,21 +1865,30 @@ if (version == 6u) {
         const div_sim_popup_t *v = &p.sim.popups[i];
         if (v->active && (!valid_coord(v->x) || !valid_coord(v->y) || !valid_f32(v->ttl))) goto done;
     }
+    if (probe_only) {
+        if (len && div_ada_validate_snapshot(ada_ptr, len) != DIV_OK) goto done;
+        status = DIV_OK;
+        if (version == 7u) {
+            if (out_thumb_rgb) memcpy(out_thumb_rgb, extra + thumb_base + 8u, DIV_SIM_THUMB_BYTES);
+            if (out_has_thumb) *out_has_thumb = true;
+        }
+        goto done;
+    }
     if (len && div_ada_restore_snapshot(ada_ptr, len) != DIV_OK) goto done;
     div_world_sim_free(s);
     *s = p.sim;
     for (uint32_t m=0; m<6u; ++m) { s->cleared_instances[m]=new_cleared[m]; s->cleared_instance_cap[m]=counts[m]; new_cleared[m]=NULL; }
-    if (story) {
-        story->osiris_rules_executed = p.osiris_rules_executed;
-        story->osiris_goals_completed = 0;
+    if (story_mut) {
+        story_mut->osiris_rules_executed = p.osiris_rules_executed;
+        story_mut->osiris_goals_completed = 0;
         for (uint32_t g = 1; g <= 4; ++g) {
             uint32_t state = 0;
-            if (div_ada_osiris_goal_state(g, &state) == DIV_OK && state == DIV_OSIRIS_GOAL_COMPLETED) ++story->osiris_goals_completed;
+            if (div_ada_osiris_goal_state(g, &state) == DIV_OK && state == DIV_OSIRIS_GOAL_COMPLETED) ++story_mut->osiris_goals_completed;
         }
         for (uint32_t i = 0; i < p.quest_count; ++i) {
-            for (uint32_t j = 0; j < story->quest_count; ++j) {
-                if (story->quests[j].id == p.quest_ids[i]) {
-                    story->quests[j].state = p.quest_states[i];
+            for (uint32_t j = 0; j < story_mut->quest_count; ++j) {
+                if (story_mut->quests[j].id == p.quest_ids[i]) {
+                    story_mut->quests[j].state = p.quest_states[i];
                     break;
                 }
             }
@@ -1809,9 +1897,27 @@ if (version == 6u) {
     sync_bd_soulforge(s, false);
     status = DIV_OK;
 done:
+    if (probe_only && status == DIV_OK && out_file_id) *out_file_id = fid;
+    if (probe_only && status == DIV_OK && out_sha256 != NULL) memcpy(out_sha256, hash.bytes, 32u);
     for (uint32_t m=0; m<6u; ++m) free(new_cleared[m]);
     free(extra);
     fclose(f);
+    return status;
+}
+
+div_status_t div_world_sim_load_file_ex(div_world_sim_t *s, div_story_runtime_t *story, const char *path, bool allow_symlink, const uint8_t expected_sha256[32])
+{ return load_save_internal(s, story, story, path, allow_symlink, false, NULL, 0u, NULL, NULL, NULL, NULL, expected_sha256); }
+
+div_status_t div_world_sim_probe_save_file(bool expected_is_bd, const div_story_runtime_t *story,
+    const char *path, bool allow_symlink, const div_save_file_id_t *skip_ids, size_t skip_id_count,
+    div_save_file_id_t *out_file_id, uint8_t *out_thumb_rgb, bool *out_has_thumb, uint8_t out_sha256[32])
+{
+    if (out_has_thumb) *out_has_thumb = false;
+    div_world_sim_t *tmp = calloc(1, sizeof *tmp);
+    if (!tmp) return DIV_ERR_INTERNAL;
+    tmp->is_bd = expected_is_bd;
+    div_status_t status = load_save_internal(tmp, NULL, story, path, allow_symlink, true, skip_ids, skip_id_count, out_file_id, out_thumb_rgb, out_has_thumb, out_sha256, NULL);
+    free(tmp);
     return status;
 }
 
@@ -2156,3 +2262,6 @@ size_t div_world_sim_stream_retail_population(div_world_sim_t *s,
     }
     return added;
 }
+
+div_status_t div_world_sim_load_file(div_world_sim_t *s, div_story_runtime_t *story, const char *path)
+{ return div_world_sim_load_file_ex(s, story, path, true, NULL); }

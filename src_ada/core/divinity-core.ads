@@ -12,4 +12,5 @@ package Divinity.Core with Preelaborate is
    procedure State_SHA256 (Digest : out SHA256_Digest; Status : out I32);
    procedure Serialize (Buffer : out Snapshot_Buffer; Status : out I32);
    procedure Restore (Buffer : Snapshot_Buffer; Status : out I32);
+   procedure Validate (Buffer : Snapshot_Buffer; Status : out I32);
 end Divinity.Core;
