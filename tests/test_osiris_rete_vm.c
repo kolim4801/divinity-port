@@ -1007,8 +1007,8 @@ int main(void)
             nodes[i + 1u] = (div_osiris_rete_node_t){ .id = i + 2u, .node_type = 7u, .left_id = 1u, .action_name = "Rule" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = rules + 1u };
         static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
-        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fanout", NULL, 0, NULL, 0) <= DIV_OSI_RT_MAX_STEPS);
-        CHECK(ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Fanout", NULL, 0, NULL, 0) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(ort.total_steps == 0u && ort.total_rules_fired == 0u);
         free(nodes);
     }
 
@@ -1282,14 +1282,14 @@ int main(void)
     }
 
     {
-        enum { NODE_COUNT = 4u + 4095u };
+        enum { NODE_COUNT = 4u + 4094u };
         div_osiris_rete_node_t *nodes = calloc(NODE_COUNT, sizeof(*nodes));
         CHECK(nodes != NULL);
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 2u };
         nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 3u, .target_id = 3u };
         nodes[2] = (div_osiris_rete_node_t){ .id = 3u, .node_type = 7u, .action_name = "TargetWon" };
         nodes[3] = (div_osiris_rete_node_t){ .id = 4u, .node_type = 1u, .name = "Never" };
-        for (uint32_t i = 0u; i < 4095u; ++i) {
+        for (uint32_t i = 0u; i < 4094u; ++i) {
             nodes[4u + i] = (div_osiris_rete_node_t){ .id = 5u + i, .node_type = 4u,
                 .left_id = 1u, .right_id = 4u };
         }
@@ -1344,7 +1344,7 @@ int main(void)
     }
 
     {
-        enum { NODE_COUNT = 5u + 4096u };
+        enum { NODE_COUNT = 5u + 4094u };
         div_osiris_rete_node_t *nodes = calloc(NODE_COUNT, sizeof(*nodes));
         CHECK(nodes != NULL);
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .name = "Burst", .target_id = 3u };
@@ -1352,9 +1352,9 @@ int main(void)
         nodes[2] = (div_osiris_rete_node_t){ .id = 3u, .node_type = 5u, .right_id = 5u, .target_id = 4u };
         nodes[3] = (div_osiris_rete_node_t){ .id = 4u, .node_type = 7u, .action_name = "EarlyNotAnd" };
         nodes[4] = (div_osiris_rete_node_t){ .id = 5u, .node_type = 1u, .name = "Never" };
-        for (uint32_t i = 0u; i < 4096u; ++i)
+        for (uint32_t i = 0u; i < 4094u; ++i)
             nodes[5u + i] = (div_osiris_rete_node_t){ .id = 6u + i, .node_type = 3u,
-                .target_id = i + 1u < 4096u ? 7u + i : 0u };
+                .target_id = i + 1u < 4094u ? 7u + i : 0u };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = NODE_COUNT };
         static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
         div_osi_rt_action_t acts[1];

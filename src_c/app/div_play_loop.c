@@ -3191,9 +3191,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         {
             double uax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x;
             double uay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y;
+            double other_x=(sim.dk_joined && sim.party_active)?sim.x:sim.dkx;
+            double other_y=(sim.dk_joined && sim.party_active)?sim.y:sim.dky;
             div_world_scene_reveal_shroud(&scene, (int64_t)uax, (int64_t)uay, 6);
             if (sim.dk_joined)
-                div_world_scene_reveal_shroud(&scene, (int64_t)sim.dkx, (int64_t)sim.dky, 4);
+                div_world_scene_reveal_shroud(&scene, (int64_t)other_x, (int64_t)other_y, 4);
             int sx0=(int)floor(uax/256.0), sy0=(int)floor(uay/256.0);
             for (int dy=-3; dy<=3; ++dy) for (int dx=-3; dx<=3; ++dx) {
                 if (dx*dx + dy*dy > 9) continue;
@@ -3204,7 +3206,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 }
             }
             if (sim.dk_joined) {
-                int dgx=(int)floor(sim.dkx/256.0), dgy=(int)floor(sim.dky/256.0);
+                int dgx=(int)floor(other_x/256.0), dgy=(int)floor(other_y/256.0);
                 for (int dy=-2; dy<=2; ++dy) for (int dx=-2; dx<=2; ++dx) {
                     if (dx*dx + dy*dy > 4) continue;
                     int gx=dgx+dx, gy=dgy+dy;

@@ -935,6 +935,24 @@ static uint32_t run_rete_bfs(div_osiris_runtime_t *rt, const div_osiris_story_db
             enqueue_pos_children(&w, idx);
         }
     }
+    bool truncated = false;
+    while (w.target_q.used || w.join_q.used) {
+        uint32_t idx;
+        if (w.target_q.used) {
+            idx = ring_pop(&w.target_q);
+            sc->flags[idx] &= (uint8_t)~F_Q_TARGET;
+            if (sc->flags[idx] & F_Q_JOIN) sc->flags[idx] |= F_SKIP_JOIN;
+        } else {
+            idx = ring_pop(&w.join_q);
+            sc->flags[idx] &= (uint8_t)~F_Q_JOIN;
+            if (sc->flags[idx] & F_SKIP_JOIN) { sc->flags[idx] &= (uint8_t)~F_SKIP_JOIN; continue; }
+        }
+        const div_osiris_rete_node_t *n = &db->rete_graph[idx];
+        if ((sc->flags[idx] & F_DONE) || is_src_match(n, event_name)) continue;
+        truncated = true;
+        break;
+    }
+    if (truncated) { *out_steps = steps; return DIV_OSI_RT_FIRE_OOM; }
     *out_steps = steps;
     return active_count;
 }
@@ -1147,7 +1165,9 @@ uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_
     uint8_t sdigest[32];
     osi_ci_sha256(sarg0, slen, sdigest);
     uint32_t active_count = run_rete_bfs(rt, db, event_name, slen, sdigest, iarg0, sc->active_list, &steps, sc);
-    uint32_t fired = order_pending_actions(db, sc->active_list, active_count, sc);
+    uint32_t fired = (active_count == DIV_OSI_RT_FIRE_OOM)
+        ? DIV_OSI_RT_FIRE_OOM
+        : order_pending_actions(db, sc->active_list, active_count, sc);
     if (fired == DIV_OSI_RT_FIRE_OOM) {
         if (inserted_slot != UINT32_MAX) rt->facts[inserted_slot] = saved_fact;
         rt->fact_count = prev_fact_count;
