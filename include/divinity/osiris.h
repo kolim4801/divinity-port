@@ -185,6 +185,9 @@ typedef struct {
     int32_t status;
 } div_osiris_quest_event_bind_t;
 
+/* v4.0 decodes event/DB/proc/And/NotAnd/Rule topology; RelOp (6)
+ * relational operands/adapter column bindings and named external Builtin
+ * queries (3) are opaque predicates evaluated with 3-valued Kleene logic. */
 typedef struct {
     uint32_t id;
     uint8_t node_type; /* 1=DB/Query, 2=Event/Proc, 3=Builtin, 4=And, 5=NotAnd, 6=RelOp, 7=Rule, 8=Special */

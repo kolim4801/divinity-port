@@ -1170,6 +1170,127 @@ int main(void)
         }
     }
 
+    {
+        char long_a[61], long_b[61], upper_a[61], dialog[61], pred[48];
+        memset(long_a, 'a', 60u); long_a[60] = '\0';
+        memcpy(long_b, long_a, sizeof(long_a)); long_b[59] = 'b';
+        memset(upper_a, 'A', 60u); upper_a[60] = '\0';
+        memset(dialog, 'd', 60u); dialog[60] = '\0';
+        memset(pred, 'p', 47u); pred[47] = '\0';
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        div_osiris_runtime_t *dst = calloc(1u, sizeof(*dst));
+        CHECK(ort != NULL && dst != NULL);
+        div_osiris_rt_set_flag(ort, long_a, 11);
+        div_osiris_rt_set_flag(ort, long_b, 22);
+        div_osiris_rt_set_flag(ort, long_a, 33);
+        div_osiris_rt_set_flag(ort, long_b, 44);
+        int32_t value = 0;
+        CHECK(ort->flag_count == 2u);
+        CHECK(div_osiris_rt_get_flag(ort, long_a, &value) && value == 33);
+        CHECK(div_osiris_rt_get_flag(ort, long_b, &value) && value == 44);
+        CHECK(div_osiris_rt_get_flag(ort, upper_a, &value) && value == 33);
+        div_osiris_rt_set_default_dialog(ort, long_a, "First");
+        div_osiris_rt_set_default_dialog(ort, long_b, "Second");
+        div_osiris_rt_set_default_dialog(ort, long_a, dialog);
+        div_osiris_rt_set_default_dialog(ort, long_b, "Updated");
+        CHECK(ort->defdlg_count == 2u);
+        const char *got = div_osiris_rt_get_default_dialog(ort, long_a);
+        CHECK(got != NULL && strlen(got) == 60u && strcmp(got, dialog) == 0);
+        got = div_osiris_rt_get_default_dialog(ort, long_b);
+        CHECK(got != NULL && strcmp(got, "Updated") == 0);
+        got = div_osiris_rt_get_default_dialog(ort, upper_a);
+        CHECK(got != NULL && strcmp(got, dialog) == 0);
+
+        CHECK(div_osiris_rt_assert_fact(ort, pred, "argument", 42));
+        char k200a[201], k200b[201], dlg70[71];
+        memset(k200a, (int)'k', 200u); k200a[200] = '\0';
+        memcpy(k200b, k200a, sizeof(k200a)); k200b[199] = 'b';
+        k200a[199] = 'a';
+        memset(dlg70, (int)'D', 70u); dlg70[70] = '\0';
+        div_osiris_rt_set_flag(ort, k200a, 1);
+        div_osiris_rt_set_flag(ort, k200b, 2);
+        div_osiris_rt_set_flag(ort, k200a, 3);
+        CHECK(ort->flag_count == 4u);
+        CHECK(div_osiris_rt_get_flag(ort, k200a, &value) && value == 3);
+        CHECK(div_osiris_rt_get_flag(ort, k200b, &value) && value == 2);
+        CHECK(div_osiris_rt_assert_fact(ort, k200a, k200b, 42));
+        CHECK(div_osiris_rt_has_fact(ort, k200a));
+        div_osiris_rt_set_default_dialog(ort, k200a, dlg70);
+        got = div_osiris_rt_get_default_dialog(ort, k200a);
+        CHECK(got != NULL && strlen(got) == 63u && strncmp(got, dlg70, 63u) == 0);
+        CHECK(ort->fact_count == 2u && ort->defdlg_count == 3u);
+        ort->total_steps = 17u;
+        ort->total_rules_fired = 5u;
+        ort->active_node_marks[3] = 4u;
+        size_t sz = 0u, written = 0u;
+        CHECK(div_osiris_rt_serialize(ort, NULL, 0u, &sz) == DIV_OK);
+        uint8_t *buf = malloc(sz);
+        CHECK(buf != NULL);
+        CHECK(div_osiris_rt_serialize(ort, buf, sz, &written) == DIV_OK && written == sz);
+        CHECK(div_osiris_rt_deserialize(NULL, buf, sz) == DIV_OK);
+        CHECK(div_osiris_rt_deserialize(dst, buf, sz) == DIV_OK);
+        CHECK(dst->fact_count == 2u && div_osiris_rt_has_fact(dst, k200a));
+        CHECK(dst->flag_count == 4u && div_osiris_rt_get_flag(dst, long_a, &value) && value == 33);
+        CHECK(div_osiris_rt_get_flag(dst, long_b, &value) && value == 44);
+        CHECK(div_osiris_rt_get_flag(dst, k200a, &value) && value == 3);
+        CHECK(div_osiris_rt_get_flag(dst, k200b, &value) && value == 2);
+        CHECK(dst->defdlg_count == 3u);
+        got = div_osiris_rt_get_default_dialog(dst, k200a);
+        CHECK(got != NULL && strlen(got) == 63u && strncmp(got, dlg70, 63u) == 0);
+        got = div_osiris_rt_get_default_dialog(dst, long_a);
+        CHECK(got != NULL && strcmp(got, dialog) == 0);
+        got = div_osiris_rt_get_default_dialog(dst, long_b);
+        CHECK(got != NULL && strcmp(got, "Updated") == 0);
+        CHECK(dst->total_steps == 17u && dst->total_rules_fired == 5u);
+        CHECK(memcmp(dst->active_node_marks, ort->active_node_marks, sizeof(ort->active_node_marks)) == 0);
+        CHECK(div_osiris_rt_deserialize(dst, buf, sz - 1u) != DIV_OK && dst->total_steps == 17u);
+        uint8_t *trailing = malloc(sz + 1u);
+        CHECK(trailing != NULL);
+        memcpy(trailing, buf, sz);
+        trailing[sz] = 0u;
+        CHECK(div_osiris_rt_deserialize(dst, trailing, sz + 1u) != DIV_OK && dst->total_steps == 17u);
+        buf[24u] = 2u;
+        CHECK(div_osiris_rt_deserialize(dst, buf, sz) != DIV_OK && dst->total_steps == 17u);
+        buf[24u] = 1u;
+        uint8_t saved_len[8];
+        memcpy(saved_len, buf + 24u + 1u + 32u, sizeof(saved_len));
+        memset(buf + 24u + 1u + 32u, 0, 8u);
+        CHECK(div_osiris_rt_deserialize(dst, buf, sz) != DIV_OK && dst->total_steps == 17u);
+        memcpy(buf + 24u + 1u + 32u, saved_len, sizeof(saved_len));
+        size_t dlg_off = 24u + (size_t)ort->fact_count * 85u + (size_t)ort->flag_count * 45u + 1u + 32u + 8u;
+        uint8_t saved_dialog[64];
+        memcpy(saved_dialog, buf + dlg_off, sizeof(saved_dialog));
+        memset(buf + dlg_off, 'x', 64u);
+        CHECK(div_osiris_rt_deserialize(dst, buf, sz) != DIV_OK && dst->total_steps == 17u);
+        memcpy(buf + dlg_off, saved_dialog, sizeof(saved_dialog));
+        CHECK(!div_osiris_rt_assert_fact(dst, k200a, k200b, 42));
+        dst->fact_count = 1u;
+        CHECK(dst->fact_count == 1u && div_osiris_rt_has_fact(dst, pred));
+        CHECK(!div_osiris_rt_assert_fact(dst, pred, "argument", 42));
+        CHECK(div_osiris_rt_assert_fact(dst, pred, "other", 42));
+        free(trailing);
+        free(buf);
+        free(dst);
+        free(ort);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "InvEv", .target_id = 3u },
+            { .id = 2u, .node_type = 3u, .name = "ObjectInInventory", .left_id = 0u, .right_id = 0u },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "AndRule" },
+            { .id = 5u, .node_type = 5u, .left_id = 1u, .right_id = 2u, .target_id = 6u },
+            { .id = 6u, .node_type = 7u, .action_name = "NotAndRule" },
+            { .id = 7u, .node_type = 2u, .name = "InvEv", .target_id = 5u }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 7u };
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        CHECK(ort != NULL);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "InvEv", NULL, 0, NULL, 0u) == 0u);
+        free(ort);
+    }
+
     div_story_runtime_free(&rt);
     free(b.data);
     divinity_final();
