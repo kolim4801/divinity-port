@@ -245,15 +245,45 @@ static void test_ui_draw_and_hit_test(void)
     CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + w / 2, t + 184, &idx) == DIV_UI_ACT_OPEN_CHARGEN);
 
     div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_INVENTORY);
-    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 50, t + 385, &idx) == DIV_UI_ACT_INV_REPAIR_ALL);
-    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 180, t + 385, &idx) == DIV_UI_ACT_ALCHEMY);
-    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 260, t + 385, &idx) == DIV_UI_ACT_ENCHANT);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 20, t + 228, &idx) == DIV_UI_ACT_INV_UNEQUIP && idx == 8);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 164, t + 228, &idx) == DIV_UI_ACT_INV_UNEQUIP && idx == 9);
+    view.item_count = 64u;
+    for (uint32_t i = 0; i < view.item_count; ++i) {
+        snprintf(view.items[i].name, sizeof view.items[i].name, "Item %u", (unsigned)i);
+        view.items[i].qty = 1;
+    }
+    ui.selected_idx = UINT32_MAX;
+    ui.inv_page = 0u;
+    memset(fb.rgba, 0, fb.stride_bytes * fb.height);
+    CHECK(div_retail_ui_draw(&ui, &view, &fb, &layout) == DIV_OK);
+    static uint8_t page_zero[960u * 600u * 4u];
+    CHECK(fb.stride_bytes * fb.height <= sizeof page_zero);
+    memcpy(page_zero, fb.rgba, fb.stride_bytes * fb.height);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + w - 60, t + 42, &idx) == DIV_UI_ACT_INV_PAGE && idx == -1);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + w - 34, t + 42, &idx) == DIV_UI_ACT_INV_PAGE && idx == 1);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 50, t + 320, &idx) == DIV_UI_ACT_INV_REPAIR_ALL);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 150, t + 320, &idx) == DIV_UI_ACT_SOCKET_CHARM);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 240, t + 320, &idx) == DIV_UI_ACT_ENCHANT);
+    for (int32_t r = 0; r < 4; ++r)
+        CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 20 + r * 72, t + 350, &idx) == DIV_UI_ACT_ALCHEMY_RECIPE && idx == r);
     CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 340, t + 65, &idx) == DIV_UI_ACT_INV_USE_OR_EQUIP && idx == 0);
+    ui.inv_page = 3u;
+    memset(fb.rgba, 0, fb.stride_bytes * fb.height);
+    CHECK(div_retail_ui_draw(&ui, &view, &fb, &layout) == DIV_OK);
+    bool last_row_changed = false;
+    for (int32_t y = t + 60 + 15 * 18; y < t + 60 + 15 * 18 + 17; ++y) {
+        size_t offset = (size_t)y * fb.stride_bytes + (size_t)(l + 324) * 4u;
+        if (memcmp(page_zero + offset, fb.rgba + offset, (size_t)(w - 340) * 4u) != 0) last_row_changed = true;
+    }
+    CHECK(last_row_changed);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 340, t + 60 + 15 * 18 + 5, &idx) == DIV_UI_ACT_INV_USE_OR_EQUIP && idx == 63);
 
     div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_SKILLS);
     CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 16 + 3 * 116 + 20, t + 50, &idx) == DIV_UI_ACT_SKILL_CATEGORY && idx == 3);
     ui.skill_category = 3u;
-    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 60, t + 175, &idx) == DIV_UI_ACT_SKILL_SUMMON_DOLL);
+    for (int32_t c = 0; c < 4; ++c)
+        CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 40 + c * 104, t + 148, &idx) == DIV_UI_ACT_DOLL_CLASS && idx == c);
+    CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 60, t + 180, &idx) == DIV_UI_ACT_SKILL_SUMMON_DOLL);
 
     div_retail_ui_set_screen(&ui, DIV_UI_SCREEN_TRADE);
     CHECK(div_retail_ui_hit_test(&ui, &view, 960, 600, l + 40, t + 70, &idx) == DIV_UI_ACT_TRADE_SELL && idx == 0);

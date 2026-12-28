@@ -576,10 +576,12 @@ static void fill_ui_view(const div_world_sim_t *sim, const char *hero_name,
     out->in_battlefield = sim->in_battlefield;
     out->bf_floor = sim->bf_floor;
     out->active_book_id = sim->active_book_idx;
-    uint32_t ic = sim->item_count <= DIV_RETAIL_MAX_ITEMS ? sim->item_count : DIV_RETAIL_MAX_ITEMS;
+    uint32_t total = div_world_sim_total_items(sim);
+    uint32_t ic = total <= DIV_RETAIL_MAX_ITEMS ? total : DIV_RETAIL_MAX_ITEMS;
     out->item_count = ic;
-    for (uint32_t i = 0; i < sim->item_count; ++i) {
-        const div_sim_item_t *it = &sim->items[i];
+    for (uint32_t i = 0; i < total; ++i) {
+        const div_sim_item_t *it = div_world_sim_item_at_const(sim, i);
+        if (!it) continue;
         if (it->equipped && it->slot < DIV_RETAIL_EQUIP_SLOTS) {
             snprintf(out->equip_names[it->slot], sizeof out->equip_names[it->slot], "%s", it->name);
             out->equip_dur[it->slot] = it->durability;
@@ -588,7 +590,7 @@ static void fill_ui_view(const div_world_sim_t *sim, const char *hero_name,
         if (i < ic) {
             div_retail_ui_item_t *dst = &out->items[i];
             snprintf(dst->name, sizeof dst->name, "%s", it->name);
-            dst->kind = it->kind; dst->qty = it->qty; dst->value = it->value;
+            dst->kind = (uint8_t)it->kind; dst->qty = it->qty; dst->value = it->value;
             dst->durability = it->durability; dst->max_durability = it->max_durability;
             dst->power = it->power; dst->weight = it->weight; dst->charm_bonus = it->charm_bonus;
             dst->equipped = it->equipped; dst->slot = it->slot;
@@ -603,7 +605,7 @@ static void fill_ui_view(const div_world_sim_t *sim, const char *hero_name,
         const div_sim_item_t *it = &sim->merchant_items[i];
         div_retail_ui_item_t *dst = &out->merchant_items[i];
         snprintf(dst->name, sizeof dst->name, "%s", it->name);
-        dst->kind = it->kind; dst->qty = it->qty; dst->value = it->value;
+        dst->kind = (uint8_t)it->kind; dst->qty = it->qty; dst->value = it->value;
         dst->durability = it->durability; dst->max_durability = it->max_durability;
         dst->power = it->power; dst->equipped = it->equipped; dst->slot = it->slot;
     }
@@ -1282,6 +1284,43 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
         p->retail_ui.opt_ui_scale = ns;
         break;
     }
+    case DIV_UI_ACT_INV_PAGE: {
+        uint32_t count = div_world_sim_total_items(sim);
+        uint32_t max_page = count ? (count - 1u) / 16u : 0u;
+        uint32_t page = p->retail_ui.inv_page;
+        if (page > max_page) page = max_page;
+        if (idx < 0 && page > 0u) --page;
+        else if (idx > 0 && page < max_page) ++page;
+        p->retail_ui.inv_page = page;
+        break;
+    }
+    case DIV_UI_ACT_ALCHEMY_RECIPE:
+        if (idx >= 0 && idx < 4)
+            sfx = div_world_sim_alchemy_recipe(sim, (uint32_t)idx, msg, sizeof msg);
+        break;
+    case DIV_UI_ACT_SOCKET_CHARM: {
+        uint32_t count = div_world_sim_total_items(sim);
+        uint32_t gear = count, charm = count;
+        if (p->retail_ui.selected_idx < count) {
+            const div_sim_item_t *it = div_world_sim_item_at_const(sim, p->retail_ui.selected_idx);
+            if (it && it->qty > 0 && (it->kind == DIV_ITEM_WEAPON || it->kind == DIV_ITEM_ARMOR))
+                gear = p->retail_ui.selected_idx;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const div_sim_item_t *it = div_world_sim_item_at_const(sim, i);
+            if (!it || it->qty <= 0) continue;
+            if (gear == count && it->equipped && (it->kind == DIV_ITEM_WEAPON || it->kind == DIV_ITEM_ARMOR)) gear = i;
+            if (charm == count && it->kind == DIV_ITEM_MISC) charm = i;
+        }
+        if (gear < count && charm < count)
+            sfx = div_world_sim_socket_charm(sim, gear, charm, msg, sizeof msg);
+        else snprintf(msg, sizeof msg, "%s", gear == count ? "Select weapon or armor" : "No charm available");
+        break;
+    }
+    case DIV_UI_ACT_DOLL_CLASS:
+        if (idx >= 0 && idx < 4)
+            sfx = div_world_sim_set_doll_class(sim, (uint8_t)idx, msg, sizeof msg);
+        break;
     case DIV_UI_ACT_INV_USE_OR_EQUIP:
         if (idx >= 0) {
             p->retail_ui.selected_idx = (uint32_t)idx;
@@ -2051,8 +2090,9 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 for (uint32_t i=0;i<8;i++) {
                     int x=l+16+(int)(i%4)*sw, y=t+40+(int)(i/4)*sh;
                     draw_box(&p.game,x,y,sw-4,sh-4,0x29241du,0x9c7b42u);
-                    if (i<sim.item_count) {
-                        div_sim_item_t *item=&sim.items[i];
+                    if (i<div_world_sim_total_items(&sim)) {
+                        const div_sim_item_t *item=div_world_sim_item_at_const(&sim,i);
+                        if (!item) continue;
                         (void)draw_wrapped_text(&p.game,&ui,x+4,y+5,sw-12,y+sh-24,item->name,NULL);
                         snprintf(line,sizeof line,"%s%s",item->equipped?"*":"",item->qty>1?" x":"");
                         if (item->qty>1) snprintf(line,sizeof line,"%s x%d",item->equipped?"*":"",item->qty);

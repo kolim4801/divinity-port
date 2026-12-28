@@ -20,9 +20,35 @@
 
 static const char *const k_stat_names[6] = { "STR", "CON", "AGI", "SPD", "SURV", "INT" };
 static const char *const k_slot_names[DIV_RETAIL_EQUIP_SLOTS] = {
-    "Head", "Neck", "Chest", "Belt", "Gloves", "Boots", "Ring L", "Ring R", "Main Hand", "Off Hand"
+    "Head", "Neck", "Chest", "Belt", "Gloves", "Boots", "Ring L", "Ring R", "MAIN HAND", "OFF HAND"
 };
 static const char *const k_cat_names[4] = { "Warrior", "Survivor", "Mage", "Summon" };
+
+static uint32_t retail_item_icon_id(bool is_bd, uint8_t kind)
+{
+    static const uint32_t dd[] = {420, 57, 59, 162, 138, 1033, 80, 58};
+    static const uint32_t bd[] = {420, 56, 58, 164, 136, 420, 47, 42};
+    return kind < 8u ? (is_bd ? bd[kind] : dd[kind]) : 420u;
+}
+
+enum { INV_EQUIP_SLOTS = DIV_RETAIL_EQUIP_SLOTS, INV_PAGE_SIZE = 16, INV_ROW_X = 324,
+       INV_ROW_Y = 60, INV_ROW_STEP = 18, INV_ROW_H = 17,
+       INV_ACTION_Y = 312, INV_RECIPE_Y = 344 };
+static const char *const k_recipe_names[4] = {"HP+", "MP+", "REST", "ELIX"};
+static const char *const k_doll_buttons[4] = {"WARRIOR", "MAGE", "RANGER", "ROGUE"};
+
+static uint32_t inventory_count(const div_retail_ui_view_t *view)
+{
+    return view->item_count < DIV_RETAIL_MAX_ITEMS ? view->item_count : DIV_RETAIL_MAX_ITEMS;
+}
+
+static uint32_t inventory_page(const div_retail_ui_t *ui, uint32_t count, uint32_t *pages)
+{
+    *pages = (count + INV_PAGE_SIZE - 1u) / INV_PAGE_SIZE;
+    if (*pages == 0u) *pages = 1u;
+    return ui->inv_page < *pages ? ui->inv_page : *pages - 1u;
+}
+
 
 static void copy_str(char *dst, size_t cap, const char *src)
 {
@@ -856,39 +882,55 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         draw_btn(fb, layout, body_font, ox + 170, oy + 204, 34, 26, "-", false);
         draw_btn(fb, layout, body_font, ox + 212, oy + 204, 34, 26, "+", false);
     } else if (ui->screen == DIV_UI_SCREEN_INVENTORY && view) {
-        /* Left column: 10-slot Paper Doll */
+        /* Left column: equipment and character stats. */
         (void)div_ui_draw_text(fb, layout, l + 16, t + 42, "EQUIPMENT (10 SLOTS)", 0xffd888ffu, 1);
-        for (uint32_t s = 0; s < DIV_RETAIL_EQUIP_SLOTS; ++s) {
+        for (uint32_t s = 0; s < INV_EQUIP_SLOTS; ++s) {
             int32_t col = (int32_t)(s % 2u), row = (int32_t)(s / 2u);
-            int32_t bx = l + 16 + col * 144, by = t + 58 + row * 52;
-            draw_box(fb, bx, by, 136, 46, 0x241a10u, view->equip_names[s][0] ? 0xd8b060u : 0x6c5434u, 245);
-            (void)div_ui_draw_text(fb, layout, bx + 6, by + 6, k_slot_names[s], 0xc8ae80ffu, 1);
+            int32_t bx = l + 16 + col * 144, by = t + 56 + row * 42;
+            draw_box(fb, bx, by, 136, 39, 0x241a10u, view->equip_names[s][0] ? 0xd8b060u : 0x6c5434u, 245);
+            (void)div_ui_draw_text(fb, layout, bx + 6, by + 3, k_slot_names[s], 0xc8ae80ffu, 1);
             const char *en = view->equip_names[s][0] ? view->equip_names[s] : "(empty)";
-            (void)div_ui_draw_text(fb, layout, bx + 6, by + 20, en, 0xf4e8d0ffu, 1);
+            (void)div_ui_draw_text(fb, layout, bx + 6, by + 15, en, 0xf4e8d0ffu, 1);
             if (view->equip_names[s][0] && view->equip_max_dur[s] > 0) {
                 snprintf(line, sizeof line, "DUR %d/%d", view->equip_dur[s], view->equip_max_dur[s]);
-                (void)div_ui_draw_text(fb, layout, bx + 6, by + 33, line,
+                (void)div_ui_draw_text(fb, layout, bx + 6, by + 27, line,
                                        view->equip_dur[s] < view->equip_max_dur[s] / 3 ? 0xff7050ffu : 0x90d890ffu, 1);
             }
         }
         snprintf(line, sizeof line, "LVL %d  HP %d/%d  MP %d/%d", view->level, view->hp, view->max_hp, view->mp, view->max_mp);
-        (void)div_ui_draw_text(fb, layout, l + 16, t + 328, line, 0xf2e0c0ffu, 1);
+        (void)div_ui_draw_text(fb, layout, l + 16, t + 272, line, 0xf2e0c0ffu, 1);
         snprintf(line, sizeof line, "ATK %d  DEF %d  GOLD %d  WT %d/%d", view->atk, view->def, view->gold, view->weight, view->max_weight);
-        (void)div_ui_draw_text(fb, layout, l + 16, t + 344, line, 0xe8c878ffu, 1);
-        draw_btn(fb, layout, body_font, l + 16, t + 372, 128, 28, "REPAIR ALL", view->repair_all_cost > 0);
-        draw_btn(fb, layout, body_font, l + 152, t + 372, 70, 28, "ALCHEMY", true);
-        draw_btn(fb, layout, body_font, l + 228, t + 372, 72, 28, "ENCHANT", true);
+        (void)div_ui_draw_text(fb, layout, l + 16, t + 288, line, 0xe8c878ffu, 1);
+        draw_btn(fb, layout, body_font, l + 16, t + INV_ACTION_Y, 104, 26, "REPAIR ALL", view->repair_all_cost > 0);
+        draw_btn(fb, layout, body_font, l + 126, t + INV_ACTION_Y, 78, 26, "CHARM", true);
+        draw_btn(fb, layout, body_font, l + 210, t + INV_ACTION_Y, 88, 26, "ENCHANT", true);
+        for (int32_t r = 0; r < 4; ++r)
+            draw_btn(fb, layout, body_font, l + 16 + r * 72, t + INV_RECIPE_Y, 66, 24, k_recipe_names[r], true);
 
-        /* Right column: Bag grid */
-        (void)div_ui_draw_text(fb, layout, l + 324, t + 42, "BACKPACK (CLICK TO USE/EQUIP)", 0xffd888ffu, 1);
-        for (uint32_t i = 0; i < view->item_count && i < DIV_RETAIL_MAX_ITEMS; ++i) {
-            int32_t iy = t + 58 + (int32_t)i * 22;
+        uint32_t count = inventory_count(view), pages;
+        uint32_t page = inventory_page(ui, count, &pages);
+        snprintf(line, sizeof line, "BACKPACK P%u/%u", (unsigned)(page + 1u), (unsigned)pages);
+        (void)div_ui_draw_text(fb, layout, l + INV_ROW_X, t + 40, line, 0xffd888ffu, 1);
+        draw_btn(fb, layout, body_font, l + w - 64, t + 38, 22, 18, "<", false);
+        draw_btn(fb, layout, body_font, l + w - 38, t + 38, 22, 18, ">", false);
+        for (uint32_t row = 0; row < INV_PAGE_SIZE; ++row) {
+            uint32_t i = page * INV_PAGE_SIZE + row;
+            if (i >= count) break;
+            int32_t iy = t + INV_ROW_Y + (int32_t)row * INV_ROW_STEP;
             const div_retail_ui_item_t *it = &view->items[i];
-            snprintf(line, sizeof line, "%s x%d %s (%dg)", it->name, it->qty, it->equipped ? "[E]" : "", it->value);
-            draw_btn(fb, layout, body_font, l + 324, iy, w - 340, 20, line, it->equipped);
+            draw_box(fb, l + INV_ROW_X, iy, w - 340, INV_ROW_H,
+                     it->equipped ? 0x4c351eu : 0x261c12u, it->equipped ? 0xe0b868u : 0x8f6f3eu, 245);
+            if (ui->has_portrait_bank) {
+                div_cpacked_bank_t bank = ui->portrait_bank;
+                const div_sprite_rgba_t *sp = div_cpacked_bank_get(&bank, retail_item_icon_id(ui->is_bd, it->kind));
+                if (sp) div_ui_blit_sprite_fit(sp, fb, l + 326, iy + 1, 15, 15);
+            }
+            if (it->qty <= 0) snprintf(line, sizeof line, "(empty)");
+            else snprintf(line, sizeof line, "%s x%d%s", it->name, it->qty, it->equipped ? " [E]" : "");
+            (void)div_ui_draw_text(fb, layout, l + 344, iy + 4, line, 0xf4e8d0ffu, 1);
         }
-        if (view->item_count > 0u) {
-            uint32_t tip_idx = ui->selected_idx < view->item_count ? ui->selected_idx : 0u;
+        if (count > 0u) {
+            uint32_t tip_idx = ui->selected_idx < count ? ui->selected_idx : 0u;
             const div_retail_ui_item_t *tip = &view->items[tip_idx];
             uint32_t dur_col = (tip->max_durability > 0 && tip->durability < tip->max_durability / 3) ? 0xff6050ffu
                              : (tip->max_durability > 0 && tip->durability < (tip->max_durability * 2) / 3) ? 0xffd060ffu
@@ -919,7 +961,9 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
                          view->doll_active ? "ACTIVE" : "DISMISSED", dc, view->doll_hp, view->doll_max_hp);
                 (void)div_ui_draw_text(fb, layout, l + 34, t + 120, line, 0xf2e2c2ffu, 1);
             }
-            draw_btn(fb, layout, body_font, l + 34, t + 160, 180, 32, view && view->doll_active ? "DISMISS DOLL" : "SUMMON DOLL", true);
+            for (int32_t c = 0; c < 4; ++c)
+                draw_btn(fb, layout, body_font, l + 34 + c * 104, t + 142, 98, 22, k_doll_buttons[c], view && view->doll_class == c);
+            draw_btn(fb, layout, body_font, l + 34, t + 176, 180, 28, view && view->doll_active ? "DISMISS DOLL" : "SUMMON DOLL", true);
             draw_box(fb, l + 20, t + 240, w - 40, 128, 0x241a10u, 0xc8a056u, 245);
             (void)div_ui_draw_text(fb, layout, l + 34, t + 256, "BATTLEFIELDS (ENDLESS RIFT FLOORS)", 0xffd888ffu, 1);
             if (view && view->in_battlefield) {
@@ -1059,15 +1103,27 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
         if (hit(px, py, ox + 170, oy + 204, 34, 26)) { if (out_index) *out_index = -1; return DIV_UI_ACT_OPT_SCALE_DELTA; }
         if (hit(px, py, ox + 212, oy + 204, 34, 26)) { if (out_index) *out_index = 1; return DIV_UI_ACT_OPT_SCALE_DELTA; }
     } else if (ui->screen == DIV_UI_SCREEN_INVENTORY && view) {
-        for (uint32_t s = 0; s < DIV_RETAIL_EQUIP_SLOTS; ++s) {
-            int32_t bx = l + 16 + (int32_t)(s % 2u) * 144, by = t + 58 + (int32_t)(s / 2u) * 52;
-            if (hit(px, py, bx, by, 136, 46)) { if (out_index) *out_index = (int32_t)s; return DIV_UI_ACT_INV_UNEQUIP; }
+        for (uint32_t s = 0; s < INV_EQUIP_SLOTS; ++s) {
+            int32_t bx = l + 16 + (int32_t)(s % 2u) * 144, by = t + 56 + (int32_t)(s / 2u) * 42;
+            if (hit(px, py, bx, by, 136, 39)) { if (out_index) *out_index = (int32_t)s; return DIV_UI_ACT_INV_UNEQUIP; }
         }
-        if (hit(px, py, l + 16, t + 372, 128, 28)) return DIV_UI_ACT_INV_REPAIR_ALL;
-        if (hit(px, py, l + 152, t + 372, 70, 28)) return DIV_UI_ACT_ALCHEMY;
-        if (hit(px, py, l + 228, t + 372, 72, 28)) return DIV_UI_ACT_ENCHANT;
-        for (uint32_t i = 0; i < view->item_count && i < DIV_RETAIL_MAX_ITEMS; ++i) {
-            if (hit(px, py, l + 324, t + 58 + (int32_t)i * 22, w - 340, 20)) {
+        if (hit(px, py, l + 16, t + INV_ACTION_Y, 104, 26)) return DIV_UI_ACT_INV_REPAIR_ALL;
+        if (hit(px, py, l + 126, t + INV_ACTION_Y, 78, 26)) return DIV_UI_ACT_SOCKET_CHARM;
+        if (hit(px, py, l + 210, t + INV_ACTION_Y, 88, 26)) return DIV_UI_ACT_ENCHANT;
+        for (int32_t r = 0; r < 4; ++r) {
+            if (hit(px, py, l + 16 + r * 72, t + INV_RECIPE_Y, 66, 24)) {
+                if (out_index) *out_index = r;
+                return DIV_UI_ACT_ALCHEMY_RECIPE;
+            }
+        }
+        if (hit(px, py, l + w - 64, t + 38, 22, 18)) { if (out_index) *out_index = -1; return DIV_UI_ACT_INV_PAGE; }
+        if (hit(px, py, l + w - 38, t + 38, 22, 18)) { if (out_index) *out_index = 1; return DIV_UI_ACT_INV_PAGE; }
+        uint32_t count = inventory_count(view), pages;
+        uint32_t page = inventory_page(ui, count, &pages);
+        for (uint32_t row = 0; row < INV_PAGE_SIZE; ++row) {
+            uint32_t i = page * INV_PAGE_SIZE + row;
+            if (i >= count) break;
+            if (hit(px, py, l + INV_ROW_X, t + INV_ROW_Y + (int32_t)row * INV_ROW_STEP, w - 340, INV_ROW_H)) {
                 if (out_index) *out_index = (int32_t)i;
                 return DIV_UI_ACT_INV_USE_OR_EQUIP;
             }
@@ -1080,7 +1136,13 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
             }
         }
         if (ui->is_bd && ui->skill_category == 3) {
-            if (hit(px, py, l + 34, t + 160, 180, 32)) return DIV_UI_ACT_SKILL_SUMMON_DOLL;
+            for (int32_t c = 0; c < 4; ++c) {
+                if (hit(px, py, l + 34 + c * 104, t + 142, 98, 22)) {
+                    if (out_index) *out_index = c;
+                    return DIV_UI_ACT_DOLL_CLASS;
+                }
+            }
+            if (hit(px, py, l + 34, t + 176, 180, 28)) return DIV_UI_ACT_SKILL_SUMMON_DOLL;
             if (hit(px, py, l + 34, t + 314, 180, 32)) {
                 if (out_index) *out_index = 0;
                 return DIV_UI_ACT_BATTLEFIELD_TOGGLE;

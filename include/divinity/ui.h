@@ -204,7 +204,7 @@ div_status_t div_lore_scan_extras(const char *extras_dir, bool compute_sha256, d
 #define DIV_RETAIL_SKILL_MAX 96u
 #define DIV_RETAIL_CHARSEL_MAX 8u
 #define DIV_RETAIL_HEADPIC_MAX 128u
-#define DIV_RETAIL_MAX_ITEMS 16u
+#define DIV_RETAIL_MAX_ITEMS 64u
 #define DIV_RETAIL_MAX_SAVES 8u
 #define DIV_RETAIL_EQUIP_SLOTS 10u
 
@@ -266,7 +266,11 @@ typedef enum {
     DIV_UI_ACT_ALCHEMY = 30,
     DIV_UI_ACT_ENCHANT = 31,
     DIV_UI_ACT_SKILL_USE = 32,
-    DIV_UI_ACT_BATTLEFIELD_TOGGLE = 33
+    DIV_UI_ACT_BATTLEFIELD_TOGGLE = 33,
+    DIV_UI_ACT_INV_PAGE = 34,
+    DIV_UI_ACT_ALCHEMY_RECIPE = 35,
+    DIV_UI_ACT_SOCKET_CHARM = 36,
+    DIV_UI_ACT_DOLL_CLASS = 37
 } div_retail_ui_action_t;
 
 typedef struct {
@@ -310,7 +314,7 @@ typedef struct {
 
 typedef struct {
     char name[32];
-    uint32_t kind;
+    uint8_t kind;
     int32_t qty, value, durability, max_durability, power, weight;
     bool equipped;
     uint8_t slot, charm_bonus;
@@ -342,7 +346,7 @@ typedef struct {
 typedef struct {
     div_ui_screen_t screen;
     bool is_bd;
-    uint32_t selected_idx, scroll_offset;
+    uint32_t selected_idx, scroll_offset, inv_page;
     uint8_t skill_category;
     uint8_t skill_levels[DIV_RETAIL_SKILL_MAX];
     int32_t skill_points;
