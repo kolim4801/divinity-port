@@ -926,6 +926,12 @@ typedef struct {
     uint32_t callbacks_fired;
 } story_cb_ctx_t;
 
+static bool play_ci_eq(const char *a, const char *b)
+{
+    while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
+    return *a == *b;
+}
+
 static void cb_story_set_hp(void *user, const char *npc_name, int32_t hp)
 {
     story_cb_ctx_t *ctx = user;
@@ -1010,11 +1016,62 @@ static void cb_story_open_door(void *user, const char *obj_name)
 {
     story_cb_ctx_t *ctx = user;
     if (!ctx || !obj_name || !obj_name[0]) return;
+    bool matched = false;
     for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
         div_sim_entity_t *e = &ctx->sim->entities[i];
-        if (e->kind == DIV_ENT_DOOR && e->name[0] && strstr(obj_name, e->name) != NULL) {
+        if (e->kind != DIV_ENT_DOOR) continue;
+        const char *oname = (ctx->p && e->world_instance_id != 0u)
+            ? div_retail_world_pop_find_osiris_name(&ctx->p->retail_pop, (uint32_t)(e->world_instance_id & 0xFFFFFFFFu))
+            : NULL;
+        if (oname && oname[0] && play_ci_eq(obj_name, oname)) {
             e->open = true;
             e->lock_level = 0u;
+            matched = true;
+        }
+    }
+    uint32_t exact_count = 0u;
+    div_sim_entity_t *exact_door = NULL;
+    if (!matched) {
+        for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+            div_sim_entity_t *e = &ctx->sim->entities[i];
+            if (e->kind != DIV_ENT_DOOR) continue;
+            if (!e->name[0]) continue;
+            if (play_ci_eq(obj_name, e->name)) {
+                ++exact_count;
+                exact_door = e;
+            }
+        }
+        if (exact_count == 1u) {
+            exact_door->open = true;
+            exact_door->lock_level = 0u;
+            matched = true;
+        }
+    }
+    if (!matched && exact_count == 0u) {
+        uint32_t unique_count = 0u;
+        div_sim_entity_t *unique_door = NULL;
+        for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+            div_sim_entity_t *e = &ctx->sim->entities[i];
+            if (e->kind != DIV_ENT_DOOR) continue;
+            if (!e->name[0] || play_ci_eq(e->name, "Door")) continue;
+            for (const char *p = obj_name; *p; ++p) {
+                if (p != obj_name && isalnum((unsigned char)p[-1])) continue;
+                const char *a = p;
+                const char *b = e->name;
+                while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+                    ++a;
+                    ++b;
+                }
+                if (!*b && (!*a || !isalnum((unsigned char)*a))) {
+                    ++unique_count;
+                    unique_door = e;
+                    break;
+                }
+            }
+        }
+        if (unique_count == 1u) {
+            unique_door->open = true;
+            unique_door->lock_level = 0u;
         }
     }
     ++ctx->callbacks_fired;
@@ -1049,12 +1106,6 @@ static void cb_story_teleport(void *user, const char *target_name)
         ctx->sim->path_len = ctx->sim->path_idx = 0u;
     }
     ++ctx->callbacks_fired;
-}
-
-static bool play_ci_eq(const char *a, const char *b)
-{
-    while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
-    return *a == *b;
 }
 
 static void cb_story_rete_action(void *user, const char *action_name)
@@ -1491,6 +1542,23 @@ static void start_save_scan(play_t *p, bool bd, const div_story_runtime_t *story
         p->scan_slot_next = 0u;
     }
 }
+static void resolve_streamed_portals(const play_t *p, div_world_sim_t *sim);
+static void reload_map_retail_assets(play_t *p, div_world_scene_t *scene,
+                                     const char *data_dir, bool bd,
+                                     const char *effective_save_dir)
+{
+    div_retail_data_free(&p->retail_data);
+    p->book_cached_idx = UINT32_MAX;
+    div_world_scene_set_retail_gfx(scene, NULL);
+    div_retail_gfx_free(&p->retail_gfx);
+    div_retail_world_pop_free(&p->retail_pop);
+    uint32_t map_id = div_world_scene_current_map(scene);
+    (void)div_retail_data_load(&p->retail_data, data_dir, bd, map_id);
+    (void)div_retail_gfx_load(&p->retail_gfx, data_dir, bd, map_id);
+    div_world_scene_set_retail_gfx(scene, &p->retail_gfx);
+    (void)div_retail_world_pop_load(&p->retail_pop, data_dir, bd, map_id, effective_save_dir);
+}
+
 static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *scene,
                            div_story_runtime_t *story, const char *data_dir,
                            const char *effective_save_dir, const char *save_path,
@@ -1502,9 +1570,13 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
     uint8_t quest_states[DIV_STORY_MAX_QUESTS];
     for (uint32_t i=0;i<story->quest_count;i++) quest_states[i]=story->quests[i].state;
     uint32_t prev_rules=story->osiris_rules_executed, prev_goals=story->osiris_goals_completed;
+    div_osiris_runtime_t *prev_osiris = malloc(sizeof *prev_osiris);
+    if (prev_osiris) *prev_osiris = story->osiris_rt;
+    uint64_t prev_dd1_flags[32];
+    memcpy(prev_dd1_flags, story->dd1_flags, sizeof prev_dd1_flags);
     size_t snapshot_len=0;
     uint8_t *snapshot=malloc(1024u*1024u);
-    bool ok=snapshot && div_ada_serialize_snapshot(snapshot,1024u*1024u,&snapshot_len)==DIV_OK;
+    bool ok=prev_osiris && snapshot && div_ada_serialize_snapshot(snapshot,1024u*1024u,&snapshot_len)==DIV_OK;
     if (ok) ok=div_world_sim_load_file_ex(&loaded_sim,story,save_path,allow_symlink,expected_sha256)==DIV_OK;
     bool map_failed=false;
     bool change_map=ok && loaded_sim.current_map_or_act!=div_world_scene_current_map(scene);
@@ -1515,18 +1587,27 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
     if (ok) {
         div_world_sim_free(sim); *sim=loaded_sim;
         p->day_phase = sim->day_phase;
-        if (change_map) { div_world_scene_close(scene); *scene=next_scene; }
+        if (change_map) {
+            div_world_scene_close(scene); *scene=next_scene;
+            reload_map_retail_assets(p, scene, data_dir, bd, effective_save_dir);
+            memset(p->shroud, 0, sizeof p->shroud);
+        }
         double lax = (sim->dk_joined && sim->party_active) ? sim->dkx : sim->x;
         double lay = (sim->dk_joined && sim->party_active) ? sim->dky : sim->y;
         *stream_x = lax; *stream_y = lay;
         (void)div_world_sim_stream_dynamic_entities(sim,scene,1024.0);
+        (void)div_world_sim_stream_retail_population(sim, &p->retail_pop, 1536.0);
+        resolve_streamed_portals(p, sim);
         *cam_fx = lax - p->game.width * 0.5; *cam_fy = lay - p->game.height * 0.5;
     } else {
         div_world_scene_close(&next_scene); div_world_sim_free(&loaded_sim);
         if (snapshot_len) (void)div_ada_restore_snapshot(snapshot,snapshot_len);
         for (uint32_t i=0;i<story->quest_count;i++) story->quests[i].state=quest_states[i];
         story->osiris_rules_executed=prev_rules; story->osiris_goals_completed=prev_goals;
+        if (prev_osiris) story->osiris_rt = *prev_osiris;
+        memcpy(story->dd1_flags, prev_dd1_flags, sizeof prev_dd1_flags);
     }
+    free(prev_osiris);
     free(snapshot);
     sync_paused(p,sim);
     set_toast(p,ok?"Quickloaded":map_failed?"Load failed: map unavailable":"Load failed");
@@ -2259,14 +2340,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 sim.map_transition_pending=false;
                 if (div_world_sim_transition_map(&sim,&scene,cfg->data_dir,effective_save_dir,
                         sim.pending_target_map,sim.pending_target_tx,sim.pending_target_ty)==DIV_OK) {
-                    div_retail_data_free(&p.retail_data);
-                    p.book_cached_idx=UINT32_MAX;
-                    div_retail_gfx_free(&p.retail_gfx);
-                    div_retail_world_pop_free(&p.retail_pop);
-                    (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
-                    (void)div_retail_gfx_load(&p.retail_gfx, cfg->data_dir, bd, div_world_scene_current_map(&scene));
-    div_world_scene_set_retail_gfx(&scene, &p.retail_gfx);
-                    (void)div_retail_world_pop_load(&p.retail_pop, cfg->data_dir, bd, div_world_scene_current_map(&scene), effective_save_dir);
+                    reload_map_retail_assets(&p, &scene, cfg->data_dir, bd, effective_save_dir);
                     (void)div_world_sim_stream_retail_population(&sim, &p.retail_pop, 1536.0);
                     resolve_streamed_portals(&p, &sim);
                     memset(p.shroud, 0, sizeof(p.shroud));
