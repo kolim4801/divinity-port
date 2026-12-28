@@ -8,6 +8,7 @@
 #endif
 
 #include "divinity/platform.h"
+#include "text_input.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -93,6 +94,8 @@ typedef struct {
     int (*ren_copy)(void *, void *, const void *, const void *);
     void (*ren_present)(void *);
     int (*poll_ev)(uint8_t *);
+    void (*start_text_input)(void);
+    void (*stop_text_input)(void);
     int (*gl_set_attr)(int, int);
     void *(*gl_create_ctx)(void *);
     void (*gl_del_ctx)(void *);
@@ -139,6 +142,8 @@ static bool load_sdl2(void)
         dl_sym(h, "SDL_GetTicks", &a.get_ticks, sizeof(a.get_ticks));
     if (!ok) { dlclose(h); return false; }
     (void)dl_sym(h, "SDL_GetTicks64", &a.get_ticks64, sizeof(a.get_ticks64));
+    (void)dl_sym(h, "SDL_StartTextInput", &a.start_text_input, sizeof(a.start_text_input));
+    (void)dl_sym(h, "SDL_StopTextInput", &a.stop_text_input, sizeof(a.stop_text_input));
     g_sdl = a;
     return true;
 }
@@ -147,6 +152,7 @@ static div_key_code_t map_sdl_scancode(int32_t sc)
 {
     switch (sc) {
     case 41: return DIV_KEY_ESCAPE; case 40: return DIV_KEY_RETURN; case 44: return DIV_KEY_SPACE;
+    case 42: return DIV_KEY_BACKSPACE;
     case 26: return DIV_KEY_W; case 4: return DIV_KEY_A; case 22: return DIV_KEY_S; case 7: return DIV_KEY_D;
     case 12: return DIV_KEY_I; case 13: return DIV_KEY_J; case 14: return DIV_KEY_K;
     case 23: return DIV_KEY_T; case 19: return DIV_KEY_P; case 8: return DIV_KEY_E;
@@ -194,15 +200,51 @@ typedef struct {
     int (*flush)(void *);
     int (*pending)(void *);
     int (*next_event)(void *, uint8_t *);
+    int (*peek_event)(void *, uint8_t *);
+    unsigned long last_rep_time;
+    unsigned int last_rep_code;
+    bool has_last_rep;
+    bool focused;
+    uint8_t key_down[32];
     unsigned long (*lookup_keysym)(void *, int);
+    void *xkb_lib;
+    uint32_t (*keysym_to_utf32)(uint32_t);
+    int (*lookup_string)(void *, char *, int, unsigned long *, void *);
+    void *im, *ic;
+    void *(*open_im)(void *, void *, char *, char *);
+    int (*close_im)(void *);
+    void *(*create_ic)(void *, ...);
+    void (*destroy_ic)(void *);
+    int (*utf8_lookup_string)(void *, void *, char *, int, unsigned long *, int *);
+    char *(*utf8_reset_ic)(void *);
+    char *(*get_ic_values)(void *, ...);
+    int (*filter_event)(uint8_t *, unsigned long);
+    void (*set_ic_focus)(void *);
+    void (*unset_ic_focus)(void *);
+    char *commit;
+    size_t commit_pos;
+    bool has_pending_ev;
+    div_platform_event_t pending_ev;
 } x11_api_t;
 
 static x11_api_t g_x11;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void *display;
+    unsigned long window, root, subwindow, time;
+    int x, y, x_root, y_root;
+    unsigned int state, keycode;
+    int same_screen;
+} div_xkey_ev_t;
 
 static div_key_code_t map_x11_keysym(unsigned long ks)
 {
     switch (ks) {
     case 0xFF1BUL: return DIV_KEY_ESCAPE; case 0xFF0DUL: return DIV_KEY_RETURN;
+    case 0xFF08UL: return DIV_KEY_BACKSPACE;
     case 0x0020UL: return DIV_KEY_SPACE; case 0xFF09UL: return DIV_KEY_TAB;
     case 'w': case 'W': return DIV_KEY_W; case 'a': case 'A': return DIV_KEY_A;
     case 's': case 'S': return DIV_KEY_S; case 'd': case 'D': return DIV_KEY_D;
@@ -221,11 +263,108 @@ static div_key_code_t map_x11_keysym(unsigned long ks)
     }
 }
 
+static void x11_clear_commit(void)
+{
+    free(g_x11.commit);
+    g_x11.commit = NULL;
+    g_x11.commit_pos = 0;
+}
+
+static void x11_lookup_commit(void *ev)
+{
+    enum { buffer_overflow = -1, lookup_chars = 2, lookup_both = 4 };
+    div_platform_event_t *pending = &g_x11.pending_ev;
+    char local[sizeof pending->text];
+    char *text = local;
+    int status = 0, cap = (int)sizeof local - 1;
+    unsigned long ks = 0;
+    int n = g_x11.utf8_lookup_string(g_x11.ic, ev, text, cap, &ks, &status);
+    if (status == buffer_overflow && n > cap) {
+        cap = n;
+        text = malloc((size_t)cap + 1u);
+        if (!text) return;
+        n = g_x11.utf8_lookup_string(g_x11.ic, ev, text, cap, &ks, &status);
+    }
+    if ((status == lookup_chars || status == lookup_both) && n > 0 && n <= cap) {
+        text[n] = '\0';
+        size_t len = 0;
+        for (int i = 0; i < n; ++i) {
+            unsigned char b = (unsigned char)text[i];
+            if (b < 0x20u || b == 0x7Fu) continue;
+            if (b == 0xC2u && i + 1 < n && (unsigned char)text[i + 1] < 0xA0u) {
+                ++i;
+                continue;
+            }
+            text[len++] = text[i];
+        }
+        text[len] = '\0';
+        size_t copied = div_text_input_copy(pending->text, sizeof pending->text, text);
+        if (copied) {
+            pending->kind = DIV_EVENT_TEXT_INPUT;
+            g_x11.has_pending_ev = true;
+            if (text != local && copied < len) {
+                g_x11.commit = text;
+                g_x11.commit_pos = copied;
+                return;
+            }
+        }
+    }
+    if (text != local) free(text);
+}
+
+static void x11_queue_text(void *ev, unsigned long ks, unsigned int state)
+{
+    g_x11.pending_ev = (div_platform_event_t){0};
+    if (g_x11.ic && g_x11.utf8_lookup_string) {
+        x11_lookup_commit(ev);
+        return;
+    }
+    if (state & 0x04u) return; // ControlMask
+    char buf[32];
+    int n = g_x11.lookup_string ? g_x11.lookup_string(ev, buf, (int)sizeof buf, &ks, NULL) : 0;
+    if (n < 0 || (size_t)n > sizeof buf) return;
+    if (n > 0 && ((unsigned char)buf[0] < 0x20u || (unsigned char)buf[0] == 0x7Fu)) return;
+    uint32_t mapped = 0;
+    if (g_x11.keysym_to_utf32 && ks <= UINT32_MAX)
+        mapped = g_x11.keysym_to_utf32((uint32_t)ks);
+    /* Without XIM or libxkbcommon, only direct Unicode keysyms and ASCII/Latin-1 are decoded. */
+    if (!mapped && ks >= 0x01000000UL && ks <= 0x0110FFFFUL)
+        mapped = (uint32_t)(ks & 0x00FFFFFFUL);
+    // At most two bytes per Latin-1 byte, or one Unicode scalar.
+    char utf8[2 * sizeof buf + 1];
+    size_t o = 0;
+    for (int i = 0; i < (mapped ? 1 : n); ++i) {
+        uint32_t cp = mapped ? mapped : (unsigned char)buf[i];
+        if (cp < 0x20u || (cp >= 0x7Fu && cp < 0xA0u) || (cp >= 0xD800u && cp <= 0xDFFFu)) continue;
+        if (cp < 0x80u) {
+            utf8[o++] = (char)cp;
+            continue;
+        }
+        if (cp < 0x800u) {
+            utf8[o++] = (char)(0xC0u | (cp >> 6));
+        } else {
+            if (cp < 0x10000u) {
+                utf8[o++] = (char)(0xE0u | (cp >> 12));
+            } else {
+                utf8[o++] = (char)(0xF0u | (cp >> 18));
+                utf8[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            }
+            utf8[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        }
+        utf8[o++] = (char)(0x80u | (cp & 0x3Fu));
+    }
+    utf8[o] = '\0';
+    div_platform_event_t *pending = &g_x11.pending_ev;
+    if (!o || !div_text_input_copy(pending->text, sizeof pending->text, utf8)) return;
+    pending->kind = DIV_EVENT_TEXT_INPUT;
+    g_x11.has_pending_ev = true;
+}
+
 static bool x11_start(div_platform_t *p, const div_platform_config_t *cfg)
 {
     void *h = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
     if (!h) return false;
-    x11_api_t a = { .lib = h };
+    x11_api_t a = { .lib = h, .focused = true };
     bool ok =
         dl_sym(h, "XOpenDisplay", &a.open_display, sizeof(a.open_display)) &&
         dl_sym(h, "XCloseDisplay", &a.close_display, sizeof(a.close_display)) &&
@@ -249,6 +388,18 @@ static bool x11_start(div_platform_t *p, const div_platform_config_t *cfg)
         dl_sym(h, "XNextEvent", &a.next_event, sizeof(a.next_event)) &&
         dl_sym(h, "XLookupKeysym", &a.lookup_keysym, sizeof(a.lookup_keysym));
     if (!ok) { dlclose(h); return false; }
+    (void)dl_sym(h, "XLookupString", &a.lookup_string, sizeof(a.lookup_string));
+    (void)dl_sym(h, "XPeekEvent", &a.peek_event, sizeof(a.peek_event));
+    (void)dl_sym(h, "XOpenIM", &a.open_im, sizeof a.open_im);
+    (void)dl_sym(h, "XCloseIM", &a.close_im, sizeof a.close_im);
+    (void)dl_sym(h, "XCreateIC", &a.create_ic, sizeof a.create_ic);
+    (void)dl_sym(h, "XDestroyIC", &a.destroy_ic, sizeof a.destroy_ic);
+    (void)dl_sym(h, "Xutf8LookupString", &a.utf8_lookup_string, sizeof a.utf8_lookup_string);
+    (void)dl_sym(h, "Xutf8ResetIC", &a.utf8_reset_ic, sizeof a.utf8_reset_ic);
+    (void)dl_sym(h, "XGetICValues", &a.get_ic_values, sizeof a.get_ic_values);
+    (void)dl_sym(h, "XFilterEvent", &a.filter_event, sizeof a.filter_event);
+    (void)dl_sym(h, "XSetICFocus", &a.set_ic_focus, sizeof a.set_ic_focus);
+    (void)dl_sym(h, "XUnsetICFocus", &a.unset_ic_focus, sizeof a.unset_ic_focus);
     a.display = a.open_display(NULL);
     if (!a.display) { dlclose(h); return false; }
     a.screen = a.default_screen(a.display);
@@ -259,11 +410,33 @@ static bool x11_start(div_platform_t *p, const div_platform_config_t *cfg)
     a.window = a.create_simple_win(a.display, root, 0, 0, cfg->width, cfg->height, 0u, black, black);
     if (!a.window) { (void)a.close_display(a.display); dlclose(h); return false; }
     (void)a.store_name(a.display, a.window, cfg->title ? cfg->title : "Divinity");
-    /* KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion|Exposure|StructureNotify */
-    (void)a.select_input(a.display, a.window, 0x2804FL);
+    long event_mask = 0x22804FL;
+    if (a.open_im && a.close_im && a.create_ic && a.destroy_ic && a.utf8_lookup_string) {
+        a.im = a.open_im(a.display, NULL, NULL, NULL);
+        if (a.im) {
+            // XIMPreeditNothing | XIMStatusNothing
+            a.ic = a.create_ic(a.im, "inputStyle", 0x0008UL | 0x0400UL, "clientWindow", a.window, NULL);
+            if (!a.ic) {
+                (void)a.close_im(a.im);
+                a.im = NULL;
+            } else if (a.get_ic_values) {
+                long fevent = 0;
+                if (!a.get_ic_values(a.ic, "filterEvents", &fevent, NULL)) event_mask |= fevent;
+            }
+        }
+    }
+    /* KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion|Exposure|StructureNotify|FocusChange */
+    (void)a.select_input(a.display, a.window, event_mask);
     (void)a.map_window(a.display, a.window);
     a.gc = a.create_gc(a.display, a.window, 0UL, NULL);
     (void)a.flush(a.display);
+    if (!a.ic) {
+        a.xkb_lib = dlopen("libxkbcommon.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (a.xkb_lib && !dl_sym(a.xkb_lib, "xkb_keysym_to_utf32", &a.keysym_to_utf32, sizeof a.keysym_to_utf32)) {
+            dlclose(a.xkb_lib);
+            a.xkb_lib = NULL;
+        }
+    }
     g_x11 = a;
     p->backend = DIV_PLATFORM_X11;
     p->gl_profile = DIV_GL_NONE;
@@ -317,6 +490,7 @@ div_status_t div_platform_init(div_platform_t *platform, const div_platform_conf
                 config->title ? config->title : "Divinity",
                 0x2FFF0000, 0x2FFF0000, (int)config->width, (int)config->height, flags);
             if (platform->window_handle) {
+                if (g_sdl.stop_text_input) g_sdl.stop_text_input();
                 if (platform->gl_profile != DIV_GL_NONE) {
                     platform->gl_context_handle = g_sdl.gl_create_ctx(platform->window_handle);
                     if (platform->gl_context_handle) {
@@ -352,9 +526,47 @@ div_status_t div_platform_init(div_platform_t *platform, const div_platform_conf
     return DIV_OK;
 }
 
+static void purge_headless_text_events(div_platform_t *platform)
+{
+    div_event_queue_t *q = platform->window_handle;
+    if (!q) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < q->count; ++i) {
+        size_t src = (q->head + i) % DIV_QUEUE_CAPACITY;
+        if (q->events[src].kind == DIV_EVENT_TEXT_INPUT) continue;
+        if (kept != i) q->events[(q->head + kept) % DIV_QUEUE_CAPACITY] = q->events[src];
+        ++kept;
+    }
+    q->count = kept;
+}
+
+void div_platform_set_text_input(div_platform_t *platform, bool active)
+{
+    if (!platform || !platform->initialized) return;
+    if (!active && platform->backend == DIV_PLATFORM_HEADLESS) purge_headless_text_events(platform);
+    if (platform->text_input_active == active) return;
+    if (!active && platform->backend == DIV_PLATFORM_X11) {
+        if (g_x11.pending_ev.kind == DIV_EVENT_TEXT_INPUT) g_x11.has_pending_ev = false;
+        x11_clear_commit();
+        if (g_x11.ic && g_x11.utf8_reset_ic) {
+            char *stale = g_x11.utf8_reset_ic(g_x11.ic);
+            if (stale) g_x11.xfree(stale);
+        }
+        if (g_x11.ic && g_x11.unset_ic_focus) g_x11.unset_ic_focus(g_x11.ic);
+    }
+    if (active && platform->backend == DIV_PLATFORM_X11 && g_x11.focused && g_x11.ic && g_x11.set_ic_focus)
+        g_x11.set_ic_focus(g_x11.ic);
+    if (platform->backend == DIV_PLATFORM_SDL2) {
+        void (*set_input)(void) = active ? g_sdl.start_text_input : g_sdl.stop_text_input;
+        if (set_input) set_input();
+    }
+    platform->text_input_active = active;
+}
+
 void div_platform_shutdown(div_platform_t *platform)
 {
     if (!platform || !platform->initialized) return;
+    div_platform_set_text_input(platform, false);
     if (platform->backend == DIV_PLATFORM_HEADLESS) {
         div_event_queue_t **link = &g_headless_queues;
         while (*link) {
@@ -375,12 +587,15 @@ void div_platform_shutdown(div_platform_t *platform)
         g_sdl_active = false;
     } else if (platform->backend == DIV_PLATFORM_X11) {
         if (g_x11.display) {
+            if (g_x11.ic) g_x11.destroy_ic(g_x11.ic);
+            if (g_x11.im) (void)g_x11.close_im(g_x11.im);
             if (g_x11.gc) (void)g_x11.free_gc(g_x11.display, g_x11.gc);
             if (g_x11.window) (void)g_x11.destroy_win(g_x11.display, g_x11.window);
             (void)g_x11.close_display(g_x11.display);
         }
         if (g_x11.image && g_x11.xfree) (void)g_x11.xfree(g_x11.image);
         free(g_x11.bgra);
+        if (g_x11.xkb_lib) dlclose(g_x11.xkb_lib);
         if (g_x11.lib) dlclose(g_x11.lib);
         memset(&g_x11, 0, sizeof(g_x11));
     }
@@ -394,8 +609,11 @@ div_status_t div_platform_inject_event(div_platform_t *platform,
     if (platform->backend != DIV_PLATFORM_HEADLESS) return DIV_ERR_UNSUPPORTED;
     div_event_queue_t *q = platform->window_handle;
     if (!q) return DIV_ERR_INVALID;
+    div_platform_event_t queued = *event;
+    if (event->kind == DIV_EVENT_TEXT_INPUT &&
+        !div_text_input_copy(queued.text, sizeof queued.text, event->text)) return DIV_OK;
     if (q->count == DIV_QUEUE_CAPACITY) return DIV_ERR_BOUNDS;
-    q->events[(q->head + q->count) % DIV_QUEUE_CAPACITY] = *event;
+    q->events[(q->head + q->count) % DIV_QUEUE_CAPACITY] = queued;
     ++q->count;
     return DIV_OK;
 }
@@ -489,10 +707,29 @@ bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out
 {
     if (!platform || !platform->initialized || !out_event) return false;
     *out_event = (div_platform_event_t){0};
-    if (platform->backend == DIV_PLATFORM_HEADLESS) {
-        if (!poll_headless(platform, out_event)) return false;
+    if (platform->backend == DIV_PLATFORM_X11 && g_x11.commit) {
+        size_t copied = div_text_input_copy(out_event->text, sizeof out_event->text,
+                                            g_x11.commit + g_x11.commit_pos);
+        g_x11.commit_pos += copied;
+        if (!copied || !g_x11.commit[g_x11.commit_pos]) x11_clear_commit();
+        if (copied) {
+            out_event->kind = DIV_EVENT_TEXT_INPUT;
+            return true;
+        }
+    }
+    if (platform->backend == DIV_PLATFORM_X11 && g_x11.has_pending_ev) {
+        *out_event = g_x11.pending_ev;
+        g_x11.has_pending_ev = false;
         apply_common_event_flags(platform, out_event);
         return true;
+    }
+    if (platform->backend == DIV_PLATFORM_HEADLESS) {
+        while (poll_headless(platform, out_event)) {
+            if (out_event->kind == DIV_EVENT_TEXT_INPUT && !platform->text_input_active) continue;
+            apply_common_event_flags(platform, out_event);
+            return true;
+        }
+        return false;
     }
     if (platform->backend == DIV_PLATFORM_SDL2) {
         uint8_t raw[64];
@@ -524,6 +761,14 @@ bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out
                 out_event->key_repeat = (raw[13] != 0u);
                 apply_common_event_flags(platform, out_event);
                 return true;
+            } else if (type == 0x303u) { /* SDL_TEXTINPUT */
+                if (!platform->text_input_active) continue;
+                uint32_t window_id;
+                memcpy(&window_id, raw + 8, sizeof window_id);
+                if (window_id != g_sdl.get_win_id(platform->window_handle)) continue;
+                if (!div_text_input_copy(out_event->text, sizeof out_event->text, (const char *)raw + 12)) continue;
+                out_event->kind = DIV_EVENT_TEXT_INPUT;
+                return true;
             } else if (type == 0x400u) {
                 int32_t mx = 0, my = 0; memcpy(&mx, raw + 20, 4); memcpy(&my, raw + 24, 4);
                 out_event->kind = DIV_EVENT_MOUSE_MOVE;
@@ -547,13 +792,64 @@ bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out
     }
     if (platform->backend == DIV_PLATFORM_X11 && g_x11.display) {
         while (g_x11.pending(g_x11.display) > 0) {
-            uint8_t ev[192];
+            alignas(unsigned long) uint8_t ev[192];
             (void)g_x11.next_event(g_x11.display, ev);
+            if (g_x11.ic && g_x11.filter_event && g_x11.filter_event(ev, 0UL)) continue;
             int type = 0; memcpy(&type, ev, 4);
+            if (type == 9 || type == 10) { // FocusIn or FocusOut
+                g_x11.focused = type == 9;
+                if (g_x11.focused) {
+                    if (platform->text_input_active && g_x11.ic && g_x11.set_ic_focus)
+                        g_x11.set_ic_focus(g_x11.ic);
+                } else if (g_x11.ic && g_x11.unset_ic_focus) {
+                    g_x11.unset_ic_focus(g_x11.ic);
+                }
+                memset(g_x11.key_down, 0, sizeof g_x11.key_down);
+                g_x11.has_last_rep = false;
+                continue;
+            }
             if (type == 2 || type == 3) {
+                div_xkey_ev_t kev;
+                static_assert(sizeof kev <= sizeof ev);
+                memcpy(&kev, ev, sizeof kev);
+                unsigned long time = kev.time;
+                unsigned int code = kev.keycode;
+                bool repeat = g_x11.has_last_rep && time == g_x11.last_rep_time && code == g_x11.last_rep_code;
+                g_x11.has_last_rep = false;
+                if (code > 255u) continue;
+                uint8_t *down = &g_x11.key_down[code >> 3];
+                uint8_t mask = (uint8_t)(1u << (code & 7u));
+                if (type == 3) {
+                    // X11 may insert a synthetic release before each repeated press.
+                    if (g_x11.peek_event && g_x11.pending(g_x11.display) > 0) {
+                        alignas(unsigned long) uint8_t next[192];
+                        div_xkey_ev_t next_key;
+                        static_assert(sizeof next_key <= sizeof next);
+                        (void)g_x11.peek_event(g_x11.display, next);
+                        memcpy(&next_key, next, sizeof next_key);
+                        if (next_key.type == 2 && next_key.time == time && next_key.keycode == code) {
+                            g_x11.last_rep_time = time;
+                            g_x11.last_rep_code = code;
+                            g_x11.has_last_rep = true;
+                            continue;
+                        }
+                    }
+                    *down &= (uint8_t)~mask;
+                } else {
+                    out_event->key_repeat = repeat || (*down & mask) != 0;
+                    *down |= mask;
+                }
                 unsigned long ks = g_x11.lookup_keysym(ev, 0);
+                if (type == 2 && platform->text_input_active) x11_queue_text(ev, ks, kev.state);
                 out_event->kind = (type == 2) ? DIV_EVENT_KEY_DOWN : DIV_EVENT_KEY_UP;
                 out_event->key = map_x11_keysym(ks);
+                if (g_x11.has_pending_ev) {
+                    // Drain the entire IME commit before delivering its triggering key.
+                    div_platform_event_t key = *out_event;
+                    *out_event = g_x11.pending_ev;
+                    g_x11.pending_ev = key;
+                    return true;
+                }
                 apply_common_event_flags(platform, out_event);
                 return true;
             }

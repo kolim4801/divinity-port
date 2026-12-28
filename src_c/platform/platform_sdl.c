@@ -6,6 +6,7 @@
 #endif
 
 #include "divinity/platform.h"
+#include "text_input.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -30,6 +31,27 @@
 #ifndef DIV_HEADLESS_ONLY
 #if DIV_SDL_MAJOR == 3
 static const SDL_InitFlags DIV_SDL_SUBSYSTEMS = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD;
+static char *g_sdl3_text_pending = NULL;
+static size_t g_sdl3_text_pos = 0;
+static size_t g_sdl3_text_len = 0;
+
+static void clear_sdl3_text(void)
+{
+    free(g_sdl3_text_pending);
+    g_sdl3_text_pending = NULL;
+    g_sdl3_text_pos = 0;
+    g_sdl3_text_len = 0;
+}
+
+static void queue_sdl3_text(const char *text, size_t len)
+{
+    if (len == SIZE_MAX) return;
+    g_sdl3_text_pending = malloc(len + 1u);
+    if (!g_sdl3_text_pending) return;
+    memcpy(g_sdl3_text_pending, text, len);
+    g_sdl3_text_pending[len] = '\0';
+    g_sdl3_text_len = len;
+}
 #else
 static const Uint32 DIV_SDL_SUBSYSTEMS = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER;
 #endif
@@ -371,9 +393,16 @@ static bool next_event(div_platform_t *platform, div_platform_event_t *event)
             event->key = map_key(raw.key.scancode);
             event->key_repeat = raw.key.repeat;
             return true;
-        case SDL_EVENT_TEXT_INPUT:
-            if (raw.text.windowID != SDL_GetWindowID(platform->window_handle)) continue;
-            continue;
+        case SDL_EVENT_TEXT_INPUT: {
+            if (!platform->text_input_active) continue;
+            if (raw.text.windowID != SDL_GetWindowID(platform->window_handle) || !raw.text.text) continue;
+            size_t copied = div_text_input_copy(event->text, sizeof event->text, raw.text.text);
+            if (!copied) continue;
+            size_t total_len = strlen(raw.text.text);
+            if (copied < total_len) queue_sdl3_text(raw.text.text + copied, total_len - copied);
+            event->kind = DIV_EVENT_TEXT_INPUT;
+            return true;
+        }
         case SDL_EVENT_GAMEPAD_ADDED:
             if (open_pad(platform, raw.gdevice.which, event)) return true;
             continue;
@@ -446,8 +475,11 @@ static bool next_event(div_platform_t *platform, div_platform_event_t *event)
             event->key_repeat = raw.key.repeat;
             return true;
         case SDL_TEXTINPUT:
+            if (!platform->text_input_active) continue;
             if (raw.text.windowID != SDL_GetWindowID(platform->window_handle)) continue;
-            continue;
+            if (!div_text_input_copy(event->text, sizeof event->text, raw.text.text)) continue;
+            event->kind = DIV_EVENT_TEXT_INPUT;
+            return true;
 #if SDL_VERSION_ATLEAST(2, 0, 22)
         case SDL_TEXTEDITING_EXT:
             SDL_free(raw.editExt.text);
@@ -586,6 +618,9 @@ div_status_t div_platform_init(div_platform_t *platform, const div_platform_conf
             *platform = (div_platform_t){0};
             return status;
         }
+#if DIV_SDL_MAJOR == 2
+        SDL_StopTextInput(); /* SDL2 enables text input by default on desktop. */
+#endif
         g_sdl_active = true;
         g_sdl_owner = platform;
     }
@@ -594,9 +629,48 @@ div_status_t div_platform_init(div_platform_t *platform, const div_platform_conf
     return DIV_OK;
 }
 
+static void purge_headless_text_events(div_platform_t *platform)
+{
+    div_event_queue_t *q = platform->window_handle;
+    if (!q) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < q->count; ++i) {
+        size_t src = (q->head + i) % DIV_QUEUE_CAPACITY;
+        if (q->events[src].kind == DIV_EVENT_TEXT_INPUT) continue;
+        if (kept != i) q->events[(q->head + kept) % DIV_QUEUE_CAPACITY] = q->events[src];
+        ++kept;
+    }
+    q->count = kept;
+}
+
+void div_platform_set_text_input(div_platform_t *platform, bool active)
+{
+    if (!platform || !platform->initialized) return;
+    if (!active && platform->backend == DIV_PLATFORM_HEADLESS) purge_headless_text_events(platform);
+#if !defined(DIV_HEADLESS_ONLY) && DIV_SDL_MAJOR == 3
+    if (!active && platform == g_sdl_owner) clear_sdl3_text();
+#endif
+    if (platform->text_input_active == active) return;
+#ifndef DIV_HEADLESS_ONLY
+#if DIV_SDL_MAJOR == 3
+    if (platform->backend == DIV_PLATFORM_SDL3) {
+        SDL_Window *window = platform->window_handle;
+        if (!window || !(active ? SDL_StartTextInput(window) : SDL_StopTextInput(window))) return;
+    }
+#else
+    if (platform->backend == DIV_PLATFORM_SDL2) {
+        if (active) SDL_StartTextInput();
+        else SDL_StopTextInput();
+    }
+#endif
+#endif
+    platform->text_input_active = active;
+}
+
 void div_platform_shutdown(div_platform_t *platform)
 {
     if (!platform || !platform->initialized) return;
+    div_platform_set_text_input(platform, false);
     if (platform->backend == DIV_PLATFORM_HEADLESS) {
         div_event_queue_t **link = &g_headless_queues;
         while (*link) {
@@ -643,9 +717,12 @@ div_status_t div_platform_inject_event(div_platform_t *platform,
     if (platform->backend != DIV_PLATFORM_HEADLESS) return DIV_ERR_UNSUPPORTED;
     div_event_queue_t *queue = platform->window_handle;
     if (!queue) return DIV_ERR_INVALID;
+    div_platform_event_t queued = *event;
+    if (event->kind == DIV_EVENT_TEXT_INPUT &&
+        !div_text_input_copy(queued.text, sizeof queued.text, event->text)) return DIV_OK;
     if (queue->count == DIV_QUEUE_CAPACITY) return DIV_ERR_BOUNDS;
     size_t tail = (queue->head + queue->count) % DIV_QUEUE_CAPACITY;
-    queue->events[tail] = *event;
+    queue->events[tail] = queued;
     ++queue->count;
     return DIV_OK;
 }
@@ -701,6 +778,18 @@ bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out
 {
     if (!platform || !platform->initialized || !out_event) return false;
     *out_event = (div_platform_event_t){0};
+#if !defined(DIV_HEADLESS_ONLY) && DIV_SDL_MAJOR == 3
+    if (platform == g_sdl_owner && g_sdl3_text_pending) {
+        size_t copied = div_text_input_copy(out_event->text, sizeof out_event->text,
+                                            g_sdl3_text_pending + g_sdl3_text_pos);
+        g_sdl3_text_pos += copied;
+        if (!copied || g_sdl3_text_pos == g_sdl3_text_len) clear_sdl3_text();
+        if (copied) {
+            out_event->kind = DIV_EVENT_TEXT_INPUT;
+            return true;
+        }
+    }
+#endif
     while (platform->backend == DIV_PLATFORM_HEADLESS ? next_headless_event(platform, out_event)
 #ifndef DIV_HEADLESS_ONLY
            : next_event(platform, out_event)
@@ -708,6 +797,7 @@ bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out
            : false
 #endif
     ) {
+        if (out_event->kind == DIV_EVENT_TEXT_INPUT && !platform->text_input_active) continue;
 
     div_event_kind_t action = out_event->kind;
     if (action == DIV_EVENT_KEY_DOWN && !out_event->key_repeat) {

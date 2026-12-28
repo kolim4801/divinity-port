@@ -67,7 +67,8 @@ enum {
     DIV_EVENT_WINDOW_RESIZED,
     DIV_EVENT_HOTKEY_PHOTO_MODE,
     DIV_EVENT_HOTKEY_TOGGLE_RENDER_MODE,
-    DIV_EVENT_HOTKEY_SCREENSHOT
+    DIV_EVENT_HOTKEY_SCREENSHOT,
+    DIV_EVENT_TEXT_INPUT
 };
 
 typedef uint32_t div_key_code_t;
@@ -90,7 +91,7 @@ enum {
     DIV_KEY_I, DIV_KEY_J, DIV_KEY_M, DIV_KEY_C, DIV_KEY_TAB,
     DIV_KEY_F5, DIV_KEY_F9, DIV_KEY_1, DIV_KEY_2, DIV_KEY_3,
     DIV_KEY_4, DIV_KEY_5, DIV_KEY_6, DIV_KEY_PLUS, DIV_KEY_MINUS,
-    DIV_KEY_K, DIV_KEY_T, DIV_KEY_P, DIV_KEY_E, DIV_KEY_BACKSPACE
+    DIV_KEY_K, DIV_KEY_T, DIV_KEY_P, DIV_KEY_E, DIV_KEY_BACKSPACE, DIV_KEY_COUNT
 };
 
 typedef struct {
@@ -117,6 +118,7 @@ typedef struct {
     float touch_x, touch_y; /* Normalized window coordinates in [0, 1]. */
     uint32_t width;
     uint32_t height;
+    char text[32]; /* NUL-terminated UTF-8 for DIV_EVENT_TEXT_INPUT. */
 } div_platform_event_t;
 
 typedef struct {
@@ -140,6 +142,7 @@ typedef struct {
     uint32_t texture_w;
     uint32_t texture_h;
     bool initialized;
+    bool text_input_active;
 } div_platform_t;
 
 typedef void (*div_gl_proc_t)(void);
@@ -147,6 +150,7 @@ typedef void (*div_gl_proc_t)(void);
 div_status_t div_platform_init(div_platform_t *platform,
                                const div_platform_config_t *config);
 void div_platform_shutdown(div_platform_t *platform);
+void div_platform_set_text_input(div_platform_t *platform, bool active);
 bool div_platform_poll_event(div_platform_t *platform, div_platform_event_t *out_event);
 void div_platform_swap_buffers(div_platform_t *platform);
 div_status_t div_platform_present_rgba(div_platform_t *platform, const uint8_t *rgba,

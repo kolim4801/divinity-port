@@ -370,6 +370,9 @@ div_status_t div_retail_charsel_parse_looks(const char *text, size_t len, div_ch
 div_status_t div_retail_charsel_parse_misc(const char *text, size_t len, div_charsel_db_t *out);
 div_status_t div_retail_charsel_parse_headpics(const char *text, size_t len, div_charsel_db_t *out);
 bool div_retail_name_allowed(const div_charsel_db_t *db, const char *name);
+/* Append printable ASCII up to capacity, applying Chargen rules when supplied. */
+void div_ui_text_append(char *buf, size_t cap, const char *text, const div_charsel_db_t *name_rules);
+void div_ui_text_backspace(char *buf, size_t cap);
 div_status_t div_retail_ui_load_dir(div_retail_ui_t *ui, const char *data_dir, bool is_bd);
 void div_retail_ui_set_screen(div_retail_ui_t *ui, div_ui_screen_t screen);
 div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_view_t *view,

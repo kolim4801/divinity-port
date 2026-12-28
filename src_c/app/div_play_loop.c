@@ -8,6 +8,7 @@
 #include "divinity/net.h"
 #include "divinity/platform.h"
 #include "divinity/ui.h"
+#include "../platform/text_input.h"
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -75,7 +76,7 @@ enum {
 
 typedef enum {
     SCR_WAIT = 1, SCR_KEY, SCR_KEY_DOWN, SCR_KEY_UP,
-    SCR_CLICK, SCR_MOVE, SCR_UI, SCR_SCREENSHOT, SCR_QUIT
+    SCR_CLICK, SCR_MOVE, SCR_UI, SCR_SCREENSHOT, SCR_QUIT, SCR_TEXT
 } script_kind_t;
 
 typedef struct {
@@ -139,8 +140,10 @@ static div_key_code_t script_parse_key(const char *s)
     if (!strcmp(lo, "c")) return DIV_KEY_C;
     if (!strcmp(lo, "tab")) return DIV_KEY_TAB;
     if (!strcmp(lo, "space")) return DIV_KEY_SPACE;
+    if (!strcmp(lo, "minus")) return DIV_KEY_MINUS;
     if (!strcmp(lo, "enter") || !strcmp(lo, "return")) return DIV_KEY_RETURN;
     if (!strcmp(lo, "esc") || !strcmp(lo, "escape")) return DIV_KEY_ESCAPE;
+    if (!strcmp(lo, "backspace") || !strcmp(lo, "bs")) return DIV_KEY_BACKSPACE;
     if (!strcmp(lo, "f5")) return DIV_KEY_F5;
     if (!strcmp(lo, "f9")) return DIV_KEY_F9;
     if (!strcmp(lo, "f11")) return DIV_KEY_F11;
@@ -174,10 +177,39 @@ static bool script_load(input_script_t *sc, const char *path)
     FILE *f = fopen(path, "r");
     if (!f) return false;
     char line[512];
-    while (fgets(line, (int)sizeof(line), f) && sc->count < DIV_SCRIPT_MAX_CMDS) {
+    while (sc->count < DIV_SCRIPT_MAX_CMDS) {
+        line[sizeof line - 1u] = 1; // Only a full fgets overwrites this with its terminator.
+        if (!fgets(line, (int)sizeof line, f)) break;
         char *p = line;
         while (*p && isspace((unsigned char)*p)) ++p;
         if (*p == '\0' || *p == '#') continue;
+        if (!strncmp(p, "text ", 5u)) {
+            bool more = line[sizeof line - 1u] == '\0' && line[sizeof line - 2u] != '\n';
+            p += 5;
+            script_cmd_t c = { .kind = SCR_TEXT };
+            char chunk[sizeof c.path];
+            size_t used = 0;
+            while (sc->count < DIV_SCRIPT_MAX_CMDS) {
+                int ch = *p ? (unsigned char)*p++ : (more ? fgetc(f) : EOF);
+                bool end = ch == '\n' || ch == EOF;
+                if (end && used && chunk[used - 1u] == '\r') --used;
+                if (end || used == sizeof chunk - 1u) {
+                    chunk[used] = '\0';
+                    size_t copied = div_text_input_copy(c.path, sizeof c.path, chunk);
+                    if (copied) sc->cmds[sc->count++] = c;
+                    if (end) break;
+                    if (!copied) { // Invalid UTF-8: consume the rest of this line.
+                        if (more) while ((ch = fgetc(f)) != '\n' && ch != EOF) {}
+                        break;
+                    }
+                    // Carry an unfinished UTF-8 sequence into the next command.
+                    used -= copied;
+                    memmove(chunk, chunk + copied, used);
+                }
+                chunk[used++] = (char)ch;
+            }
+            continue;
+        }
         char *end = p + strlen(p);
         while (end > p && isspace((unsigned char)end[-1])) *--end = '\0';
         char cmd[32] = {0}, arg1[256] = {0}, arg2[64] = {0};
@@ -217,6 +249,37 @@ static bool script_load(input_script_t *sc, const char *path)
     return true;
 }
 
+static char script_chargen_char(div_key_code_t k)
+{
+    switch (k) {
+    case DIV_KEY_W: return 'W'; case DIV_KEY_A: return 'A'; case DIV_KEY_S: return 'S';
+    case DIV_KEY_D: return 'D'; case DIV_KEY_E: return 'E'; case DIV_KEY_C: return 'C';
+    case DIV_KEY_M: return 'M'; case DIV_KEY_J: return 'J'; case DIV_KEY_P: return 'P';
+    case DIV_KEY_I: return 'I'; case DIV_KEY_K: return 'K'; case DIV_KEY_T: return 'T';
+    case DIV_KEY_SPACE: return ' '; case DIV_KEY_1: return '1'; case DIV_KEY_2: return '2';
+    case DIV_KEY_3: return '3'; case DIV_KEY_4: return '4'; case DIV_KEY_5: return '5';
+    case DIV_KEY_6: return '6'; default: return '\0';
+    }
+}
+
+static void script_push_key(input_script_t *sc, const play_t *p, const script_cmd_t *c)
+{
+    bool chargen = p->retail_ui.screen == DIV_UI_SCREEN_CHARGEN;
+    if (c->kind != SCR_KEY_UP) {
+        div_platform_event_t dn = { .kind = DIV_EVENT_KEY_DOWN, .key = c->key };
+        script_push_ev(sc, &dn);
+        char ch = chargen ? script_chargen_char(c->key) : '\0';
+        if (ch) {
+            div_platform_event_t text = { .kind = DIV_EVENT_TEXT_INPUT, .key = c->key, .text = { ch, '\0' } };
+            script_push_ev(sc, &text);
+        }
+    }
+    if (c->kind != SCR_KEY_DOWN) {
+        div_platform_event_t up = { .kind = DIV_EVENT_KEY_UP, .key = c->key };
+        script_push_ev(sc, &up);
+    }
+}
+
 static void script_step_frame(input_script_t *sc, play_t *p)
 {
     if (sc->wait_frames > 0u) {
@@ -224,28 +287,29 @@ static void script_step_frame(input_script_t *sc, play_t *p)
         return;
     }
     while (sc->cursor < sc->count) {
-        const script_cmd_t *c = &sc->cmds[sc->cursor++];
+        const script_cmd_t *c = &sc->cmds[sc->cursor];
+        if (c->kind == SCR_TEXT && sc->ev_count) return;
+        sc->cursor++;
         sc->executed++;
         switch (c->kind) {
         case SCR_WAIT:
             sc->wait_frames = c->a > 0 ? (uint32_t)(c->a - 1) : 0u;
             return;
-        case SCR_KEY: {
-            div_platform_event_t dn = { .kind = DIV_EVENT_KEY_DOWN, .key = c->key };
-            div_platform_event_t up = { .kind = DIV_EVENT_KEY_UP, .key = c->key };
-            script_push_ev(sc, &dn);
-            script_push_ev(sc, &up);
+        case SCR_KEY:
+        case SCR_KEY_DOWN:
+        case SCR_KEY_UP:
+            script_push_key(sc, p, c);
+            if (c->kind == SCR_KEY) return;
+            break;
+        case SCR_TEXT: {
+            for (const char *text = c->path; *text;) {
+                div_platform_event_t ev = { .kind = DIV_EVENT_TEXT_INPUT };
+                size_t len = div_text_input_copy(ev.text, sizeof ev.text, text);
+                if (!len) break;
+                script_push_ev(sc, &ev);
+                text += len;
+            }
             return;
-        }
-        case SCR_KEY_DOWN: {
-            div_platform_event_t dn = { .kind = DIV_EVENT_KEY_DOWN, .key = c->key };
-            script_push_ev(sc, &dn);
-            break;
-        }
-        case SCR_KEY_UP: {
-            div_platform_event_t up = { .kind = DIV_EVENT_KEY_UP, .key = c->key };
-            script_push_ev(sc, &up);
-            break;
         }
         case SCR_CLICK: {
             div_platform_event_t dn = { .kind = DIV_EVENT_MOUSE_BUTTON_DOWN, .mouse_button = 1u, .mouse_x = (float)c->a, .mouse_y = (float)c->b };
@@ -1269,7 +1333,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
 {
     if (!cfg || !cfg->data_dir || !cfg->width || !cfg->height) return 1;
     bool bd=cfg->campaign==DIV_CAMPAIGN_BD, ada=false, story_ready=false, resize_failed=false, present_failed=false;
-    bool keys[DIV_KEY_BACKSPACE+1]={false};
+    bool keys[DIV_KEY_COUNT]={false};
     play_t p={0}; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
     uint32_t dialog_npc=0, dialog_stage=0, frame=0, last_voiced_cue=0; div_story_dialog_t active_dlg={0};
     input_script_t script={0}; bool script_active=false;
@@ -1475,13 +1539,42 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         last_ms=frame_start_ms;
         if (script_active) script_step_frame(&script, &p);
         div_platform_event_t e;
-        while ((script_active && script_pop_ev(&script, &e)) || div_platform_poll_event(&p.platform,&e)) {
+        for (;;) {
+            div_platform_set_text_input(&p.platform, p.retail_ui.screen == DIV_UI_SCREEN_CHARGEN);
+            bool scripted = script_active && script_pop_ev(&script, &e);
+            if (!scripted && !div_platform_poll_event(&p.platform,&e)) break;
             if (e.kind==DIV_EVENT_QUIT) p.platform.should_quit=true;
             if (e.kind==DIV_EVENT_WINDOW_RESIZED && e.width && e.height && !resize_play(&p,e.width,e.height)) { p.platform.should_quit=true; resize_failed=true; }
             if (p.platform.should_quit) break;
-            if ((e.kind==DIV_EVENT_KEY_DOWN || e.kind==DIV_EVENT_KEY_UP) && e.key<=DIV_KEY_E) {
-                bool down=e.kind==DIV_EVENT_KEY_DOWN; keys[e.key]=down;
-                if (down && !e.key_repeat) {
+            bool chargen = p.retail_ui.screen == DIV_UI_SCREEN_CHARGEN;
+            if (e.kind == DIV_EVENT_TEXT_INPUT) {
+                if (chargen && scripted && e.key == DIV_KEY_SPACE && !p.retail_ui.char_name[0]) continue;
+                if (chargen) div_ui_text_append(p.retail_ui.char_name, sizeof p.retail_ui.char_name,
+                                                e.text, &p.retail_ui.charsel);
+                continue;
+            }
+            if ((e.kind==DIV_EVENT_KEY_DOWN || e.kind==DIV_EVENT_KEY_UP) && e.key<DIV_KEY_COUNT) {
+                bool down=e.kind==DIV_EVENT_KEY_DOWN; keys[e.key]=down && !chargen;
+                if (chargen && e.key != DIV_KEY_ESCAPE) {
+                    if (down && (e.key == DIV_KEY_BACKSPACE || (scripted && e.key == DIV_KEY_MINUS)))
+                        div_ui_text_backspace(p.retail_ui.char_name, sizeof p.retail_ui.char_name);
+                    else if (down && !e.key_repeat && e.key == DIV_KEY_RETURN)
+                        handle_retail_ui_action(&p,&sim,&scene,&story,cfg->data_dir,effective_save_dir,
+                                                save_path,bd,&stream_x,&stream_y,&cam_fx,&cam_fy,
+                                                DIV_UI_ACT_CONFIRM_CHARGEN,-1);
+                    continue;
+                }
+                if (down && p.retail_ui.screen==DIV_UI_SCREEN_GAMEPLAY && p.modal==2 &&
+                    (e.key==DIV_KEY_UP || e.key==DIV_KEY_DOWN)) {
+                    uint32_t jcnt=div_story_runtime_journal_count(&story);
+                    if (jcnt>0u) {
+                        if (e.key==DIV_KEY_UP && p.journal_sel>0u) p.journal_sel--;
+                        else if (e.key==DIV_KEY_DOWN && p.journal_sel+1u<jcnt) p.journal_sel++;
+                        if (p.journal_sel<p.journal_scroll) p.journal_scroll=p.journal_sel;
+                        if (p.journal_sel>=p.journal_scroll+8u) p.journal_scroll=p.journal_sel-7u;
+                    }
+                }
+                else if (down && !e.key_repeat) {
                     if (e.key==DIV_KEY_ESCAPE) {
                         if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) div_retail_ui_set_screen(&p.retail_ui,DIV_UI_SCREEN_GAMEPLAY);
                         else if (p.modal) close_modal(&p);
@@ -1511,30 +1604,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         }
                     }
                     else if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
-                        /* Live Chargen keyboard text entry when Chargen screen is open. */
-                        if (p.retail_ui.screen==DIV_UI_SCREEN_CHARGEN) {
-                            size_t nlen=strlen(p.retail_ui.char_name);
-                            if ((e.key==DIV_KEY_MINUS || e.key==DIV_KEY_BACKSPACE) && nlen>0u) p.retail_ui.char_name[nlen-1u]='\0';
-                            else if (nlen+1u<sizeof(p.retail_ui.char_name)) {
-                                char ch=0;
-                                if (e.key==DIV_KEY_W) ch='W'; else if (e.key==DIV_KEY_A) ch='A';
-                                else if (e.key==DIV_KEY_S) ch='S'; else if (e.key==DIV_KEY_D) ch='D';
-                                else if (e.key==DIV_KEY_E) ch='E'; else if (e.key==DIV_KEY_C) ch='C';
-                                else if (e.key==DIV_KEY_M) ch='M'; else if (e.key==DIV_KEY_J) ch='J';
-                                else if (e.key==DIV_KEY_P) ch='P'; else if (e.key==DIV_KEY_SPACE && nlen>0u) ch=' ';
-                                else if (e.key>=DIV_KEY_1 && e.key<=DIV_KEY_6) ch=(char)('1'+(e.key-DIV_KEY_1));
-                                if (ch) { p.retail_ui.char_name[nlen]=ch; p.retail_ui.char_name[nlen+1u]='\0'; }
-                            }
-                        }
-                    }
-                    else if (p.modal==2 && (e.key==DIV_KEY_UP || e.key==DIV_KEY_DOWN)) {
-                        uint32_t jcnt=div_story_runtime_journal_count(&story);
-                        if (jcnt>0u) {
-                            if (e.key==DIV_KEY_UP && p.journal_sel>0u) p.journal_sel--;
-                            else if (e.key==DIV_KEY_DOWN && p.journal_sel+1u<jcnt) p.journal_sel++;
-                            if (p.journal_sel<p.journal_scroll) p.journal_scroll=p.journal_sel;
-                            if (p.journal_sel>=p.journal_scroll+8u) p.journal_scroll=p.journal_sel-7u;
-                        }
+                        /* Gameplay controls are inactive on retail screens. */
                     }
                     else if (p.modal==5 && e.key>=DIV_KEY_1 && e.key<=DIV_KEY_5)
                         choose_dialog(&p,&sim,&story,bd,dialog_npc,&dialog_stage,&active_dlg,e.key-DIV_KEY_1);
@@ -1586,8 +1656,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     }
                 }
             }
-            if (e.kind==DIV_EVENT_HOTKEY_SCREENSHOT) p.screenshot=true;
-            if (e.kind==DIV_EVENT_HOTKEY_TOGGLE_RENDER_MODE) p.hd2d=!p.hd2d;
+            if (!chargen && e.kind==DIV_EVENT_HOTKEY_SCREENSHOT) p.screenshot=true;
+            if (!chargen && e.kind==DIV_EVENT_HOTKEY_TOGGLE_RENDER_MODE) p.hd2d=!p.hd2d;
             bool touch=e.kind==DIV_EVENT_TOUCH_DOWN || e.kind==DIV_EVENT_TOUCH_MOVE || e.kind==DIV_EVENT_TOUCH_UP;
             bool mouse=e.kind==DIV_EVENT_MOUSE_BUTTON_DOWN || e.kind==DIV_EVENT_MOUSE_BUTTON_UP || e.kind==DIV_EVENT_MOUSE_MOVE;
             if (touch || mouse) {

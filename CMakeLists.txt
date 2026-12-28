@@ -262,7 +262,7 @@ add_test(NAME test_retail_gfx_ui COMMAND test_retail_gfx_ui)
 
 add_executable(test_l3_ui_rpg tests/test_l3_ui_rpg.c src_c/app/div_story_runtime.c src_c/app/div_osiris_runtime.c src_c/app/div_world_sim.c)
 target_include_directories(test_l3_ui_rpg PRIVATE include src_c/app src_c/setup)
-target_link_libraries(test_l3_ui_rpg PRIVATE div_ui div_render div_formats div_render div_common)
+target_link_libraries(test_l3_ui_rpg PRIVATE div_ui div_render div_formats div_render div_common div_platform)
 if(UNIX)
     target_link_libraries(test_l3_ui_rpg PRIVATE m)
 endif()

@@ -369,6 +369,31 @@ bool div_retail_name_allowed(const div_charsel_db_t *db, const char *name)
     return true;
 }
 
+void div_ui_text_append(char *buf, size_t cap, const char *text, const div_charsel_db_t *name_rules)
+{
+    if (!buf || !cap || !text) return;
+    char *end = memchr(buf, '\0', cap);
+    if (!end) return;
+    size_t len = (size_t)(end - buf);
+    for (; len < cap - 1u && *text; ++text) {
+        unsigned char ch = (unsigned char)*text;
+        if (ch < 0x20u || ch > 0x7Eu) continue;
+        buf[len] = (char)ch;
+        buf[len + 1u] = '\0';
+        if (name_rules && !div_retail_name_allowed(name_rules, buf)) buf[len] = '\0';
+        else ++len;
+    }
+}
+
+void div_ui_text_backspace(char *buf, size_t cap)
+{
+    if (!buf || !cap) return;
+    char *end = memchr(buf, '\0', cap);
+    if (!end || end == buf) return;
+    do { --end; } while (end > buf && ((unsigned char)*end & 0xC0u) == 0x80u);
+    *end = '\0';
+}
+
 static void init_default_skills_and_charsel(div_retail_ui_t *ui, bool is_bd)
 {
     static const char *const k_def_stats[3] = { "Warrior", "Ranger", "Mage" };

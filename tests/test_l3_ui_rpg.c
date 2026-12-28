@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "divinity/ui.h"
+#include "divinity/platform.h"
 #include "div_story_runtime.h"
 #include "div_world_sim.h"
 #include "../setup/div_sha256.h"
+#include "../src_c/platform/text_input.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,6 +94,85 @@ static void test_parsers_and_name_rules(void)
     CHECK(div_retail_name_allowed(&cdb, "Aldric"));
     CHECK(!div_retail_name_allowed(&cdb, "Bad*Name"));
     CHECK(!div_retail_name_allowed(&cdb, ""));
+}
+
+static void test_text_input(void)
+{
+    div_platform_t platform = {0};
+    const div_platform_config_t config = { .width = 320, .height = 200, .headless = true };
+    CHECK(div_platform_init(&platform, &config) == DIV_OK);
+    CHECK(!platform.text_input_active);
+    div_platform_set_text_input(&platform, true);
+    div_platform_set_text_input(&platform, true);
+    CHECK(platform.text_input_active);
+    div_platform_set_text_input(&platform, false);
+    CHECK(!platform.text_input_active);
+    div_platform_set_text_input(&platform, true);
+
+    div_platform_event_t in = { .kind = DIV_EVENT_TEXT_INPUT, .text = "Kite Ian" }, out;
+    memset(in.text + 9, 'x', sizeof in.text - 9u);
+    CHECK(div_platform_inject_event(&platform, &in) == DIV_OK);
+    CHECK(div_platform_poll_event(&platform, &out));
+    CHECK(out.kind == DIV_EVENT_TEXT_INPUT && memcmp(out.text, "Kite Ian\0", 10u) == 0);
+    CHECK(out.text[31] == '\0');
+    in.text[0] = '\0';
+    CHECK(div_platform_inject_event(&platform, &in) == DIV_OK);
+    CHECK(!div_platform_poll_event(&platform, &out));
+
+    memset(in.text, 'A', sizeof in.text);
+    CHECK(div_platform_inject_event(&platform, &in) == DIV_OK);
+    CHECK(div_platform_poll_event(&platform, &out));
+    CHECK(memcmp(out.text, in.text, 31u) == 0 && out.text[31] == '\0');
+    memcpy(in.text + 29, "\xE2\x82\xAC", 3u);
+    CHECK(div_platform_inject_event(&platform, &in) == DIV_OK);
+    CHECK(div_platform_poll_event(&platform, &out));
+    CHECK(memcmp(out.text, in.text, 29u) == 0 && out.text[29] == '\0' && out.text[31] == '\0');
+    memcpy(in.text + 28, "\xE2\x82\xAC", 3u);
+    CHECK(div_platform_inject_event(&platform, &in) == DIV_OK);
+    CHECK(div_platform_poll_event(&platform, &out));
+    CHECK(memcmp(out.text, in.text, 31u) == 0 && out.text[31] == '\0');
+
+    CHECK(div_platform_inject_event(&platform, &in) == DIV_OK);
+    div_platform_event_t key = { .kind = DIV_EVENT_KEY_DOWN, .key = DIV_KEY_A };
+    CHECK(div_platform_inject_event(&platform, &key) == DIV_OK);
+    CHECK(div_platform_inject_event(&platform, &in) == DIV_OK);
+    key.kind = DIV_EVENT_KEY_UP;
+    CHECK(div_platform_inject_event(&platform, &key) == DIV_OK);
+    div_platform_set_text_input(&platform, false);
+    div_platform_set_text_input(&platform, true);
+    CHECK(div_platform_poll_event(&platform, &out) && out.kind == DIV_EVENT_KEY_DOWN && out.key == DIV_KEY_A);
+    CHECK(div_platform_poll_event(&platform, &out) && out.kind == DIV_EVENT_KEY_UP && out.key == DIV_KEY_A);
+    CHECK(!div_platform_poll_event(&platform, &out));
+
+    const char commit[] = "123456789012345678901234567890" "\xE2\x82\xAC" "tail";
+    const size_t len = sizeof commit - 1u;
+    size_t copied = div_text_input_copy(out.text, sizeof out.text, commit);
+    CHECK(copied == 30u && copied < len);
+    CHECK(memcmp(out.text, commit, copied) == 0 && out.text[copied] == '\0');
+    CHECK(div_text_input_copy(out.text, sizeof out.text, commit + copied) == len - copied);
+    CHECK(strcmp(out.text, commit + copied) == 0);
+
+    div_platform_shutdown(&platform);
+    CHECK(!platform.text_input_active);
+
+    div_retail_ui_t ui = {0};
+    ui.charsel.has_disallowed = true;
+    strcpy(ui.charsel.disallowed_chars, "*");
+    div_ui_text_append(ui.char_name, sizeof ui.char_name, "K*it\ne\xC3\xA9", &ui.charsel);
+    CHECK(strcmp(ui.char_name, "Kite") == 0);
+    div_ui_text_backspace(ui.char_name, sizeof ui.char_name);
+    CHECK(strcmp(ui.char_name, "Kit") == 0);
+
+    char *slot = ui.save_slots[ui.selected_idx];
+    div_ui_text_append(slot, sizeof ui.save_slots[0], "Save 1!", NULL);
+    div_ui_text_backspace(slot, sizeof ui.save_slots[0]);
+    CHECK(strcmp(slot, "Save 1") == 0);
+    char note[8] = "";
+    div_ui_text_backspace(note, sizeof note);
+    div_ui_text_append(note, sizeof note, "Map #1! extra", NULL);
+    CHECK(strcmp(note, "Map #1!") == 0);
+    div_ui_text_backspace(note, sizeof note);
+    CHECK(strcmp(note, "Map #1") == 0);
 }
 
 static void test_ui_draw_and_hit_test(void)
@@ -356,6 +437,7 @@ static void test_save_v2_and_v3_roundtrip(void)
 int main(void)
 {
     test_parsers_and_name_rules();
+    test_text_input();
     test_ui_draw_and_hit_test();
     test_rpg_mechanics_and_ai();
     test_save_v2_and_v3_roundtrip();
