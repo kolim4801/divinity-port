@@ -1464,10 +1464,10 @@ static void append_pending_dialog_bounded(div_story_runtime_t *rt, const div_sto
 }
 
 static bool apply_resolved_start_dialog(div_story_runtime_t *rt, const div_story_callbacks_t *cbs,
-                                        void *user, const char *npc_name, const char *dialog_name)
+                                        void *user, const char *npc_name, const char *dialog_name, bool set_default)
 {
     if (!(cbs && cbs->on_start_dialog && cbs->on_resolve_dialog_target)) {
-        if (!div_osiris_rt_set_default_dialog(&rt->osiris_rt, npc_name, dialog_name)) {
+        if (set_default && !div_osiris_rt_set_default_dialog(&rt->osiris_rt, npc_name, dialog_name)) {
             fprintf(stderr, "osiris rt: failed to set default dialog for %s\n", npc_name);
             return false;
         }
@@ -1503,7 +1503,7 @@ static bool apply_resolved_start_dialog(div_story_runtime_t *rt, const div_story
             if (!div_story_runtime_reserve_pending_dialogs(rt, 1u)) return false;
         } else if (!rt->pending_dialogs || rt->pending_dialog_cap < DIV_STORY_MAX_PENDING_DIALOGS) return false;
     }
-    if (!div_osiris_rt_set_default_dialog(&rt->osiris_rt, npc_name, dialog_name)) {
+    if (set_default && !div_osiris_rt_set_default_dialog(&rt->osiris_rt, npc_name, dialog_name)) {
         fprintf(stderr, "osiris rt: failed to set default dialog for %s\n", npc_name);
         return false;
     }
@@ -1565,7 +1565,8 @@ uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div
         } else if ((strcmp(c->name, "StartDialog") == 0 || strcmp(c->name, "SetAndStartDialog") == 0 ||
                     strcmp(c->name, "StartDialogForNpc") == 0) && c->argc >= 2u && c->args[0].str_val[0] &&
                    story_loaded_dialog_exists(rt, c->args[1].str_val)) {
-            if (!apply_resolved_start_dialog(rt, cbs, user, c->args[0].str_val, c->args[1].str_val)) continue;
+            if (!apply_resolved_start_dialog(rt, cbs, user, c->args[0].str_val, c->args[1].str_val,
+                                             strcmp(c->name, "SetAndStartDialog") == 0)) continue;
             ++dispatched;
         } else if (strcmp(c->name, "SetAlignmentRelation") == 0 && c->argc >= 3u && c->args[2].int_val < 0) {
             if (cbs && cbs->on_set_enemy) cbs->on_set_enemy(user, c->args[0].str_val, c->args[1].str_val);
@@ -1654,10 +1655,11 @@ static bool dispatch_rete_action_impl(div_story_runtime_t *rt, const div_osi_rt_
                ci_eq(nm, "DefaultDialog") || ci_eq(nm, "DefaultNpcDialog")) {
         if (act->arg0[0] && act->arg1[0] && story_loaded_dialog_exists(rt, act->arg1)) {
             bool is_default = ci_eq(nm, "DefaultDialog") || ci_eq(nm, "DefaultNpcDialog");
+            bool set_default = is_default || ci_eq(nm, "SetAndStartDialog");
             if (!is_default && rt) {
-                if (!apply_resolved_start_dialog(rt, cbs, user, act->arg0, act->arg1)) return false;
+                if (!apply_resolved_start_dialog(rt, cbs, user, act->arg0, act->arg1, set_default)) return false;
             } else {
-                if (rt && !div_osiris_rt_set_default_dialog(&rt->osiris_rt, act->arg0, act->arg1)) {
+                if (rt && set_default && !div_osiris_rt_set_default_dialog(&rt->osiris_rt, act->arg0, act->arg1)) {
                     fprintf(stderr, "osiris rt: failed to set default dialog for %s\n", act->arg0);
                     return false;
                 }
@@ -1752,8 +1754,7 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
                     if (!div_osiris_rt_reserve_flag(&rt->osiris_rt, flag)) { ok = false; break; }
                 } else if (act->arg0[0] && act->arg1[0] && story_loaded_dialog_exists(rt, act->arg1) &&
                            (ci_eq(nm, "DefaultDialog") || ci_eq(nm, "DefaultNpcDialog") ||
-                            ci_eq(nm, "SetAndStartDialog") || ci_eq(nm, "StartDialog") ||
-                            ci_eq(nm, "StartDialogForNpc"))) {
+                            ci_eq(nm, "SetAndStartDialog"))) {
                     if (!div_osiris_rt_reserve_default_dialog(&rt->osiris_rt, act->arg0)) { ok = false; break; }
                 }
                 if (cbs && cbs->on_start_dialog && cbs->on_resolve_dialog_target &&

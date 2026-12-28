@@ -746,7 +746,8 @@ int main(void)
         CHECK(div_osiris_rt_set_default_dialog(&ort, "NPC_Hero", "DLG_Updated"));
         const char *dd = div_osiris_rt_get_default_dialog(&ort, "npc_hero");
         CHECK(dd != NULL && strcmp(dd, "DLG_Updated") == 0);
-        CHECK(div_osiris_rt_has_fact(&ort, "NewHour"));
+        CHECK(div_osiris_rt_has_fact(&ort, "Time"));
+        CHECK(!div_osiris_rt_has_fact(&ort, "NewHour"));
     }
 
     /* A left-less NOT-AND can be an explicit rule parent. */
@@ -1756,12 +1757,18 @@ int main(void)
         div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
         CHECK(log.startdlg_calls == 1 && log.defdlg_calls == 1 && strcmp(log.last_start_dlg, "DLG_Urgent") == 0);
         dialog = div_osiris_rt_get_default_dialog(&srt->osiris_rt, "NPC_Lanilor");
+        CHECK(dialog != NULL && strcmp(dialog, "DLG_After") == 0);
+
+        strcpy(act.action_name, "SetAndStartDialog");
+        div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
+        CHECK(log.startdlg_calls == 2 && strcmp(log.last_start_dlg, "DLG_Urgent") == 0);
+        dialog = div_osiris_rt_get_default_dialog(&srt->osiris_rt, "NPC_Lanilor");
         CHECK(dialog != NULL && strcmp(dialog, "DLG_Urgent") == 0);
 
         strcpy(act.action_name, "Resurrect");
         div_story_runtime_dispatch_rete_action(srt, &act, &cbs, &log);
         CHECK(log.res_calls == 1 && strcmp(log.last_res, "NPC_Lanilor") == 0);
-        CHECK(log.rete_calls == 9);
+        CHECK(log.rete_calls == 10);
         div_story_runtime_free(srt);
         free(srt);
     }
@@ -1866,7 +1873,7 @@ int main(void)
         const div_story_callbacks_t full_cbs = {
             .on_start_dialog = log_start_dialog, .on_rete_action = log_rete
         };
-        const char *names[] = { "StartDialog", "StartDialogForNpc" };
+        const char *names[] = { "DefaultDialog", "SetAndStartDialog" };
         for (size_t i = 0u; i < 2u; ++i) {
             strcpy(nodes[1].action_name, names[i]);
             CHECK(div_story_runtime_fire_event(&full_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0,
@@ -1877,8 +1884,68 @@ int main(void)
             div_story_runtime_dispatch_rete_action(&full_rt, &act, &full_cbs, &full_log);
             CHECK(full_log.startdlg_calls == 0 && full_log.rete_calls == 0);
         }
+        const char *start_names[] = { "StartDialog", "StartDialogForNpc" };
+        for (size_t i = 0u; i < 2u; ++i) {
+            strcpy(nodes[1].action_name, start_names[i]);
+            CHECK(div_story_runtime_fire_event(&full_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0,
+                                               &full_cbs, &full_log) != DIV_OSI_RT_FIRE_OOM);
+            CHECK(full_log.startdlg_calls == (int)(2u * i + 1u) &&
+                  full_log.rete_calls == (int)(2u * i + 1u));
+            div_osi_rt_action_t act = {0};
+            strcpy(act.action_name, start_names[i]); strcpy(act.arg0, "NPC_New"); strcpy(act.arg1, "dlg_new");
+            div_story_runtime_dispatch_rete_action(&full_rt, &act, &full_cbs, &full_log);
+            CHECK(full_log.startdlg_calls == (int)(2u * i + 2u) &&
+                  full_log.rete_calls == (int)(2u * i + 2u));
+        }
         full_rt.has_story_db = false;
         div_story_runtime_free(&full_rt);
+    }
+
+    {
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        CHECK(ort != NULL);
+        for (uint32_t i = 0u; i < DIV_OSI_RT_MAX_FACTS; ++i) {
+            char fact[32];
+            (void)snprintf(fact, sizeof(fact), "Fact_%u", i);
+            CHECK(div_osiris_rt_assert_fact(ort, fact, NULL, 0));
+        }
+        CHECK(!div_osiris_rt_assert_fact(ort, "OverflowFact", NULL, 0));
+        CHECK(div_osiris_rt_has_fact(ort, "Fact_0"));
+        CHECK(!div_osiris_rt_has_fact(ort, "OverflowFact"));
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "OverflowEvent" },
+            { .id = 2u, .node_type = 7u, .action_name = "OverflowAction" }
+        };
+        div_osiris_story_db_t db = { .parsed_rete_count = 2u, .rete_graph = nodes };
+        div_osi_rt_action_t action;
+        CHECK(div_osiris_rt_fire_event(ort, &db, "OverflowEvent", NULL, 0, &action, 1) == 1u);
+        CHECK(strcmp(action.action_name, "OverflowAction") == 0);
+        CHECK(div_osiris_rt_has_fact(ort, "Fact_0"));
+        nodes[0].node_type = 1u;
+        (void)snprintf(nodes[0].name, sizeof(nodes[0].name), "%s", "OverflowDB");
+        CHECK(div_osiris_rt_fire_event(ort, &db, "OverflowDB", NULL, 0, &action, 1) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(div_osiris_rt_has_fact(ort, "Fact_0"));
+        free(ort);
+
+        div_osiris_runtime_t *fresh = calloc(1u, sizeof(*fresh));
+        CHECK(fresh != NULL);
+        nodes[0].node_type = 2u;
+        (void)snprintf(nodes[0].name, sizeof(nodes[0].name), "%s", "NewHour");
+        for (int32_t i = 0; i < 20; ++i) {
+            CHECK(div_osiris_rt_fire_event(fresh, &db, "NewHour", NULL, i, &action, 1) == 1u);
+        }
+        CHECK(fresh->fact_count == 0u);
+        CHECK(!div_osiris_rt_has_fact(fresh, "NewHour"));
+        for (uint32_t i = 0u; i < DIV_OSI_RT_MAX_FACTS + 1u; ++i) {
+            (void)snprintf(nodes[0].name, sizeof(nodes[0].name), "Transient_%u", i);
+            CHECK(div_osiris_rt_fire_event(fresh, &db, nodes[0].name, NULL, 0, &action, 1) == 1u);
+        }
+        CHECK(fresh->fact_count == 0u);
+        nodes[0].node_type = 1u;
+        (void)snprintf(nodes[0].name, sizeof(nodes[0].name), "%s", "FreshDB");
+        CHECK(div_osiris_rt_fire_event(fresh, &db, "FreshDB", NULL, 0, &action, 1) == 1u);
+        CHECK(fresh->fact_count == 1u && div_osiris_rt_has_fact(fresh, "FreshDB"));
+        free(fresh);
     }
 
     {

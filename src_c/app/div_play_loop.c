@@ -1312,10 +1312,6 @@ static void cb_story_start_dialog(void *user, const char *npc_name, const char *
     if ((ctx->story->has_dd1_dialogs || ctx->story->all_bd_dialog_count > 0u) &&
         !div_story_runtime_dialog_defined(ctx->story, ctx->sim->is_bd, dlg_name))
         return;
-    if (!div_osiris_rt_set_default_dialog(&ctx->story->osiris_rt, npc_name, dlg_name)) {
-        fprintf(stderr, "osiris rt: failed to set default dialog for %s\n", npc_name);
-        return;
-    }
     ++ctx->callbacks_fired;
 }
 
