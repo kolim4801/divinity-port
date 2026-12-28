@@ -1491,6 +1491,24 @@ int main(void)
 
     {
         div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "EvBack", .target_id = 2u },
+            { .id = 2u, .node_type = 1u, .name = "DB_Gate", .target_id = 3u },
+            { .id = 3u, .node_type = 2u, .is_proc = 1u, .name = "GateProc", .target_id = 5u },
+            { .id = 4u, .node_type = 2u, .name = "EvBack", .target_id = 5u },
+            { .id = 5u, .node_type = 4u, .left_id = 4u, .right_id = 3u, .target_id = 6u },
+            { .id = 6u, .node_type = 7u, .action_name = "BehindGate" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 6u };
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
+        div_osi_rt_action_t acts[1];
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "EvBack", NULL, 0, acts, 1u) == 0u);
+        CHECK(div_osiris_rt_assert_fact(&ort, "DB_Gate", NULL, 0));
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "EvBack", NULL, 0, acts, 1u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "BehindGate") == 0);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .name = "RouteStart", .target_id = 2u },
             { .id = 2u, .node_type = 1u, .name = "RouteDB", .target_id = 3u },
             { .id = 3u, .node_type = 7u, .action_name = "RouteAction" }

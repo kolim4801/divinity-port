@@ -791,7 +791,7 @@ static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_stor
                               (sc->flags[f->idx] & F_MARK) != 0u ||
                               (n->node_type == 1u && n->name[0] && fact_active_for_node(rt, db, n, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, arg));
                 if (active) { result = TRI_TRUE; goto pop_frame; }
-                if (f->via_target || (n->node_type == 2u && n->is_proc != 0u)) {
+                if (n->node_type == 2u && (f->via_target || n->is_proc != 0u)) {
                     f->stage = 4u;
                     uint32_t canon_idx = find_rete_index_fast(sc, n->id);
                     f->scan_i = canon_idx != UINT32_MAX ? sc->in_head[canon_idx] : UINT32_MAX;
