@@ -169,6 +169,128 @@ static void test_gr2(void)
     puts("[GR2] synthetic v6 cases passed");
 }
 
+static char batch_fixture_path[80];
+
+static void remove_batch_fixture(void)
+{
+    if (batch_fixture_path[0]) (void)remove(batch_fixture_path);
+}
+
+static void batch_fix(uint8_t *fixes, uint32_t *count, uint32_t from, uint32_t to)
+{
+    uint8_t *fix = fixes + 12 * (*count)++;
+    write_le32(fix, from);
+    write_le32(fix + 8, to);
+}
+
+static uint32_t batch_string(uint8_t *section, uint32_t *end, const char *s)
+{
+    uint32_t offset = *end;
+    size_t length = strlen(s) + 1;
+    memcpy(section + offset, s, length);
+    *end += (uint32_t)length;
+    return offset;
+}
+
+static void batch_field(uint8_t *section, uint8_t *fixes, uint32_t *count,
+                        uint32_t *end, uint32_t offset, uint32_t kind,
+                        const char *name, uint32_t type, uint32_t width)
+{
+    write_le32(section + offset, kind);
+    batch_fix(fixes, count, offset + 4, batch_string(section, end, name));
+    if (type) batch_fix(fixes, count, offset + 8, type);
+    write_le32(section + offset + 12, width);
+}
+
+static void test_gr2_batch_helper_filter(void)
+{
+    enum { SECTION_SIZE = 2048, FIX_CAPACITY = 64, ROOT_DATA = 544,
+           MESH_DATA = 552, BINDINGS = 672, VERTEX_DATA = 680,
+           VERTICES = 688, TOPOLOGY = 724, INDICES = 732 };
+    uint8_t bytes[GR2_PAYLOAD + SECTION_SIZE + FIX_CAPACITY * 12] = {0};
+    uint8_t *section = bytes + GR2_PAYLOAD;
+    uint8_t *fixes = section + SECTION_SIZE;
+    uint32_t fix_count = 0, end = 744;
+    const char *names[] = {"Bone01", "body", "Bip01_Pelvis", "bone_mesh", "sword", "bone_armor"};
+    const uint32_t binding_counts[] = {1, 2, 1, 2, 1, 1};
+    const uint8_t magic[] = {0xb8,0x67,0xb0,0xca,0xf8,0x6d,0xb1,0x0f,
+                             0x84,0x72,0x8c,0x7e,0x5e,0x19,0x00,0x1e};
+    memcpy(bytes, magic, sizeof magic);
+    write_le32(bytes + 16, GR2_PAYLOAD);
+    write_le32(bytes + 32, 6);
+    write_le32(bytes + 44, GR2_SECTIONS_OFFSET);
+    write_le32(bytes + 48, 1);
+    write_le32(bytes + 56, 0);
+    write_le32(bytes + 64, ROOT_DATA);
+    write_le32(bytes + GR2_TABLE + 4, GR2_PAYLOAD);
+    write_le32(bytes + GR2_TABLE + 8, SECTION_SIZE);
+    write_le32(bytes + GR2_TABLE + 12, SECTION_SIZE);
+    write_le32(bytes + GR2_TABLE + 28, GR2_PAYLOAD + SECTION_SIZE);
+
+    /* Each type descriptor is a sequence of 32-byte fields and a zero terminator. */
+    batch_field(section, fixes, &fix_count, &end, 0, 3, "Meshes", 64, 0);
+    batch_field(section, fixes, &fix_count, &end, 64, 8, "Name", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 96, 3, "BoneBindings", 224, 0);
+    batch_field(section, fixes, &fix_count, &end, 128, 2, "PrimaryVertexData", 288, 0);
+    batch_field(section, fixes, &fix_count, &end, 160, 2, "PrimaryTopology", 416, 0);
+    batch_field(section, fixes, &fix_count, &end, 224, 8, "BoneName", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 288, 3, "Vertices", 352, 0);
+    batch_field(section, fixes, &fix_count, &end, 352, 10, "Position", 0, 3);
+    batch_field(section, fixes, &fix_count, &end, 416, 3, "Indices", 480, 0);
+    batch_field(section, fixes, &fix_count, &end, 480, 20, "Index", 0, 0);
+    write_le32(section + ROOT_DATA, 6);
+    batch_fix(fixes, &fix_count, ROOT_DATA + 4, MESH_DATA);
+    for (uint32_t i = 0; i < 6; ++i) {
+        uint32_t mesh = MESH_DATA + 20 * i;
+        batch_fix(fixes, &fix_count, mesh, batch_string(section, &end, names[i]));
+        write_le32(section + mesh + 4, binding_counts[i]);
+        batch_fix(fixes, &fix_count, mesh + 8, BINDINGS);
+        batch_fix(fixes, &fix_count, mesh + 12, VERTEX_DATA);
+        batch_fix(fixes, &fix_count, mesh + 16, TOPOLOGY);
+    }
+    write_le32(section + VERTEX_DATA, 3);
+    batch_fix(fixes, &fix_count, VERTEX_DATA + 4, VERTICES);
+    write_le32(section + VERTICES + 12, 0x3f800000u);
+    write_le32(section + VERTICES + 28, 0x3f800000u);
+    write_le32(section + TOPOLOGY, 3);
+    batch_fix(fixes, &fix_count, TOPOLOGY + 4, INDICES);
+    write_le32(section + INDICES + 4, 1);
+    write_le32(section + INDICES + 8, 2);
+    CHECK(end <= SECTION_SIZE && fix_count <= FIX_CAPACITY);
+    uint32_t size = GR2_PAYLOAD + SECTION_SIZE + fix_count * 12;
+    write_le32(bytes + 36, size);
+    write_le32(bytes + GR2_TABLE + 32, fix_count);
+
+#ifdef _WIN32
+    snprintf(batch_fixture_path, sizeof batch_fixture_path, "./bd_batch_%ld.gr2", (long)_getpid());
+#else
+    snprintf(batch_fixture_path, sizeof batch_fixture_path, "./bd_batch_%ld.gr2", (long)getpid());
+#endif
+    FILE *file = fopen(batch_fixture_path, "wbx");
+    CHECK(file != NULL);
+    if (atexit(remove_batch_fixture) != 0) {
+        (void)fclose(file);
+        remove_batch_fixture();
+        CHECK(false);
+    }
+    CHECK(fwrite(bytes, 1, size, file) == size);
+    CHECK(fclose(file) == 0);
+    div_bd_mesh_t meshes[6] = {0};
+    uint32_t ordinals[6] = {0}, count = 0;
+    div_status_t status = div_bd_gr2_load_mesh_batch_file(batch_fixture_path, meshes, ordinals,
+                                                         6, &count, false, true);
+    CHECK(remove(batch_fixture_path) == 0);
+    batch_fixture_path[0] = '\0';
+    OK(status);
+    CHECK(count == 4);
+    CHECK(ordinals[0] == 1 && ordinals[1] == 3 && ordinals[2] == 4 && ordinals[3] == 5);
+    CHECK(strcmp(meshes[0].name, "body") == 0 && meshes[0].bone_binding_count == 2);
+    CHECK(strcmp(meshes[1].name, "bone_mesh") == 0 && meshes[1].bone_binding_count == 2);
+    CHECK(strcmp(meshes[2].name, "sword") == 0 && meshes[2].bone_binding_count == 1);
+    CHECK(strcmp(meshes[3].name, "bone_armor") == 0 && meshes[3].bone_binding_count == 1);
+    for (uint32_t i = 0; i < count; ++i) div_bd_gr2_free_mesh(&meshes[i]);
+}
+
 static void test_joint_palette(void)
 {
     enum { BONE_COUNT = 36 };
@@ -505,6 +627,7 @@ int main(void)
 {
     test_textured_mesh_and_ring();
     test_gr2();
+    test_gr2_batch_helper_filter();
     test_joint_palette();
     test_act_staging();
     test_render_and_png();

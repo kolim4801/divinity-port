@@ -332,6 +332,23 @@ static bool mesh_contains(const char *s, const char *needle)
     return false;
 }
 
+static bool is_skeleton_helper_name(const char *name)
+{
+    static const char *const digit_prefixes[] = {"bone", "bone_bw", "bone_sw", "bone_tail_", "bip", "connectbone"};
+    for (size_t i=0; i<sizeof digit_prefixes/sizeof digit_prefixes[0]; ++i) {
+        const char *a=name, *b=digit_prefixes[i];
+        while (*a && *b && tolower((unsigned char)*a)==*b) { ++a; ++b; }
+        if (!*b && (isdigit((unsigned char)*a) || (i==4 && *a==' '))) return true;
+    }
+    const char *prefixes[] = {"d bone ", "w-bone-"};
+    for (size_t i=0; i<sizeof prefixes/sizeof prefixes[0]; ++i) {
+        const char *a=name, *b=prefixes[i];
+        while (*a && *b && tolower((unsigned char)*a)==*b) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return mesh_contains(name," bip ");
+}
+
 static bool try_extract_mesh_isolated(reader_t *r, object_t mesh_obj, const char *name, div_bd_mesh_t *out_mesh)
 {
     jmp_buf saved; memcpy(&saved, &r->error, sizeof saved);
@@ -353,13 +370,15 @@ static bool try_batch_mesh(reader_t *r, array_t meshes, uint32_t i, bool multi_b
     if (setjmp(r->error)) { memcpy(&r->error, &saved, sizeof saved); return false; }
     object_t mesh=item(r,meshes,i); field_t nf=field(r,mesh,"Name");
     const char *name=nf.kind==STRING ? str(r,pointer(r,nf.data)) : NULL;
+    bool single_bone=array(r,mesh,"BoneBindings").count<=1;
     if (skip_variants && name && (mesh_contains(name,"pad_ medium") || mesh_contains(name,"pad_big") ||
+        (single_bone && is_skeleton_helper_name(name)) ||
         (strlen(name)>=5 && (tolower((unsigned char)name[0])=='i') &&
          (tolower((unsigned char)name[1])=='m') && (tolower((unsigned char)name[2])=='p') &&
          (tolower((unsigned char)name[3])=='r' || tolower((unsigned char)name[3])=='s') && name[4]=='_'))) {
         memcpy(&r->error, &saved, sizeof saved); return false;
     }
-    if (multi_bone_only && array(r,mesh,"BoneBindings").count<=1) {
+    if (multi_bone_only && single_bone) {
         memcpy(&r->error, &saved, sizeof saved); return false;
     }
     bool ok=try_extract_mesh_isolated(r,mesh,name,out_mesh);
