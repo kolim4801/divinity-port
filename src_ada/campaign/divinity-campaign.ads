@@ -68,6 +68,7 @@ package Divinity.Campaign with Preelaborate is
    procedure Apply_Shared_Heal
      (Target_Slot : Player_Index; Amount : U32; Status : out I32);
    procedure Restore_Soul_Forged (Restore_HP : U32; Status : out I32);
+   procedure Sync_Soul_Forge (HP, Max_HP : U32; Status : out I32);
    procedure Get_Party_Member
      (Slot : Player_Index; Member : out Party_Member_State);
    procedure Get_Soul_Forge_State

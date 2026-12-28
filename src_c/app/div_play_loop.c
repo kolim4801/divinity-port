@@ -1290,6 +1290,9 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             if (div_ada_campaign_stage_act(act,0,act,0,0)!=DIV_OK ||
                 div_ada_campaign_validate_and_commit_act(1,1,1,&active_act,&gen)!=DIV_OK) goto done;
         }
+        if (sim.dk_joined && sim.hero.max_hp > 0)
+            (void)div_ada_campaign_soulforge_sync(sim.hero.hp > 0 ? (uint32_t)sim.hero.hp : 0u,
+                                                  (uint32_t)sim.hero.max_hp);
     }
     (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
     (void)div_world_sim_stream_retail_population(&sim,&p.retail_pop,1536.0);

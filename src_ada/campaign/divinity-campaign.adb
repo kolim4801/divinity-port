@@ -40,8 +40,8 @@ package body Divinity.Campaign is
      (Active => False, Alive => False, Role => Role_None, Owner => 0,
       Doll => Doll_None, HP => 0, Max_HP => 0);
    Initial_Party : constant Party_Array :=
-     [0 => (True, True, Role_Paladin, 0, Doll_None, 1, 1),
-      1 => (True, True, Role_Death_Knight, 1, Doll_None, 1, 1),
+     [0 => (True, True, Role_Paladin, 0, Doll_None, 100, 100),
+      1 => (True, True, Role_Death_Knight, 1, Doll_None, 100, 100),
       others => (False, False, Role_None, 0, Doll_None, 0, 0)];
 
    Empty_Act : constant Act_Commit_State :=
@@ -69,7 +69,7 @@ package body Divinity.Campaign is
       Pending : Act_Commit_State := Empty_Act;
       Party : Party_Array := Initial_Party;
       Soul_Forge_Active : Boolean := True;
-      Shared_HP, Shared_Max_HP : U32 := 1;
+      Shared_HP, Shared_Max_HP : U32 := 100;
       Leader : Human_Slot := Human_Slot'First;
       Pause_Mask : U32 := 0;
       Dialogue : Dialogue_State;
@@ -80,10 +80,10 @@ package body Divinity.Campaign is
      (Id => Campaign_BD, Rules_Flags => Rule_Classic,
       Committed => (1, 0, 0, 0, 0, 1), Stage => Stage_Idle,
       Pending => (1, 0, 0, 0, 0, 0),
-      Party => [0 => (True, True, Role_Paladin, 0, Doll_None, 1, 1),
-                1 => (True, True, Role_Death_Knight, 1, Doll_None, 1, 1),
+      Party => [0 => (True, True, Role_Paladin, 0, Doll_None, 100, 100),
+                1 => (True, True, Role_Death_Knight, 1, Doll_None, 100, 100),
                 others => (False, False, Role_None, 0, Doll_None, 0, 0)],
-      Soul_Forge_Active => True, Shared_HP => 1, Shared_Max_HP => 1,
+      Soul_Forge_Active => True, Shared_HP => 100, Shared_Max_HP => 100,
       Leader => Human_Slot'First, Pause_Mask => 0,
       Dialogue => (False, 0, 0, [others => 0]),
       Summon_Unlocked => False, Encounter_Allows_Dolls => False);
@@ -302,6 +302,24 @@ package body Divinity.Campaign is
       end if;
       Status := Div_Ok;
    end Apply_Shared_Damage;
+
+   procedure Sync_Soul_Forge (HP, Max_HP : U32; Status : out I32) is
+      Clamped_HP : U32;
+   begin
+      if Max_HP = 0 then
+         Status := Div_Err_Invalid;
+         return;
+      end if;
+      Clamped_HP := U32'Min (HP, Max_HP);
+      Data.Shared_Max_HP := Max_HP;
+      Data.Shared_HP := Clamped_HP;
+      for Slot in Human_Slot loop
+         Data.Party (Slot).Max_HP := Max_HP;
+         Data.Party (Slot).HP := Clamped_HP;
+         Data.Party (Slot).Alive := Clamped_HP /= 0;
+      end loop;
+      Status := Div_Ok;
+   end Sync_Soul_Forge;
 
    procedure Apply_Shared_Heal
      (Target_Slot : Player_Index; Amount : U32; Status : out I32)

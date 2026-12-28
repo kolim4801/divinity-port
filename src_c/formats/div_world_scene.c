@@ -1262,11 +1262,24 @@ bool div_world_scene_is_walkable(div_world_scene_t *scene, int64_t wx, int64_t w
 void div_world_scene_find_default_spawn(div_world_scene_t *scene, bool is_bd, int64_t *out_wx, int64_t *out_wy)
 {
     int32_t tx, ty;
-    int64_t x = 118 * 64 + 32, y = 304 * 64 + 16;
+    int64_t x = 93 * 64 + 32, y = 73 * 64 + 16;
     if (is_bd) {
         if (div_world_scene_find_shroud_center(scene, &tx, &ty) && ty > 300) {
             x = 171 * 64 + 32; y = 586 * 64 + 16;
         } else { x = 443 * 64 + 16; y = 61 * 64 + 24; }
+    } else if (scene && !div_world_scene_is_walkable(scene, x, y, false)) {
+        bool found = false;
+        for (int r = 1; r <= 8 && !found; ++r) {
+            for (int dy = -r; dy <= r && !found; ++dy) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (dx != -r && dx != r && dy != -r && dy != r) continue;
+                    int64_t cx = (93 + dx) * 64 + 32, cy = (73 + dy) * 64 + 16;
+                    if (div_world_scene_is_walkable(scene, cx, cy, false)) {
+                        x = cx; y = cy; found = true; break;
+                    }
+                }
+            }
+        }
     }
     if (out_wx) *out_wx = x;
     if (out_wy) *out_wy = y;

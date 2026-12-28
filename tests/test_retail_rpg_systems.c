@@ -104,6 +104,7 @@ static void test_bd_doll_battlefield_soulforge(void)
     div_ada_campaign_reset(DIV_CAMPAIGN_BD);
     sim.hero.hp = 1;
     sim.dk_hero.hp = 1;
+    CHECK(div_ada_campaign_soulforge_sync(1u, (uint32_t)sim.hero.max_hp) == DIV_OK);
     for (uint32_t i = 0; i < sim.entity_count; ++i) {
         if (sim.entities[i].kind == DIV_ENT_ENEMY) {
             sim.entities[i].x = sim.x + 10.0;

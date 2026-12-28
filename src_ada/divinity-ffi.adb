@@ -833,6 +833,15 @@ package body Divinity.FFI is
       when others => return Div_Err_Internal;
    end Campaign_Soulforge_Damage;
 
+   function Campaign_Soulforge_Sync (HP, Max_HP : U32) return I32 is
+      Status : I32;
+   begin
+      Campaign.Sync_Soul_Forge (HP, Max_HP, Status);
+      return Status;
+   exception
+      when others => return Div_Err_Internal;
+   end Campaign_Soulforge_Sync;
+
    procedure Legacy_Reset is
    begin
       Legacy.Reset;

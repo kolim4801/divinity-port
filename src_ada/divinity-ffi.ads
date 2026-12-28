@@ -348,6 +348,8 @@ package Divinity.FFI with Preelaborate is
      (Target_Slot, Amount : U32; Out_Lethal_Both, Out_Shared_Hp : System.Address)
       return I32
      with Export, Convention => C, External_Name => "div_ada_campaign_soulforge_damage";
+   function Campaign_Soulforge_Sync (HP, Max_HP : U32) return I32
+     with Export, Convention => C, External_Name => "div_ada_campaign_soulforge_sync";
    function Campaign_Digest (Out_Hash : System.Address) return I32
      with Export, Convention => C, External_Name => "div_ada_campaign_digest";
 

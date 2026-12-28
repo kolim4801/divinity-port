@@ -326,6 +326,7 @@ int32_t div_ada_campaign_validate_and_commit_act(uint32_t assets_ok, uint32_t st
                                                  uint32_t *out_generation);
 int32_t div_ada_campaign_soulforge_damage(uint32_t target_slot, uint32_t amount,
                                            uint32_t *out_lethal_both, uint32_t *out_shared_hp);
+int32_t div_ada_campaign_soulforge_sync(uint32_t hp, uint32_t max_hp);
 int32_t div_ada_campaign_digest(div_sha256_t *out_hash);
 
 void div_ada_legacy_reset(void);
