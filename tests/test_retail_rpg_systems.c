@@ -195,6 +195,24 @@ static void test_traps_levers_and_v4_save(void)
     remove(save_path);
     div_world_sim_free(&loaded);
     div_world_sim_free(&sim);
+
+    div_world_sim_init(&sim, true, true, 0.0, 0.0);
+    sim.hero.max_hp = 120; sim.hero.hp = 100;
+    sim.dk_hero.max_hp = 100; sim.dk_hero.hp = 60;
+    memset(&loaded, 0, sizeof loaded);
+    loaded.is_bd = true;
+    CHECK(div_world_sim_save_file(&sim, NULL, save_path) == DIV_OK);
+    CHECK(div_world_sim_load_file(&loaded, NULL, save_path) == DIV_OK);
+    CHECK(loaded.hero.hp == 100 && loaded.dk_hero.hp == 60);
+    remove(save_path);
+    div_world_sim_free(&loaded);
+    div_world_sim_free(&sim);
+
+    div_world_sim_init(&sim, true, true, 0.0, 0.0); sim.dk_joined = true;
+    sim.hero.max_hp = 120; sim.hero.hp = 80; sim.dk_hero.max_hp = 100; sim.dk_hero.hp = 80;
+    sim.hero.stat_points = 1;
+    CHECK(div_world_sim_allocate_stat(&sim, 3u));
+    CHECK(sim.hero.hp == 92 && sim.dk_hero.hp == 92); div_world_sim_free(&sim);
 }
 
 int main(void)

@@ -273,6 +273,17 @@ static void sync_bd_soulforge(div_world_sim_t *s, bool use_dk) {
  s->dk_hero.hp = hp < s->dk_hero.max_hp ? hp : s->dk_hero.max_hp;
  (void)div_ada_campaign_soulforge_sync((uint32_t)hp, (uint32_t)max_hp);
 }
+static void sync_bd_soulforge_ada_only(div_world_sim_t *s) {
+ if (!s || !s->is_bd || !s->dk_joined) return;
+ if (s->hero.hp < 0) s->hero.hp = 0;
+ if (s->hero.hp > s->hero.max_hp) s->hero.hp = s->hero.max_hp;
+ if (s->dk_hero.hp < 0) s->dk_hero.hp = 0;
+ if (s->dk_hero.hp > s->dk_hero.max_hp) s->dk_hero.hp = s->dk_hero.max_hp;
+ int32_t max_hp = s->hero.max_hp < s->dk_hero.max_hp ? s->hero.max_hp : s->dk_hero.max_hp;
+ if (max_hp < 1) max_hp = 1;
+ int32_t hp = s->hero.hp < s->dk_hero.hp ? s->hero.hp : s->dk_hero.hp;
+ (void)div_ada_campaign_soulforge_sync((uint32_t)hp, (uint32_t)max_hp);
+}
 static void apply_bd_soulforge_damage(div_world_sim_t *s, bool dk_ctrl, int dmg) {
  if (dmg <= 0) return;
  uint32_t lethal = 0, shp = 0;
@@ -1913,7 +1924,7 @@ if (version == 6u || version == 7u) {
             }
         }
     }
-    sync_bd_soulforge(s, false);
+    sync_bd_soulforge_ada_only(s);
     status = DIV_OK;
 done:
     if (probe_only && status == DIV_OK && out_file_id) *out_file_id = fid;
