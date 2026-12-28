@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -698,7 +701,7 @@ static void test_inventory_64_and_v6_save(void)
 
 static void test_save_names_and_thumbs(void)
 {
-    const char *bad[] = {"", "../evil", "a/b", "a\\b", ".hidden", "foo..bar", "bad:name", "end.", "end ", "\x01" "bad"};
+    const char *bad[] = {"", "../evil", "a/b", "a\\b", ".hidden", "foo..bar", "bad:name", "end.", "end ", ("\x01" "bad")};
     CHECK(!div_ui_valid_save_name(NULL));
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) CHECK(!div_ui_valid_save_name(bad[i]));
     CHECK(!div_ui_valid_save_name("NUL.divs1"));
