@@ -223,6 +223,34 @@ int main(void)
     CHECK(div_story_runtime_fire_event(&rt, DIV_OSI_EV_GLOBAL_FLAG_SET, "FL_Syn", 1, 0, &cbs, &log) == 1u);
     CHECK(log.flag_calls == 1);
 
+    /* Exercise compiled RETE graph runtime: Event -> AND join -> Rule action + NOT-AND + flag/defdlg */
+    {
+        div_osiris_rete_node_t syn_nodes[5];
+        memset(syn_nodes, 0, sizeof(syn_nodes));
+        syn_nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .target_id = 3u, .name = "NewHour" };
+        syn_nodes[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 1u, .target_id = 3u, .name = "Time" };
+        syn_nodes[2] = (div_osiris_rete_node_t){ .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u, .target_id = 4u };
+        syn_nodes[3] = (div_osiris_rete_node_t){ .id = 4u, .node_type = 7u, .left_id = 3u, .action_name = "UpdateTime" };
+        syn_nodes[4] = (div_osiris_rete_node_t){ .id = 5u, .node_type = 5u, .left_id = 1u, .right_id = 2u, .target_id = 4u };
+        div_osiris_story_db_t rdb = { .parsed_rete_count = 5u, .rete_graph = syn_nodes };
+        div_osiris_runtime_t ort;
+        div_osiris_rt_init(&ort);
+        div_osi_rt_action_t acts[8];
+        /* Only Time active -> AND does not fire */
+        CHECK(div_osiris_rt_fire_event(&ort, &rdb, "Time", NULL, 12, acts, 8) == 0u);
+        /* Now NewHour fires -> AND fires UpdateTime rule! */
+        uint32_t nf = div_osiris_rt_fire_event(&ort, &rdb, "NewHour", NULL, 13, acts, 8);
+        CHECK(nf == 1u && strcmp(acts[0].action_name, "UpdateTime") == 0);
+        CHECK(ort.total_rules_fired == 1u && ort.total_steps > 0u && ort.total_steps <= DIV_OSI_RT_MAX_STEPS);
+        int32_t fval = 0;
+        div_osiris_rt_set_flag(&ort, "QUEST_FLAG_SYN", 7);
+        CHECK(div_osiris_rt_get_flag(&ort, "quest_flag_syn", &fval) && fval == 7);
+        div_osiris_rt_set_default_dialog(&ort, "NPC_Hero", "DLG_Updated");
+        const char *dd = div_osiris_rt_get_default_dialog(&ort, "npc_hero");
+        CHECK(dd != NULL && strcmp(dd, "DLG_Updated") == 0);
+        CHECK(div_osiris_rt_has_fact(&ort, "NewHour"));
+    }
+
     div_story_runtime_free(&rt);
     free(b.data);
     divinity_final();

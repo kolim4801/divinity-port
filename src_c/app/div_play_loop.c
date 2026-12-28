@@ -797,18 +797,94 @@ static void cb_story_add_xp(void *user, int32_t xp)
     ++ctx->callbacks_fired;
 }
 
-static void cb_story_noop_dialog(void *user, const char *a, const char *b) { (void)a; (void)b; if (user) ++((story_cb_ctx_t *)user)->callbacks_fired; }
-static void cb_story_noop_flag(void *user, const char *a, int32_t b) { (void)a; (void)b; if (user) ++((story_cb_ctx_t *)user)->callbacks_fired; }
+static void cb_story_start_dialog(void *user, const char *npc_name, const char *dlg_name)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !npc_name || !npc_name[0] || !dlg_name || !dlg_name[0]) return;
+    div_osiris_rt_set_default_dialog(&ctx->story->osiris_rt, npc_name, dlg_name);
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_set_flag(void *user, const char *flag_name, int32_t val)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !flag_name || !flag_name[0]) return;
+    div_osiris_rt_set_flag(&ctx->story->osiris_rt, flag_name, val);
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_resurrect(void *user, const char *npc_name)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !npc_name || !npc_name[0]) return;
+    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[i];
+        if (e->name[0] && strstr(npc_name, e->name) != NULL && !e->alive) {
+            e->alive = true;
+            e->hp = e->max_hp > 0 ? e->max_hp : 50;
+        }
+    }
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_open_door(void *user, const char *obj_name)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !obj_name || !obj_name[0]) return;
+    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[i];
+        if (e->kind == DIV_ENT_DOOR && e->name[0] && strstr(obj_name, e->name) != NULL) {
+            e->open = true;
+            e->lock_level = 0u;
+        }
+    }
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_set_enemy(void *user, const char *npc_name, const char *alignment)
+{
+    story_cb_ctx_t *ctx = user;
+    (void)alignment;
+    if (!ctx || !npc_name || !npc_name[0]) return;
+    for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
+        div_sim_entity_t *e = &ctx->sim->entities[i];
+        if (e->name[0] && strstr(npc_name, e->name) != NULL && e->kind == DIV_ENT_NPC) {
+            e->kind = DIV_ENT_ENEMY;
+            e->aggro = true;
+            if (e->atk <= 0) e->atk = 8;
+        }
+    }
+    ++ctx->callbacks_fired;
+}
+
+static void cb_story_teleport(void *user, const char *target_name)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !target_name || !target_name[0] || !ctx->p) return;
+    const div_location_entry_t *loc = div_locations_find(&ctx->p->retail_data.locations, target_name);
+    if (loc && loc->x > 0 && loc->y > 0) {
+        ctx->sim->x = (double)loc->x;
+        ctx->sim->y = (double)loc->y;
+        ctx->sim->dkx = ctx->sim->x - 32.0;
+        ctx->sim->dky = ctx->sim->y;
+        ctx->sim->path_len = ctx->sim->path_idx = 0u;
+    }
+    ++ctx->callbacks_fired;
+}
 
 static div_story_callbacks_t make_story_cbs(void)
 {
     return (div_story_callbacks_t){
         .on_set_hp = cb_story_set_hp,
+        .on_resurrect = cb_story_resurrect,
         .on_set_trader = cb_story_set_trader,
         .on_quest_update = cb_story_quest_update,
         .on_add_xp = cb_story_add_xp,
-        .on_start_dialog = cb_story_noop_dialog,
-        .on_set_flag = cb_story_noop_flag
+        .on_teleport = cb_story_teleport,
+        .on_start_dialog = cb_story_start_dialog,
+        .on_set_enemy = cb_story_set_enemy,
+        .on_open_door = cb_story_open_door,
+        .on_set_flag = cb_story_set_flag
     };
 }
 
@@ -1364,6 +1440,9 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         story_cb_ctx_t sctx = {&p, &sim, &story, 0};
         div_story_callbacks_t cbs = make_story_cbs();
         (void)div_story_runtime_execute_init_goals(&story, &cbs, &sctx);
+        (void)div_osiris_rt_fire_event(&story.osiris_rt, story.has_story_db ? &story.story_db : NULL,
+                                       "StoryStarts", NULL, 0, NULL, 0u);
+        (void)div_story_runtime_fire_event(&story, DIV_OSI_EV_NEW_HOUR, "Time", 0, 0, &cbs, &sctx);
         if (story.has_story_db && story.story_db.xp_table_count > 0u)
             div_world_sim_apply_xp_table(&sim, story.story_db.xp_table, story.story_db.xp_table_count);
     }
@@ -2021,8 +2100,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         }
     }
     result=(resize_failed || present_failed || coop.diverged)?1:0;
-    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u story_goals=%u story_init_calls=%u story_events=%u retail_props=%u retail_locs=%u retail_regs=%u retail_traps=%u retail_itemgen=%u retail_books=%u retail_telp=%u retail_qlog=%u retail_agents=%u retail_osiris_names=%u retail_font=%u retail_roofs=%u retail_collide=%u retail_automap=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
-           frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,story.has_story_db?story.story_db.goal_count:0u,story.init_calls_dispatched,story.events_dispatched,
+    printf("interactive_frames=%u player=(%.0f,%.0f) hp=%d/%d level=%d xp=%d gold=%d kills=%u quests_done=%u osiris_rules=%u story_goals=%u rete_nodes=%u rete_fires=%u story_init_calls=%u story_events=%u retail_props=%u retail_locs=%u retail_regs=%u retail_traps=%u retail_itemgen=%u retail_books=%u retail_telp=%u retail_qlog=%u retail_agents=%u retail_osiris_names=%u retail_font=%u retail_roofs=%u retail_collide=%u retail_automap=%u mode=%s audio_frames=%" PRIu64 " audio_rms=%.4f modals_opened=%u saves=%u borders=%u map=%u entities=%u coop_mode=%s coop_ticks=%u coop_checkpoints_ok=%u coop_diverged=%d script_cmds=%u\n",
+           frame,sim.x,sim.y,sim.hero.hp,sim.hero.max_hp,sim.hero.level,sim.hero.xp,sim.hero.gold,sim.kills,div_story_runtime_completed_count(&story),story.osiris_rules_executed,story.has_story_db?story.story_db.goal_count:0u,story.has_story_db?story.story_db.parsed_rete_count:0u,story.osiris_rt.total_rules_fired,story.init_calls_dispatched,story.events_dispatched,
            p.retail_data.props.count,p.retail_data.locations.count,p.retail_data.regions.count,p.retail_data.traps.count,p.retail_data.itemgen.count,p.retail_data.books.count,p.retail_data.telpstates.count,p.retail_data.quest_log.count,
            p.retail_pop.agent_count,p.retail_pop.osiris_name_count,
            p.retail_gfx.has_font?1u:0u,p.retail_gfx.roofs.count,p.retail_gfx.collide.count,p.retail_gfx.has_automap?1u:0u,

@@ -5,6 +5,7 @@
 #include "divinity/abi.h"
 #include "divinity/formats.h"
 #include "divinity/osiris.h"
+#include "div_osiris_runtime.h"
 
 #define DIV_STORY_MAX_QUESTS 16u
 
@@ -45,6 +46,7 @@ typedef struct {
     uint32_t compiled_func_count, compiled_rete_count;
     bool has_story_db;
     div_osiris_story_db_t story_db;
+    div_osiris_runtime_t osiris_rt;
     uint32_t init_calls_dispatched;
     uint32_t events_dispatched;
     bool has_dd1_dialogs;

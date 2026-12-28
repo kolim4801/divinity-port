@@ -693,6 +693,7 @@ static void build_story_indices(div_osiris_story_db_t *db)
 void div_story000_db_free(div_osiris_story_db_t *db)
 {
     if (!db) return;
+    free(db->rete_graph);
     free(db->goals);
     free(db->calls);
     free(db->npc_dialogs);
@@ -700,6 +701,88 @@ void div_story000_db_free(div_osiris_story_db_t *db)
     free(db->npc_attrs);
     free(db->quest_events);
     memset(db, 0, sizeof(*db));
+}
+
+static uint32_t scan_xstr_inline(const uint8_t *buf, size_t start, size_t end,
+                                 char *out, size_t cap, size_t *out_next)
+{
+    if (start >= end) return 0u;
+    const uint8_t *nul = memchr(buf + start, DIV_OSIRIS_XOR_KEY, end - start);
+    if (!nul) return 0u;
+    size_t n = (size_t)(nul - (buf + start));
+    if (n >= cap) return 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        uint8_t c = buf[start + i] ^ DIV_OSIRIS_XOR_KEY;
+        if (c < 0x20u || c > 0x7eu) return 0u;
+        out[i] = (char)c;
+    }
+    out[n] = '\0';
+    if (out_next) *out_next = start + n + 1u;
+    return 1u;
+}
+
+static void parse_rete_graph_section(const uint8_t *buf, size_t start, size_t end,
+                                     div_osiris_story_db_t *db)
+{
+    if (!buf || !db || start + 16u >= end) return;
+    uint32_t cap = 0u;
+    if (db->rete_node_count > 0u && db->rete_node_count <= 65536u) {
+        cap = db->rete_node_count < 16384u ? db->rete_node_count : 16384u;
+    } else {
+        cap = 1024u;
+    }
+    div_osiris_rete_node_t *nodes = calloc(cap, sizeof(*nodes));
+    if (!nodes) return;
+
+    size_t q = start + ((buf[start] == 1u) ? 9u : ((buf[start] == 2u) ? 13u : 0u));
+    uint32_t next_id = 1u, count = 0u;
+    while (q + 10u < end && count < cap) {
+        uint8_t nt = buf[q];
+        if (nt >= 1u && nt <= 8u && read_le32(buf + q + 1u) == next_id) {
+            uint32_t ref = read_le32(buf + q + 5u);
+            char nm[48];
+            size_t body = 0u;
+            if (ref <= 5000u && scan_xstr_inline(buf, q + 9u, end, nm, sizeof(nm), &body)) {
+                div_osiris_rete_node_t *rn = &nodes[count++];
+                memset(rn, 0, sizeof(*rn));
+                rn->id = next_id++;
+                rn->node_type = nt;
+                rn->ref = ref;
+                copy_cstr(rn->name, sizeof(rn->name), nm);
+                if ((nt == 1u || nt == 2u) && body + 5u <= end) {
+                    uint32_t ec = read_le32(buf + body + 1u);
+                    if (ec > 0u && ec <= 4096u && body + 5u + (size_t)ec * 12u <= end) {
+                        rn->edge_count = ec > 255u ? 255u : (uint8_t)ec;
+                        rn->target_id = read_le32(buf + body + 5u);
+                    }
+                } else if ((nt == 4u || nt == 5u) && body + 28u <= end) {
+                    rn->target_id = read_le32(buf + body);
+                    rn->left_id = read_le32(buf + body + 12u);
+                    rn->right_id = read_le32(buf + body + 20u);
+                } else if (nt == 6u && body + 16u <= end) {
+                    rn->target_id = read_le32(buf + body);
+                    rn->left_id = read_le32(buf + body + 12u);
+                } else if (nt == 7u && body + 41u <= end) {
+                    rn->left_id = read_le32(buf + body + 12u);
+                    uint32_t act_cnt = read_le32(buf + body + 37u);
+                    if (act_cnt > 0u && act_cnt <= 64u) {
+                        char anm[48];
+                        if (scan_xstr_inline(buf, body + 41u, end, anm, sizeof(anm), NULL) && anm[0])
+                            copy_cstr(rn->action_name, sizeof(rn->action_name), anm);
+                    }
+                }
+                q = body;
+                continue;
+            }
+        }
+        ++q;
+    }
+    if (count == 0u) {
+        free(nodes);
+        return;
+    }
+    db->rete_graph = nodes;
+    db->parsed_rete_count = count;
 }
 
 div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
@@ -739,6 +822,7 @@ div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
         div_story000_db_free(out_db);
         return DIV_ERR_INVALID;
     }
+    parse_rete_graph_section(buf, out_db->funcs_end_offset, out_db->goals_start_offset, out_db);
     build_story_indices(out_db);
     return DIV_OK;
 }

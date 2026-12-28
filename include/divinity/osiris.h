@@ -184,12 +184,27 @@ typedef struct {
 } div_osiris_quest_event_bind_t;
 
 typedef struct {
+    uint32_t id;
+    uint8_t node_type; /* 1=DB/Query, 2=Event/Proc, 3=Builtin, 4=And, 5=NotAnd, 6=RelOp, 7=Rule, 8=Special */
+    uint8_t edge_count;
+    uint16_t reserved;
+    uint32_t ref;
+    uint32_t target_id;
+    uint32_t left_id;
+    uint32_t right_id;
+    char name[48];
+    char action_name[48];
+} div_osiris_rete_node_t;
+
+typedef struct {
     div_osiris_story_info_t info;
     uint32_t func_count;
     uint32_t rete_node_count;
     size_t funcs_end_offset;
     size_t goals_start_offset;
     size_t goals_end_offset;
+    uint32_t parsed_rete_count;
+    div_osiris_rete_node_t *rete_graph;
     uint32_t goal_count;
     div_osiris_goal_record_t *goals;
     uint32_t call_count;
@@ -215,7 +230,8 @@ typedef enum {
     DIV_OSI_EV_REGION_ENTERED = 5,
     DIV_OSI_EV_GLOBAL_FLAG_SET = 6,
     DIV_OSI_EV_OBJECT_USED = 7,
-    DIV_OSI_EV_TELEPORT = 8
+    DIV_OSI_EV_TELEPORT = 8,
+    DIV_OSI_EV_NEW_HOUR = 9
 } div_osiris_engine_event_t;
 
 typedef struct {

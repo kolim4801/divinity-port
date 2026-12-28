@@ -1130,6 +1130,13 @@ static bool ci_eq(const char *a, const char *b)
 const div_osiris_npc_dialog_bind_t *div_story_runtime_find_npc_dialog(const div_story_runtime_t *rt, const char *npc_name)
 {
     if (!rt || !rt->has_story_db || !npc_name || !npc_name[0]) return NULL;
+    const char *dyn = div_osiris_rt_get_default_dialog(&rt->osiris_rt, npc_name);
+    if (dyn && dyn[0]) {
+        for (uint32_t i = 0; i < rt->story_db.npc_dialog_count; ++i) {
+            if (ci_eq(rt->story_db.npc_dialogs[i].dialog_name, dyn))
+                return &rt->story_db.npc_dialogs[i];
+        }
+    }
     for (uint32_t i = 0; i < rt->story_db.npc_dialog_count; ++i) {
         if (ci_eq(rt->story_db.npc_dialogs[i].npc_name, npc_name))
             return &rt->story_db.npc_dialogs[i];
@@ -1215,6 +1222,18 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
     if (!rt || ev == DIV_OSI_EV_NONE) return 0u;
     uint32_t fired = 0u;
     (void)div_ada_osiris_assert_fact(2000u + (uint32_t)ev, (uint32_t)arg0, (uint32_t)arg1);
+    static const char *const k_ev_names[] = {
+        "", "NpcKilled", "DialogStarted", "DialogEnded", "ItemAdded",
+        "RegionEntered", "GlobalFlagSet", "ObjectUsed", "Teleport", "NewHour"
+    };
+    const char *ev_name = ((uint32_t)ev < sizeof(k_ev_names) / sizeof(k_ev_names[0])) ? k_ev_names[(uint32_t)ev] : "";
+    if (rt->has_story_db && ev_name[0]) {
+        div_osi_rt_action_t acts[DIV_OSI_RT_MAX_ACTIONS];
+        uint32_t n_act = div_osiris_rt_fire_event(&rt->osiris_rt, &rt->story_db, ev_name, subject, arg0, acts, DIV_OSI_RT_MAX_ACTIONS);
+        fired += n_act;
+        if (ev == DIV_OSI_EV_GLOBAL_FLAG_SET && subject && subject[0])
+            div_osiris_rt_set_flag(&rt->osiris_rt, subject, arg0);
+    }
     if (rt->has_story_db && subject && subject[0]) {
         if (ev == DIV_OSI_EV_DIALOG_STARTED || ev == DIV_OSI_EV_DIALOG_ENDED) {
             for (uint32_t i = 0; i < rt->story_db.quest_event_count; ++i) {
@@ -1232,6 +1251,8 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
             ++fired;
         } else if (ev == DIV_OSI_EV_OBJECT_USED) {
             if (cbs && cbs->on_open_door) cbs->on_open_door(user, subject);
+            ++fired;
+        } else if (ev == DIV_OSI_EV_CHAR_DIED && cbs && cbs->on_set_enemy) {
             ++fired;
         }
     }
