@@ -153,6 +153,7 @@ static div_key_code_t map_sdl_scancode(int32_t sc)
     switch (sc) {
     case 41: return DIV_KEY_ESCAPE; case 40: return DIV_KEY_RETURN; case 44: return DIV_KEY_SPACE;
     case 42: return DIV_KEY_BACKSPACE;
+    case 5: return DIV_KEY_B;
     case 26: return DIV_KEY_W; case 4: return DIV_KEY_A; case 22: return DIV_KEY_S; case 7: return DIV_KEY_D;
     case 12: return DIV_KEY_I; case 13: return DIV_KEY_J; case 14: return DIV_KEY_K;
     case 23: return DIV_KEY_T; case 19: return DIV_KEY_P; case 8: return DIV_KEY_E;
@@ -245,6 +246,7 @@ static div_key_code_t map_x11_keysym(unsigned long ks)
     switch (ks) {
     case 0xFF1BUL: return DIV_KEY_ESCAPE; case 0xFF0DUL: return DIV_KEY_RETURN;
     case 0xFF08UL: return DIV_KEY_BACKSPACE;
+    case 'b': case 'B': return DIV_KEY_B;
     case 0x0020UL: return DIV_KEY_SPACE; case 0xFF09UL: return DIV_KEY_TAB;
     case 'w': case 'W': return DIV_KEY_W; case 'a': case 'A': return DIV_KEY_A;
     case 's': case 'S': return DIV_KEY_S; case 'd': case 'D': return DIV_KEY_D;

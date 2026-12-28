@@ -744,6 +744,7 @@ typedef struct {
     int32_t aux1;
     char title[96];
     char text[512];
+    char *full_text; /* Owned by the book table; may be NULL. */
 } div_book_entry_t;
 
 typedef struct {
@@ -790,6 +791,7 @@ void div_traps_free(div_trap_table_t *t);
 div_status_t div_itemgen_parse(const char *text, size_t len, div_itemgen_table_t *out);
 void div_itemgen_free(div_itemgen_table_t *t);
 div_status_t div_books_parse(const char *text, size_t len, div_book_table_t *out);
+div_status_t div_books000_parse(const uint8_t *buf, size_t len, div_book_table_t *out);
 void div_books_free(div_book_table_t *t);
 div_status_t div_dialogs000_parse(const uint8_t *buf, size_t len, div_dialogs000_table_t *out);
 void div_dialogs000_free(div_dialogs000_table_t *t);

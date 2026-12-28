@@ -516,6 +516,66 @@ void div_itemgen_free(div_itemgen_table_t *t)
     memset(t, 0, sizeof(*t));
 }
 
+div_status_t div_books000_parse(const uint8_t *buf, size_t len, div_book_table_t *out)
+{
+    if (!out) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!buf || len < 4u) return DIV_ERR_BOUNDS;
+    uint32_t count = rd_le32(buf);
+    if (count < 1u || count > 4096u) return DIV_ERR_INVALID;
+    if ((size_t)count > (len - 4u) / 12u) return DIV_ERR_BOUNDS;
+    size_t table_end = 4u + (size_t)count * 12u;
+    if (len - table_end < 2u) return DIV_ERR_BOUNDS;
+    if (count == 1u) return DIV_OK;
+    uint32_t entries = count - 1u;
+    out->entries = calloc(entries, sizeof(*out->entries));
+    if (!out->entries) return DIV_ERR_INTERNAL;
+    out->count = entries;
+    size_t text_pos = table_end + 2u;
+    for (uint32_t i = 0u; i < entries; ++i) {
+        uint32_t blen = rd_le32(buf + 16u + (size_t)i * 12u + 8u);
+        if ((size_t)blen > len - text_pos) { div_books_free(out); return DIV_ERR_BOUNDS; }
+        div_book_entry_t *e = &out->entries[i];
+        e->id = (int)i;
+        e->full_text = malloc((size_t)blen + 1u);
+        if (!e->full_text) { div_books_free(out); return DIV_ERR_INTERNAL; }
+        size_t n = 0u;
+        for (size_t j = 0u; j < (size_t)blen; ++j) {
+            uint8_t c = buf[text_pos + j];
+            if (c == '\r') {
+                e->full_text[n++] = '\n';
+                if (j + 1u < (size_t)blen && buf[text_pos + j + 1u] == '\n') ++j;
+                continue;
+            }
+            e->full_text[n++] = (c == '\n' || (c >= 32u && c != 127u)) ? (char)c : ' ';
+        }
+        while (n > 0u && (e->full_text[n - 1u] == '\n' || e->full_text[n - 1u] == '\0' || e->full_text[n - 1u] == ' ')) --n;
+        e->full_text[n] = '\0';
+        size_t pn = n < sizeof e->text - 1u ? n : sizeof e->text - 1u;
+        memcpy(e->text, e->full_text, pn);
+        e->text[pn] = '\0';
+        const char *line = e->full_text;
+        while (*line) {
+            const char *next = strchr(line, '\n');
+            const char *end = next ? next : line + strlen(line);
+            while (line < end && *line == ' ') ++line;
+            while (end > line && end[-1] == ' ') --end;
+            if (end > line) {
+                size_t title_len = (size_t)(end - line);
+                if (title_len >= sizeof e->title) title_len = sizeof e->title - 1u;
+                memcpy(e->title, line, title_len);
+                e->title[title_len] = '\0';
+                break;
+            }
+            if (!next) break;
+            line = next + 1;
+        }
+        if (!e->title[0]) snprintf(e->title, sizeof e->title, "Book #%u", (unsigned)i + 1u);
+        text_pos += blen;
+    }
+    return DIV_OK;
+}
+
 /* ---- books.txt ---- */
 div_status_t div_books_parse(const char *text, size_t len, div_book_table_t *out)
 {
@@ -566,6 +626,7 @@ div_status_t div_books_parse(const char *text, size_t len, div_book_table_t *out
 void div_books_free(div_book_table_t *t)
 {
     if (!t) return;
+    for (uint32_t i = 0u; i < t->count; ++i) free(t->entries[i].full_text);
     free(t->entries);
     memset(t, 0, sizeof(*t));
 }
@@ -607,6 +668,9 @@ div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, 
     size_t len = 0u;
     uint8_t *buf = NULL;
     if (!is_bd) {
+        if ((buf = rd_load_rel(data_dir, "main/startup/static/books.000", &len)) != NULL) {
+            (void)div_books000_parse(buf, len, &out->books); free(buf);
+        }
         if ((buf = rd_load_rel(data_dir, "main/startup/telpstates.000", &len)) != NULL) {
             (void)div_telpstates_parse(buf, len, &out->telpstates); free(buf);
         }

@@ -13,6 +13,45 @@ static void put32(uint8_t *p, uint32_t v)
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
+static void test_books000_parse(void)
+{
+    const char first[] = "First title\nFirst body\n";
+    const char second[] = "Second title\nSecond body";
+    uint8_t buf[4u + 3u * 12u + 2u + sizeof first - 1u + sizeof second - 1u] = {0};
+    put32(buf, 3u);
+    put32(buf + 24u, sizeof first - 1u);
+    put32(buf + 36u, sizeof second - 1u);
+    buf[40] = '\n';
+    memcpy(buf + 42u, first, sizeof first - 1u);
+    memcpy(buf + 42u + sizeof first - 1u, second, sizeof second - 1u);
+    div_book_table_t table = {0};
+    uint8_t short_header[4] = {1u, 0u, 0u, 0u};
+    CHECK(div_books000_parse(short_header, sizeof short_header, &table) == DIV_ERR_BOUNDS);
+    CHECK(div_books000_parse(buf, sizeof buf, &table) == DIV_OK);
+    CHECK(table.count == 2u && table.entries[0].id == 0 && table.entries[1].id == 1);
+    CHECK(strcmp(table.entries[0].title, "First title") == 0);
+    CHECK(strcmp(table.entries[0].text, "First title\nFirst body") == 0);
+    CHECK(strcmp(table.entries[1].title, "Second title") == 0);
+    CHECK(strcmp(table.entries[1].text, second) == 0);
+    div_books_free(&table);
+    CHECK(div_books000_parse(buf, sizeof buf - 1u, &table) == DIV_ERR_BOUNDS);
+    CHECK(table.count == 0u && table.entries == NULL);
+    put32(buf, UINT32_MAX);
+    div_status_t status = div_books000_parse(buf, sizeof buf, &table);
+    CHECK(status == DIV_ERR_INVALID || status == DIV_ERR_BOUNDS);
+    uint8_t long_book[4u + 2u * 12u + 2u + 700u] = {0};
+    put32(long_book, 2u);
+    put32(long_book + 24u, 700u);
+    memset(long_book + 30u, 'A', 700u);
+    long_book[30u] = 0xe9u;
+    CHECK(div_books000_parse(long_book, sizeof long_book, &table) == DIV_OK);
+    CHECK(table.entries[0].full_text != NULL);
+    CHECK((unsigned char)table.entries[0].full_text[0] == 0xe9u);
+    CHECK(strlen(table.entries[0].full_text) == 700u);
+    CHECK(memcmp(table.entries[0].full_text, long_book + 30u, 700u) == 0);
+    div_books_free(&table);
+}
+
 int main(void)
 {
     /* 1. telpstates.000 */
@@ -97,6 +136,7 @@ int main(void)
     CHECK(bt.count == 1u && bt.entries[0].id == 1 && strcmp(bt.entries[0].title, "A Short Tome") == 0);
     div_books_free(&bt);
 
+    test_books000_parse();
     puts("test_retail_world_data: OK");
     return 0;
 }

@@ -54,7 +54,11 @@ typedef struct {
     div_live_audio_t audio;
     div_platform_t platform;
     uint32_t modal, opened, border, aspect, toast_frames;
-    uint32_t journal_scroll, journal_sel;
+    uint32_t journal_scroll, journal_sel, book_scroll;
+    uint32_t book_cached_idx;
+    int book_cached_limit;
+    uint32_t book_total_lines, book_cached_scroll;
+    size_t book_scroll_offset;
     char active_dialog_npc_name[64];
     char dlg_history[6][128];
     uint32_t dlg_history_count;
@@ -130,6 +134,7 @@ static div_key_code_t script_parse_key(const char *s)
     if (!strcmp(lo, "down")) return DIV_KEY_DOWN;
     if (!strcmp(lo, "left")) return DIV_KEY_LEFT;
     if (!strcmp(lo, "right")) return DIV_KEY_RIGHT;
+    if (!strcmp(lo, "b")) return DIV_KEY_B;
     if (!strcmp(lo, "i")) return DIV_KEY_I;
     if (!strcmp(lo, "j")) return DIV_KEY_J;
     if (!strcmp(lo, "k")) return DIV_KEY_K;
@@ -664,6 +669,7 @@ static void open_modal(play_t *p, uint32_t id)
     if (p->modal == id) return;
     if (div_ui_window_push(&p->windows, id) == DIV_OK) {
         p->modal = id; ++p->opened;
+        if (id == 6u) p->book_scroll = 0u;
     }
 }
 static void close_modal(play_t *p)
@@ -826,6 +832,41 @@ static int draw_wrapped_text(div_framebuffer_t *fb, const div_ui_layout_t *ui, i
         s += n;
     }
     return y;
+}
+
+/* Count and draw with identical wrapping, so the scroll limit matches the page. */
+static uint32_t book_lines(div_framebuffer_t *fb, const div_ui_layout_t *ui,
+                           int x, int y, int limit, const char *s,
+                           uint32_t max_lines, size_t *offset)
+{
+    char line[256];
+    uint32_t count = 0u;
+    const char *start = s;
+    if (offset) *offset = 0u;
+    if (limit < 1) return 0u;
+    if (limit > (int)sizeof line - 1) limit = (int)sizeof line - 1;
+    while (*s && count < max_lines) {
+        while (*s == ' ') ++s;
+        if (!*s) break;
+        int n = 0, last = -1;
+        while (n < limit && s[n] && s[n] != '\n' && s[n] != '\r') {
+            if (s[n] == ' ') last = n;
+            ++n;
+        }
+        if (n == limit && s[n] && s[n] != ' ' && s[n] != '\n' && s[n] != '\r' && last > 0) n = last;
+        if (fb) {
+            memcpy(line, s, (size_t)n); line[n] = '\0';
+            (void)div_ui_draw_text(fb, ui, x, y, line, 0xffffffffu, 1);
+            y += 14;
+        }
+        ++count;
+        s += n;
+        while (*s == ' ') ++s;
+        if (*s == '\r') ++s;
+        if (*s == '\n') ++s;
+    }
+    if (offset) *offset = (size_t)(s - start);
+    return count;
 }
 static size_t collect_text_lines(const div_text_cmp_t *t, const char **out, size_t max_out)
 {
@@ -1425,6 +1466,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     bool bd=cfg->campaign==DIV_CAMPAIGN_BD, ada=false, story_ready=false, resize_failed=false, present_failed=false;
     bool keys[DIV_KEY_COUNT]={false};
     play_t p={0}; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
+    p.book_cached_idx=UINT32_MAX; p.book_cached_scroll=UINT32_MAX;
     uint32_t dialog_npc=0, dialog_stage=0, frame=0, last_voiced_cue=0; div_story_dialog_t active_dlg={0};
     input_script_t script={0}; bool script_active=false;
     coop_state_t coop={0};
@@ -1696,6 +1738,15 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     else if (p.retail_ui.screen!=DIV_UI_SCREEN_GAMEPLAY) {
                         /* Gameplay controls are inactive on retail screens. */
                     }
+                    else if (e.key==DIV_KEY_B && (!p.modal || p.modal==6)) { if (p.modal==6) close_modal(&p); else open_modal(&p,6); }
+                    else if (p.modal==6 && p.retail_data.books.count>0u && (e.key==DIV_KEY_LEFT || e.key==DIV_KEY_RIGHT)) {
+                        uint32_t count=p.retail_data.books.count, bi=sim.active_book_idx%count;
+                        sim.active_book_idx=e.key==DIV_KEY_LEFT ? (bi ? bi-1u : count-1u) : (bi+1u)%count;
+                        p.book_scroll=0u;
+                        p.book_cached_idx=UINT32_MAX;
+                    }
+                    else if (p.modal==6 && e.key==DIV_KEY_UP) { if (p.book_scroll>0u) --p.book_scroll; }
+                    else if (p.modal==6 && e.key==DIV_KEY_DOWN) { if (p.book_scroll<UINT32_MAX) ++p.book_scroll; }
                     else if (p.modal==5 && e.key>=DIV_KEY_1 && e.key<=DIV_KEY_5)
                         choose_dialog(&p,&sim,&story,bd,dialog_npc,&dialog_stage,&active_dlg,e.key-DIV_KEY_1);
                     else if (p.modal==3 && e.key>=DIV_KEY_1 && e.key<=DIV_KEY_4 && sim.hero.stat_points>0)
@@ -1785,6 +1836,13 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                             else if (gx>=left+mw-38 && gx<left+mw-6 && gy>=top+32 && gy<top+56 && p.journal_scroll+8u<jcnt) { p.journal_scroll+=4u; p.journal_sel=p.journal_scroll; }
                             else if (gy>=top+38 && gy<top+38+8*14) { uint32_t row=(uint32_t)(gy-(top+38))/14u; if (p.journal_scroll+row<jcnt) p.journal_sel=p.journal_scroll+row; }
                         }
+                        else if (p.modal==6 && p.retail_data.books.count>0u && gy>=top+mh-34 && gy<top+mh-10) {
+                            uint32_t count=p.retail_data.books.count, bi=sim.active_book_idx%count;
+                            if (gx>=left+12 && gx<left+72) { sim.active_book_idx=bi ? bi-1u : count-1u; p.book_scroll=0u; p.book_cached_idx=UINT32_MAX; }
+                            else if (gx>=left+mw-72 && gx<left+mw-12) { sim.active_book_idx=(bi+1u)%count; p.book_scroll=0u; p.book_cached_idx=UINT32_MAX; }
+                            else if (gx>=left+mw/2-36 && gx<left+mw/2-4) { if (p.book_scroll>0u) --p.book_scroll; }
+                            else if (gx>=left+mw/2+4 && gx<left+mw/2+36) { if (p.book_scroll<UINT32_MAX) ++p.book_scroll; }
+                        }
                         else if (p.modal==5 && gx>=left+12 && gx<left+mw-12 && gy>=top+mh-76 && gy<top+mh-6) choose_dialog(&p,&sim,&story,bd,dialog_npc,&dialog_stage,&active_dlg,(uint32_t)(gy-(top+mh-76))/14);
                         continue;
                     }
@@ -1850,6 +1908,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 if (div_world_sim_transition_map(&sim,&scene,cfg->data_dir,effective_save_dir,
                         sim.pending_target_map,sim.pending_target_tx,sim.pending_target_ty)==DIV_OK) {
                     div_retail_data_free(&p.retail_data);
+                    p.book_cached_idx=UINT32_MAX;
                     div_retail_gfx_free(&p.retail_gfx);
                     div_retail_world_pop_free(&p.retail_pop);
                     (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
@@ -2077,7 +2136,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         if (ui_ok && p.modal) {
             int gw=(int)p.game.width, gh=(int)p.game.height;
             int w=gw<500?gw-16:500, h=gh<320?gh-16:320, l=(gw-w)/2, t=(gh-h)/2;
-            const char *titles[]={"", "INVENTORY", "JOURNAL", "CHARACTER", "AUTOMAP", "DIALOG"};
+            const char *titles[]={"", "INVENTORY", "JOURNAL", "CHARACTER", "AUTOMAP", "DIALOG", "BOOKS"};
             char line[256];
             draw_panel(&p.game,l,t,w,h,0x1b1814u,0x9c7b42u,235);
             if (p.retail_gfx.has_font && p.retail_gfx.font.glyphs['I'].width > 0u)
@@ -2085,7 +2144,43 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             else
                 (void)div_ui_draw_text(&p.game,&ui,l+12,t+10,titles[p.modal],0xffffd080u,1);
             (void)div_ui_draw_text(&p.game,&ui,l+w-24,t+10,"X",0xffffffffu,1);
-            if (p.modal==1) {
+            if (p.modal==6) {
+                uint32_t count=p.retail_data.books.count;
+                if (!count) (void)div_ui_draw_text(&p.game,&ui,l+12,t+42,"No books loaded.",0xffffffffu,1);
+                else {
+                    uint32_t bi=sim.active_book_idx%count;
+                    const div_book_entry_t *book=&p.retail_data.books.entries[bi];
+                    const char *body=book->full_text ? book->full_text : book->text;
+                    int limit=(w-24)/8;
+                    if (p.book_cached_idx!=bi || p.book_cached_limit!=limit) {
+                        p.book_total_lines=book_lines(NULL,NULL,0,0,limit,body,UINT32_MAX,NULL);
+                        p.book_cached_idx=bi; p.book_cached_limit=limit;
+                        p.book_cached_scroll=UINT32_MAX;
+                    }
+                    uint32_t page=h>=126 ? (uint32_t)((h-126)/14+1) : 0u;
+                    uint32_t max_scroll=p.book_total_lines>page && page>0u ? p.book_total_lines-page : 0u;
+                    if (p.book_scroll>max_scroll) p.book_scroll=max_scroll;
+                    if (p.book_cached_scroll!=p.book_scroll) {
+                        (void)book_lines(NULL,NULL,0,0,limit,body,p.book_scroll,&p.book_scroll_offset);
+                        p.book_cached_scroll=p.book_scroll;
+                    }
+                    if (max_scroll) (void)div_ui_draw_text(&p.game,&ui,l+w-110,t+10,"[UP/DN]",0xffffd080u,1);
+                    snprintf(line,sizeof line,"Book %u/%u",(unsigned)bi+1u,(unsigned)count);
+                    (void)div_ui_draw_text(&p.game,&ui,l+12,t+36,line,0xffffffffu,1);
+                    size_t max_chars=(w>48)?(size_t)((w-24)/8):1u;
+                    if (strlen(book->title)>max_chars) snprintf(line,sizeof line,"%.*s%.*s",(int)(max_chars>3?max_chars-3:0),book->title,(int)(max_chars<3?max_chars:3),"..."); else snprintf(line,sizeof line,"%s",book->title);
+                    (void)div_ui_draw_text(&p.game,&ui,l+12,t+56,line,0xffffd888u,1);
+                    (void)book_lines(&p.game,&ui,l+12,t+76,limit,body+p.book_scroll_offset,page,NULL);
+                    draw_box(&p.game,l+12,t+h-34,60,24,0x29241du,0x9c7b42u);
+                    draw_box(&p.game,l+w-72,t+h-34,60,24,0x29241du,0x9c7b42u);
+                    draw_box(&p.game,l+w/2-36,t+h-34,32,24,0x29241du,0x9c7b42u);
+                    draw_box(&p.game,l+w/2+4,t+h-34,32,24,0x29241du,0x9c7b42u);
+                    (void)div_ui_draw_text(&p.game,&ui,l+20,t+h-27,"PREV",0xffffffffu,1);
+                    (void)div_ui_draw_text(&p.game,&ui,l+w-64,t+h-27,"NEXT",0xffffffffu,1);
+                    (void)div_ui_draw_text(&p.game,&ui,l+w/2-28,t+h-27,"UP",0xffffffffu,1);
+                    (void)div_ui_draw_text(&p.game,&ui,l+w/2+12,t+h-27,"DN",0xffffffffu,1);
+                }
+            } else if (p.modal==1) {
                 int sw=(w-32)/4, sh=(h-90)/2;
                 for (uint32_t i=0;i<8;i++) {
                     int x=l+16+(int)(i%4)*sw, y=t+40+(int)(i/4)*sh;
