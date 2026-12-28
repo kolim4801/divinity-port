@@ -829,6 +829,7 @@ typedef struct {
 
 typedef struct {
     uint32_t id, flags, width, height, world_x, world_y;
+    uint32_t list_id, offset_x, offset_y, world_height, map_id;
 } div_roof_entry_t;
 
 typedef struct {
@@ -838,17 +839,95 @@ typedef struct {
 } div_roof_table_t;
 
 typedef struct {
+    uint32_t tx, ty, file_off, tlen, tab_end;
+    uint16_t tw, th;
+    uint16_t min_x, min_y, max_x, max_y; /* Tile-local span bounds, maxima exclusive. */
+    bool validated;
+} div_roof_tile_desc_t;
+
+typedef struct {
+    uint32_t offset, id, flags, width, height, tile_count;
+    div_roof_tile_desc_t *tiles;
+    uint64_t index_last_used;
+    bool indexed, failed;
+} div_roof_blob_dir_t;
+
+#define DIV_ROOF_CACHE_MAX_BYTES (16u * 1024u * 1024u)
+#define DIV_ROOF_INDEX_CACHE_BYTES (2u * 1024u * 1024u)
+#define DIV_ROOF_TILE_CACHE_SLOTS 2304u
+#define DIV_ROOF_TILE_CACHE_BYTES (16u * 1024u * 1024u)
+
+typedef struct {
+    uint32_t roof_id, tile_idx, tlen;
+    uint64_t last_used;
+    uint8_t *raw;
+    bool used;
+} div_roof_tile_slot_t;
+
+typedef struct {
+    bool is_bd;
+    uint32_t count, file_size;
+    void *fp;
+    div_roof_blob_dir_t *dir;
+    div_roof_tile_slot_t *tile_cache;
+    size_t tile_cache_bytes;
+    size_t index_cache_bytes;
+    uint64_t clock;
+} div_roof_stream_t;
+
+typedef struct {
     uint32_t width, height, orig_width, orig_height;
     uint32_t strip_count;
+    uint32_t offset_count;
     uint32_t *strip_offsets;
 } div_automap_index_t;
 
 typedef struct {
+    uint32_t width, height;
+    uint16_t *rgb565; /* width * height pixels, ~4 MiB for 1024x2048 */
+} div_automap_img_t;
+
+typedef struct {
+    int32_t x, y;
+    uint32_t flags;
+    char text[256];
+} div_usernote_entry_t;
+
+typedef struct {
+    uint32_t count;
+    div_usernote_entry_t *entries;
+} div_usernote_table_t;
+
+typedef struct {
+    char name[48];
+    float r, g, b;
+    float radius;
+    bool has_power;
+} div_light_def_t;
+
+typedef struct {
+    uint32_t count;
+    div_light_def_t *defs;
+} div_light_lib_t;
+
+typedef struct {
+    uint32_t width, height; /* 512 x 1024 */
+    int8_t *elev;           /* 512 KiB */
+} div_height_map_t;
+
+typedef struct {
     div_ml_font_t font;
     div_collide_table_t collide;
+    div_collide_table_t collide_world;
     div_roof_table_t roofs;
+    div_roof_stream_t roof_stream;
     div_automap_index_t automap;
-    bool has_font, has_collide, has_roofs, has_automap;
+    div_automap_img_t automap_img;
+    div_usernote_table_t usernotes;
+    div_light_lib_t lights;
+    div_height_map_t heightmap;
+    bool has_font, has_collide, has_collide_world, has_roofs, has_roof_stream;
+    bool has_automap, has_automap_img, has_usernotes, has_lights, has_heightmap;
 } div_retail_gfx_t;
 
 div_status_t div_ml_font_parse(const uint8_t *buf, size_t len, div_ml_font_t *out);
@@ -862,10 +941,31 @@ bool div_collide_hits_box(const div_collide_table_t *t, uint32_t entry_idx, int3
 void div_collide_free(div_collide_table_t *t);
 div_status_t div_roof_dat_parse(const uint8_t *buf, size_t len, div_roof_table_t *out);
 void div_roof_table_free(div_roof_table_t *t);
+div_status_t div_roof_stream_open(div_roof_stream_t *st, const char *path, bool is_bd);
+bool div_roof_stream_get_dims(const div_roof_stream_t *st, uint32_t roof_id, uint32_t *out_w, uint32_t *out_h);
+div_status_t div_roof_stream_blit(div_roof_stream_t *st, uint32_t roof_id, uint8_t *fb,
+                                  uint32_t fb_w, uint32_t fb_h, size_t stride,
+                                  int64_t rx0, int64_t ry0, int64_t cam_x, int64_t cam_y, unsigned alpha,
+                                  uint32_t max_w, uint32_t max_h);
+div_status_t div_roof_decode_entry_rgba(const uint8_t *buf, size_t sz, bool is_bd,
+                                        uint32_t *out_w, uint32_t *out_h, uint8_t **out_rgba);
+void div_roof_stream_close(div_roof_stream_t *st);
 div_status_t div_automap_parse_pair(const uint8_t *lzi_buf, size_t lzi_len,
                                     const uint8_t *lzb_hdr, size_t lzb_hdr_len,
                                     div_automap_index_t *out);
+div_status_t div_automap_decode_rgb565(const div_automap_index_t *idx,
+                                       const uint8_t *lzb_buf, size_t lzb_len,
+                                       div_automap_img_t *out);
+void div_automap_img_free(div_automap_img_t *img);
 void div_automap_index_free(div_automap_index_t *idx);
+div_status_t div_usernotes_parse(const uint8_t *buf, size_t len, div_usernote_table_t *out);
+void div_usernotes_free(div_usernote_table_t *t);
+div_status_t div_light_lib_parse(const char *text, size_t len, div_light_lib_t *out);
+void div_light_lib_free(div_light_lib_t *lib);
+div_status_t div_heightmap_parse(const uint8_t *buf, size_t len, div_height_map_t *out);
+void div_heightmap_free(div_height_map_t *hm);
+void div_world_scene_set_retail_gfx(div_world_scene_t *scene, div_retail_gfx_t *gfx);
+void div_world_scene_set_player_pos(div_world_scene_t *scene, int64_t wx, int64_t wy);
 div_status_t div_retail_gfx_load(div_retail_gfx_t *out, const char *data_dir, bool is_bd, uint32_t map_idx);
 void div_retail_gfx_free(div_retail_gfx_t *gfx);
 

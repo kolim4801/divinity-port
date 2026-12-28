@@ -3,11 +3,261 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define make_dir(path) _mkdir(path)
+#define remove_dir(path) _rmdir(path)
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define make_dir(path) mkdir(path, 0700)
+#define remove_dir(path) rmdir(path)
+#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (i * 8)); }
+
+static void test_partial_roof_coverage(const char *path, div_retail_gfx_t *gfx)
+{
+    /* Row zero shares an indoor record except for the object attached at x=0. */
+    char root[1040], assets[1060], banks[1080], files[11][1120];
+    snprintf(root, sizeof root, "%s.scene", path);
+    snprintf(assets, sizeof assets, "%s/static", root);
+    snprintf(banks, sizeof banks, "%s/imagelists", assets);
+    CHECK(make_dir(root) == 0 && make_dir(assets) == 0 && make_dir(banks) == 0);
+    uint8_t world[4096 + 1024 + 16 + 24] = {0};
+    put32(world, 4096u);
+    world[4096 + 1024 + 7] = 0x04u;
+    put16(world + 4096, 16u);
+    world[4096 + 1024 + 16 + 6] = 1u;
+    world[4096 + 1024 + 16 + 7] = 0x04u;
+    /* Sprite zero is a 2x2 RGB565 literal frame so the object passes the marker filter. */
+    const uint8_t index[56] = {[4] = 2, [8] = 2};
+    const uint8_t frame[16] = {[0] = 8, [4] = 17 + 8, [13] = 17};
+    snprintf(files[0], sizeof files[0], "%s/world.x0", root);
+    const unsigned ids[] = {0, 2, 3, 8, 12};
+    for (size_t i = 0; i < 10; ++i)
+        snprintf(files[i + 1], sizeof files[0], "%s/CPacked%c.%uc", banks, "ib"[i % 2], ids[i / 2]);
+    for (size_t i = 0; i < 11; ++i) {
+        FILE *f = fopen(files[i], "wbx");
+        CHECK(f);
+        if (i == 0) CHECK(fwrite(world, 1, sizeof world, f) == sizeof world);
+        if (i == 1) CHECK(fwrite(index, 1, sizeof index, f) == sizeof index);
+        if (i == 2) CHECK(fwrite(frame, 1, sizeof frame, f) == sizeof frame);
+        CHECK(fclose(f) == 0);
+    }
+
+    div_world_scene_t scene = {0};
+    CHECK(div_world_scene_open(&scene, root, false, root) == DIV_OK);
+    const int far_x = 40 * 64 + 32;
+    CHECK(div_world_scene_is_walkable(&scene, far_x, 32, false));
+    div_collide_entry_t box = {.max_x = far_x, .max_y = 63, .width = far_x + 1, .height = 64, .flag = 1};
+    gfx->collide_world = (div_collide_table_t){.entries = &box, .count = 1u};
+    gfx->has_collide_world = true;
+    div_world_scene_set_retail_gfx(&scene, gfx);
+    CHECK(!div_world_scene_is_walkable(&scene, far_x, 32, false));
+    CHECK(div_world_scene_is_walkable(&scene, far_x + 13, 32, false));
+    gfx->has_collide_world = false;
+    gfx->collide_world = (div_collide_table_t){0};
+    div_roof_entry_t roofs[] = {
+        {.id = 42u, .world_x = 128u, .width = 4u, .height = 1u},
+        {.id = 42u, .world_x = 64u, .world_y = 64u, .world_height = 64u, .width = 32u, .height = 64u}
+    };
+    gfx->roofs = (div_roof_table_t){.entries = roofs, .count = 2u};
+    gfx->has_roofs = gfx->has_roof_stream = true;
+    div_world_scene_set_retail_gfx(&scene, gfx);
+    uint8_t fb[128 * 64 * 4] = {0};
+    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 1.0f);
+    CHECK(fb[3] == 255u);                  /* Uncovered indoor tile gets bricks. */
+    CHECK(fb[64 * 4 + 3] == 0u);           /* Transparent roof pixel stays clear. */
+    CHECK(fb[65 * 4] == 255u);             /* Retail red stays unblended. */
+    CHECK(fb[67 * 4 + 3] == 0u);           /* Last transparent pixel of the 4x1 blob. */
+    for (size_t y = 0; y < 64; ++y) {
+        const uint8_t *row = fb + y * 128 * 4;
+        size_t start = y == 0 ? 4u : 0u;
+        CHECK(memcmp(row + (64 + start) * 4, row + start * 4, (64 - start) * 4) == 0);
+    }
+
+    /* Two failed placements must get the same single brick layer as the bare tile. */
+    roofs[1].id = 99u;
+    roofs[1].width = 64u;
+    roofs[0] = roofs[1];
+    memset(fb, 0, sizeof fb);
+    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 1.0f);
+    CHECK(fb[3] == 255u);
+    for (size_t y = 0; y < 64; ++y) {
+        const uint8_t *row = fb + y * 128 * 4;
+        CHECK(memcmp(row, row + 64 * 4, 64 * 4) == 0);
+    }
+
+    /* Fully faded placements with no tiles or overlapping spans must still allow indoor bricks. */
+    roofs[0].world_x = 128u;
+    div_world_scene_set_player_pos(&scene, 96, 96);
+    for (uint32_t id = 43u; id <= 45u; ++id) {
+        roofs[1].id = id;
+        memset(fb, 0, sizeof fb);
+        div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 0.1f);
+        CHECK(fb[64 * 4 + 3] == 255u);
+        CHECK(memcmp(fb, fb + 64 * 4, 64 * 4) == 0);
+    }
+
+    /* A fully faded eight-pixel placement misses the only tile at x=16. */
+    roofs[1].id = 46u;
+    roofs[1].width = 8u;
+    div_world_scene_set_player_pos(&scene, 68, 96);
+    memset(fb, 0, sizeof fb);
+    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 0.1f);
+    CHECK(fb[64 * 4 + 3] == 255u);
+    CHECK(memcmp(fb, fb + 64 * 4, 64 * 4) == 0);
+
+    /* The 2x1 placement overlaps the span bounds but misses both corner pixels. */
+    roofs[1].id = 47u;
+    roofs[1].width = 2u;
+    roofs[1].height = 1u;
+    memset(fb, 0, sizeof fb);
+    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 1.0f);
+    CHECK(fb[64 * 4 + 3] == 255u);
+    CHECK(memcmp(fb, fb + 64 * 4, 2 * 4) == 0);
+
+    /* A missing blob over the outdoor second row must preserve the world pixels. */
+    CHECK(!div_world_scene_is_indoor_tile(&scene, 0, 64));
+    roofs[0] = (div_roof_entry_t){.id = 99u, .world_y = 64u, .width = 128u, .height = 64u};
+    memset(fb, 0x5a, sizeof fb);
+    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 64, 1.0f);
+    for (size_t i = 0; i < sizeof fb; ++i) CHECK(fb[i] == 0x5a);
+    div_world_scene_close(&scene);
+    gfx->roofs = (div_roof_table_t){0};
+    for (size_t i = 0; i < 11; ++i) CHECK(remove(files[i]) == 0);
+    CHECK(remove_dir(banks) == 0 && remove_dir(assets) == 0 && remove_dir(root) == 0);
+}
+
+static void test_roof_stream(const uint8_t *blob, size_t len, const uint8_t *overlap, size_t overlap_len)
+{
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = ".";
+    char path[1024];
+    FILE *f = NULL;
+    for (unsigned i = 0u; i < 100u && !f; ++i) {
+        int n = snprintf(path, sizeof path, "%s/div-test-%u-roofs.000", tmp, i);
+        CHECK(n > 0 && (size_t)n < sizeof path);
+        f = fopen(path, "wbx");
+    }
+    CHECK(f);
+    /* Roof 45 has a valid visible tile and an overlapping span in the clipped tile. */
+    enum { second_tile = 28 + 8 + 28 };
+    uint8_t clipped[second_tile + 8 + 36];
+    CHECK(len >= second_tile && overlap_len == 28u + sizeof clipped - second_tile);
+    memcpy(clipped, blob, second_tile);
+    put32(clipped + 8u, 2u);
+    put32(clipped + 20u, 68u);
+    memcpy(clipped + second_tile, overlap + 28u, sizeof clipped - second_tile);
+    put32(clipped + second_tile, 64u);
+
+    uint8_t shifted[second_tile];
+    memcpy(shifted, blob, sizeof shifted);
+    put32(shifted + 20u, 32u);
+    put32(shifted + 28u, 16u);
+
+    uint8_t corners[28 + 8 + 40] = {0};
+    put32(corners + 8, 1);
+    put32(corners + 20, 3);
+    put32(corners + 24, 2);
+    uint8_t *tile = corners + 28;
+    put32(tile + 8, 40);
+    put32(tile + 12, 36);
+    put16(tile + 16, 3);
+    put16(tile + 18, 2);
+    for (unsigned y = 0; y < 2; ++y) {
+        uint8_t *row = tile + 20 + y * 12;
+        put16(row, 1);
+        put32(row + 2, y * 2);
+        put16(row + 6, y == 0 ? 2 : 0);
+        put16(row + 8, 1);
+    }
+
+    uint8_t directory[76] = {0}, empty[28] = {0};
+    put32(directory, 6u);
+    put32(directory + 4u, sizeof directory);
+    put32(directory + 8u, 42u);
+    put32(directory + 16u, (uint32_t)(sizeof directory + len));
+    put32(directory + 20u, 43u);
+    put32(directory + 28u, (uint32_t)(sizeof directory + len + sizeof empty));
+    put32(directory + 32u, 44u);
+    put32(directory + 40u, (uint32_t)(sizeof directory + len + sizeof empty + overlap_len));
+    put32(directory + 44u, 45u);
+    put32(directory + 52u, (uint32_t)(sizeof directory + len + sizeof empty + overlap_len + sizeof clipped));
+    put32(directory + 56u, 46u);
+    put32(directory + 64u, (uint32_t)(sizeof directory + len + sizeof empty + overlap_len +
+                                      sizeof clipped + sizeof shifted));
+    put32(directory + 68u, 47u);
+    put32(empty + 20u, 64u);
+    put32(empty + 24u, 64u);
+    bool written = fwrite(directory, 1, sizeof directory, f) == sizeof directory &&
+                   fwrite(blob, 1, len, f) == len &&
+                   fwrite(empty, 1, sizeof empty, f) == sizeof empty &&
+                   fwrite(overlap, 1, overlap_len, f) == overlap_len &&
+                   fwrite(clipped, 1, sizeof clipped, f) == sizeof clipped &&
+                   fwrite(shifted, 1, sizeof shifted, f) == sizeof shifted &&
+                   fwrite(corners, 1, sizeof corners, f) == sizeof corners;
+    int closed = fclose(f);
+    div_retail_gfx_t gfx = {0};
+    uint8_t fb[16] = {0};
+    div_status_t status = DIV_ERR_INTERNAL;
+    if (written && closed == 0 && div_roof_stream_open(&gfx.roof_stream, path, false) == DIV_OK) {
+        CHECK(div_roof_stream_blit(&gfx.roof_stream, 43u, fb, 4u, 1u, sizeof fb,
+                                   0, 0, 0, 0, 0u, 4u, 1u) == DIV_ERR_BOUNDS);
+        status = div_roof_stream_blit(&gfx.roof_stream, 42u, fb, 4u, 1u, sizeof fb, 0, 0, 0, 0, 255u, 4u, 1u);
+        test_partial_roof_coverage(path, &gfx);
+    }
+    div_roof_stream_close(&gfx.roof_stream);
+    CHECK(status == DIV_OK);
+    CHECK(fb[4] == 255u && fb[5] == 0u && fb[6] == 0u && fb[7] == 255u);
+    CHECK(fb[3] == 0u && fb[15] == 0u);
+
+    /* Reopen to exercise span validation on a fresh directory entry. */
+    CHECK(div_roof_stream_open(&gfx.roof_stream, path, false) == DIV_OK);
+    memset(fb, 0x5a, sizeof fb);
+    CHECK(div_roof_stream_blit(&gfx.roof_stream, 44u, fb, 4u, 1u, sizeof fb,
+                               0, 0, 0, 0, 0u, 4u, 1u) == DIV_ERR_BOUNDS);
+    CHECK(!gfx.roof_stream.dir[2].indexed && gfx.roof_stream.dir[2].failed);
+    for (size_t i = 0; i < sizeof fb; ++i) CHECK(fb[i] == 0x5a);
+    CHECK(div_roof_stream_blit(&gfx.roof_stream, 45u, fb, 4u, 1u, sizeof fb,
+                               0, 0, 0, 0, 255u, 4u, 1u) == DIV_ERR_BOUNDS);
+    CHECK(!gfx.roof_stream.dir[3].indexed && gfx.roof_stream.dir[3].failed);
+    for (size_t i = 0; i < sizeof fb; ++i) CHECK(fb[i] == 0x5a);
+    uint32_t bw, bh;
+    CHECK(!div_roof_stream_get_dims(&gfx.roof_stream, 46u, &bw, &bh));
+    CHECK(div_roof_stream_blit(&gfx.roof_stream, 46u, fb, 4u, 1u, sizeof fb,
+                               0, 0, 0, 0, 0u, 8u, 1u) == DIV_ERR_BOUNDS);
+    CHECK(div_roof_stream_get_dims(&gfx.roof_stream, 46u, &bw, &bh) && bw == 32u && bh == 1u);
+    /* The tile starts at 16, but its first drawn pixel is at 17. */
+    CHECK(div_roof_stream_blit(&gfx.roof_stream, 46u, fb, 4u, 1u, sizeof fb,
+                               0, 0, 16, 0, 255u, 17u, 1u) == DIV_ERR_BOUNDS);
+    for (size_t i = 0; i < sizeof fb; ++i) CHECK(fb[i] == 0x5a);
+    CHECK(div_roof_stream_blit(&gfx.roof_stream, 46u, fb, 4u, 1u, sizeof fb,
+                               0, 0, 16, 0, 255u, 32u, 1u) == DIV_OK);
+    CHECK(fb[4] == 255u && fb[7] == 255u);
+
+    /* Force eviction of roof 46 when indexing the next single-tile roof. */
+    gfx.roof_stream.index_cache_bytes = DIV_ROOF_INDEX_CACHE_BYTES;
+    CHECK(div_roof_stream_blit(&gfx.roof_stream, 47u, fb, 4u, 1u, sizeof fb,
+                               0, 0, 0, 0, 0u, 2u, 1u) == DIV_ERR_BOUNDS);
+    CHECK(!gfx.roof_stream.dir[4].indexed);
+    CHECK(div_roof_stream_get_dims(&gfx.roof_stream, 46u, &bw, &bh) && bw == 32u && bh == 1u);
+    CHECK(div_roof_stream_blit(&gfx.roof_stream, 47u, fb, 4u, 1u, sizeof fb,
+                               0, 0, 0, 0, 255u, 3u, 1u) == DIV_OK);
+    CHECK(fb[2 * 4 + 3] == 255u);
+    div_roof_stream_close(&gfx.roof_stream);
+    CHECK(remove(path) == 0);
+
+    /* The same empty intersection is invalid as the full blob extent. */
+    put32(corners + 20, 2);
+    put32(corners + 24, 1);
+    uint8_t *rgba = NULL;
+    CHECK(div_roof_decode_entry_rgba(corners, sizeof corners, false, &bw, &bh, &rgba) == DIV_ERR_BOUNDS);
+}
 
 static void test_ml_font(void)
 {
@@ -64,21 +314,139 @@ static void test_collide_roofs_automap(void)
     div_collide_free(&ct);
     CHECK(div_collide_parse(col, 15, &ct) == DIV_ERR_BOUNDS);
 
-    uint8_t rdat[4 + 24] = {0};
-    put32(rdat, 1); put32(rdat + 4, 7); put32(rdat + 8, 11);
-    put32(rdat + 12, 640); put32(rdat + 16, 480); put32(rdat + 20, 1000); put32(rdat + 24, 2000);
+    /* Reject the unverified pre-RE 24-byte placeholder. It matched no retail roofs.dat.
+       A u32 count precedes records with a 48-byte header and (ea + eb) * 4 bytes of
+       extra arrays. Verified bytes consumed/file size for DD1 and BD Acts 1-4 in order
+       were 7188/7188, 52/52, 340/340, 1252/1252 and 4/4. */
+    uint8_t rdat[4 + 48 + 8] = {0};
+    put32(rdat, 1);
+    put32(rdat + 4, 7); put32(rdat + 8, 11);
+    put32(rdat + 12, 100); put32(rdat + 16, 50);
+    put32(rdat + 20, 1000); put32(rdat + 24, 2000);
+    put32(rdat + 28, 150); put32(rdat + 32, 0);
+    put32(rdat + 36, 640); put32(rdat + 40, 480);
+    put32(rdat + 44, 1); put32(rdat + 48, 1);
+    put32(rdat + 52, 0); put32(rdat + 56, 320);
     div_roof_table_t rt = {0};
     CHECK(div_roof_dat_parse(rdat, sizeof rdat, &rt) == DIV_OK && rt.count == 1);
-    CHECK(rt.entries[0].id == 7 && rt.entries[0].width == 640 && rt.entries[0].world_x == 1000);
+    CHECK(rt.entries[0].id == 7 && rt.entries[0].width == 640 && rt.entries[0].world_x == 1000 &&
+          rt.entries[0].offset_x == 100 && rt.entries[0].world_height == 150);
     div_roof_table_free(&rt);
+
+    /* Synthetic roofs.000 entry decode (both RGB565 DD1 and RGB555 BD) */
+    uint8_t roof_blob[28 + 20 + 2 * 8 + 4] = {0};
+    put32(roof_blob + 8, 1);   /* 1 tile */
+    put32(roof_blob + 20, 4);  /* w=4 */
+    put32(roof_blob + 24, 2);  /* h=2 */
+    /* Tile at (0,0): tlen=12+16+4=32, tab_end=12+16=28, tw=4, th=2 */
+    uint8_t *t = roof_blob + 28;
+    put32(t + 8, 32); put32(t + 12, 28); put16(t + 16, 4); put16(t + 18, 2);
+    /* Row 0: 1 span (x=1, n=2) -> ppos=0 */
+    uint8_t *r0 = t + 8 + 12;
+    put16(r0, 1); put32(r0 + 2, 0); put16(r0 + 6, 1); put16(r0 + 8, 2); put16(r0 + 10, 0);
+    /* Actually row 0 takes 12B, row 1 takes 4B? Use simple 1-row tile (th=1) for exact bounds. */
+    put32(roof_blob + 24, 1);
+    put32(t + 8, 28); put32(t + 12, 24); put16(t + 16, 4); put16(t + 18, 1);
+    put16(t + 8 + 24, 0xF800u); /* pure red in RGB565 */
+    put16(t + 8 + 26, 0x7C00u); /* pure red in RGB555 */
+    uint32_t rw = 0, rh = 0; uint8_t *rgba = NULL;
+    CHECK(div_roof_decode_entry_rgba(roof_blob, sizeof roof_blob, false, &rw, &rh, &rgba) == DIV_OK);
+    CHECK(rw == 4 && rh == 1 && rgba[1 * 4 + 0] == 255 && rgba[1 * 4 + 3] == 255 && rgba[0 * 4 + 3] == 0);
+    free(rgba); rgba = NULL;
+    CHECK(div_roof_decode_entry_rgba(roof_blob, sizeof roof_blob, true, &rw, &rh, &rgba) == DIV_OK);
+    CHECK(rw == 4 && rh == 1 && rgba[2 * 4 + 0] == 255 && rgba[2 * 4 + 3] == 255);
+    free(rgba);
+
+    /* Synthetic light.lib parser */
+    const char *ll = "BEGIN POINT\nNAME \"Torch\"\nCOLOR 1.0 0.5 0.2\nRADIUS 180\nPOWER\nEND\n";
+    div_light_lib_t llib = {0};
+    CHECK(div_light_lib_parse(ll, strlen(ll), &llib) == DIV_OK && llib.count == 1);
+    CHECK(strcmp(llib.defs[0].name, "Torch") == 0 && llib.defs[0].has_power && llib.defs[0].radius > 179.0f);
+    div_light_lib_free(&llib);
+
+    /* Empty retail roofs.dat (BD Act 4) must be exactly 4 bytes */
+    uint8_t empty_rdat[4] = {0};
+    div_roof_table_t lrt = {0};
+    CHECK(div_roof_dat_parse(empty_rdat, sizeof empty_rdat, &lrt) == DIV_OK && lrt.count == 0);
+    uint8_t bad_empty[8] = {0};
+    CHECK(div_roof_dat_parse(bad_empty, sizeof bad_empty, &lrt) == DIV_ERR_BOUNDS);
+
+    /* Truncated extended 48-byte roofs.dat record must fail in retail parser */
+    uint8_t trunc_ext[4 + 48] = {0};
+    put32(trunc_ext, 1); put32(trunc_ext + 4, 7); put32(trunc_ext + 36, 640); put32(trunc_ext + 40, 320);
+    put32(trunc_ext + 44, 5); put32(trunc_ext + 48, 0);
+    CHECK(div_roof_dat_parse(trunc_ext, sizeof trunc_ext, &lrt) == DIV_ERR_BOUNDS);
+
+    /* Truncated roof tile (missing span pixel bytes, truncated row table, & overlapping spans) must fail */
+    CHECK(div_roof_decode_entry_rgba(roof_blob, 28 + 8 + 26, false, &rw, &rh, &rgba) != DIV_OK);
+    uint8_t bad_roof[sizeof roof_blob];
+    memcpy(bad_roof, roof_blob, sizeof roof_blob);
+    put32(bad_roof + 8, 0);
+    CHECK(div_roof_decode_entry_rgba(bad_roof, 28u, false, &rw, &rh, &rgba) == DIV_ERR_BOUNDS);
+    put32(bad_roof + 8, 1);
+    uint8_t *empty_row = bad_roof + 28 + 20;
+    put16(empty_row, 0);
+    /* A valid empty tile needs another tile with drawn pixels. */
+    CHECK(div_roof_decode_entry_rgba(bad_roof, sizeof bad_roof, false, &rw, &rh, &rgba) == DIV_ERR_BOUNDS);
+    uint8_t sparse[28 + 2 * (8 + 28)];
+    memcpy(sparse, bad_roof, 28 + 8 + 28);
+    memcpy(sparse + 28 + 8 + 28, roof_blob + 28, 8 + 28);
+    put32(sparse + 8, 2);
+    CHECK(div_roof_decode_entry_rgba(sparse, sizeof sparse, false, &rw, &rh, &rgba) == DIV_OK);
+    free(rgba);
+    put32(sparse + 28 + 20 + 2, 5); /* Empty row starts past the four-byte pixel payload. */
+    CHECK(div_roof_decode_entry_rgba(sparse, sizeof sparse, false, &rw, &rh, &rgba) == DIV_ERR_BOUNDS);
+    memcpy(bad_roof, roof_blob, sizeof roof_blob);
+    put32(bad_roof + 28 + 12, 20); /* tab_end too small for row table + span */
+    CHECK(div_roof_decode_entry_rgba(bad_roof, sizeof bad_roof, false, &rw, &rh, &rgba) != DIV_OK);
+    uint8_t ov_roof[28 + 20 + 12 + 4 + 8] = {0};
+    put32(ov_roof + 8, 1); put32(ov_roof + 20, 4); put32(ov_roof + 24, 1);
+    put32(ov_roof + 28 + 8, 36); put32(ov_roof + 28 + 12, 28); put16(ov_roof + 28 + 16, 4); put16(ov_roof + 28 + 18, 1);
+    uint8_t *ovr = ov_roof + 28 + 8 + 12;
+    put16(ovr, 2); put32(ovr + 2, 0);
+    put16(ovr + 6, 1); put16(ovr + 8, 2); /* [1..3) */
+    put16(ovr + 10, 2); put16(ovr + 12, 2); /* overlaps at x=2 */
+    CHECK(div_roof_decode_entry_rgba(ov_roof, sizeof ov_roof, false, &rw, &rh, &rgba) == DIV_ERR_BOUNDS);
+    test_roof_stream(roof_blob, sizeof roof_blob, ov_roof, sizeof ov_roof);
+
+    /* Synthetic retail chunked usernotes.bin parser (including 1-char note & truncated rejection) */
+    uint8_t notes[8 + 24 + 10 + 4 + 8] = {0};
+    put32(notes, 1); put32(notes + 4, 24 + 10 + 4);
+    put16(notes + 8, 120); put16(notes + 10, 240); put32(notes + 12, 1);
+    put32(notes + 28, 10); memcpy(notes + 32, "Test Note", 10);
+    div_usernote_table_t ut = {0};
+    CHECK(div_usernotes_parse(notes, sizeof notes, &ut) == DIV_OK && ut.count == 1);
+    CHECK(ut.entries[0].x == 120 && ut.entries[0].y == 240 && strcmp(ut.entries[0].text, "Test Note") == 0);
+    div_usernotes_free(&ut);
+    CHECK(div_usernotes_parse(notes, 8 + 20, &ut) == DIV_ERR_BOUNDS);
+
+    uint8_t note1[8 + 24 + 2 + 4] = {0};
+    put32(note1, 1); put32(note1 + 4, 24 + 2 + 4);
+    put16(note1 + 8, 50); put16(note1 + 10, 60); put32(note1 + 28, 2);
+    note1[32] = 'X'; note1[33] = '\0';
+    CHECK(div_usernotes_parse(note1, sizeof note1, &ut) == DIV_OK && ut.count == 1);
+    CHECK(strcmp(ut.entries[0].text, "X") == 0);
+    div_usernotes_free(&ut);
 
     uint8_t lzi[12] = {0}, lzb[16] = {0};
     put32(lzi, 16); put32(lzi + 4, 100); put32(lzi + 8, 250);
     put32(lzb, 1024); put32(lzb + 4, 2048); put32(lzb + 8, 1024); put32(lzb + 12, 2048);
     div_automap_index_t am = {0};
     CHECK(div_automap_parse_pair(lzi, sizeof lzi, lzb, sizeof lzb, &am) == DIV_OK);
-    CHECK(am.width == 1024 && am.height == 2048 && am.strip_count == 2);
+    CHECK(am.width == 1024 && am.height == 2048 && am.strip_count == 2 && am.offset_count == 3);
     div_automap_index_free(&am);
+
+    /* Reject automap index missing sentinel offset (offset_count == expected) and header/zero offsets */
+    uint32_t bad_offs[1] = {0};
+    div_automap_index_t bad_am = { .width = 64, .height = 64, .strip_count = 1, .offset_count = 1, .strip_offsets = bad_offs };
+    div_automap_img_t bad_img = {0};
+    CHECK(div_automap_decode_rgb565(&bad_am, lzb, sizeof lzb, &bad_img) == DIV_ERR_BOUNDS);
+    uint32_t zero_offs[2] = {0, 0};
+    div_automap_index_t zero_am = { .width = 64, .height = 64, .strip_count = 1, .offset_count = 2, .strip_offsets = zero_offs };
+    CHECK(div_automap_decode_rgb565(&zero_am, lzb, sizeof lzb, &bad_img) == DIV_ERR_BOUNDS);
+    uint32_t empty_offs[2] = {16, 16};
+    div_automap_index_t empty_am = { .width = 64, .height = 64, .strip_count = 1, .offset_count = 2, .strip_offsets = empty_offs };
+    CHECK(div_automap_decode_rgb565(&empty_am, lzb, sizeof lzb, &bad_img) == DIV_ERR_INVALID);
 }
 
 int main(void)

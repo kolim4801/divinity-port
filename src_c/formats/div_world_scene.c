@@ -38,8 +38,17 @@ struct div_world_scene_state {
     bool is_bd;
     size_t world_len;
     size_t row_offset[1024], row_size[1024];
-    div_cpacked_bank_t banks[6];
-    bool bank_loaded[6];
+    div_cpacked_bank_t banks[14];
+    bool bank_loaded[14];
+    bool bank_tried[14];
+    char data_dir[PATH_CAP];
+    div_retail_gfx_t *retail_gfx;
+    uint8_t *roof_cov_bits;
+    size_t roof_cov_bytes;
+    uint32_t roof_cov_count;
+    int32_t collide_max_x, collide_max_y;
+    int64_t player_wx, player_wy;
+    bool has_player_pos;
     uint32_t *st_w0, *st_w1;
     size_t obj_def_count;
     div_world_sector_t sectors[12];
@@ -161,8 +170,9 @@ void div_world_scene_close(div_world_scene_t *scene)
     if (!scene || !scene->state) return;
     struct div_world_scene_state *s = scene->state;
     for (size_t i = 0; i < 12; ++i) free(s->sectors[i].obj_pool);
-    for (size_t i = 0; i < 6; ++i) div_cpacked_bank_close(&s->banks[i]);
+    for (size_t i = 0; i < 14; ++i) div_cpacked_bank_close(&s->banks[i]);
     free(s->objects_seen); free(s->objects_raw);
+    free(s->roof_cov_bits);
     free(s->st_w0); free(s->st_w1); free(s->shroud); free(s->world); free(s); scene->state = NULL;
 }
 
@@ -335,14 +345,16 @@ div_status_t div_world_scene_open_map(div_world_scene_t *scene, const char *data
     }
     static const unsigned ids[] = {0, 1, 2, 3, 8, 12};
     static const size_t limits[] = {16u << 20, 16u << 20, 8u << 20, 4u << 20, 4u << 20, 4u << 20};
+    snprintf(s->data_dir, sizeof s->data_dir, "%s", data_dir);
     for (size_t i = 0; i < 6; ++i) {
-        (void)snprintf(rel, sizeof(rel), "static/imagelists/CPackedi.%uc", ids[i]);
-        if (!resolve(idx, data_dir, rel)) { if (ids[i] == 1) continue; div_world_scene_close(scene); return DIV_ERR_INVALID; }
-        (void)snprintf(rel, sizeof(rel), "static/imagelists/CPackedb.%uc", ids[i]);
-        if (!resolve(blob, data_dir, rel)) { if (ids[i] == 1) continue; div_world_scene_close(scene); return DIV_ERR_INVALID; }
-        div_status_t status = div_cpacked_bank_open(&s->banks[i], idx, blob, limits[i]);
+        unsigned bid = ids[i];
+        (void)snprintf(rel, sizeof(rel), "static/imagelists/CPackedi.%uc", bid);
+        if (!resolve(idx, data_dir, rel)) { if (bid == 1) continue; div_world_scene_close(scene); return DIV_ERR_INVALID; }
+        (void)snprintf(rel, sizeof(rel), "static/imagelists/CPackedb.%uc", bid);
+        if (!resolve(blob, data_dir, rel)) { if (bid == 1) continue; div_world_scene_close(scene); return DIV_ERR_INVALID; }
+        div_status_t status = div_cpacked_bank_open(&s->banks[bid], idx, blob, limits[i]);
         if (status != DIV_OK) { div_world_scene_close(scene); return status; }
-        s->bank_loaded[i] = true;
+        s->bank_loaded[bid] = true;
     }
     uint8_t *defs = NULL;
     size_t defs_len = 0;
@@ -563,10 +575,54 @@ size_t div_world_scene_collect_dynamic_objects(div_world_scene_t *scene,
 
 const div_sprite_rgba_t *div_world_scene_sprite(div_world_scene_t *scene, uint32_t bank, uint32_t id)
 {
-    if (!scene || !scene->state) return NULL;
-    static const uint32_t ids[] = {0, 1, 2, 3, 8, 12};
-    for (size_t i = 0; i < 6; ++i) if (ids[i] == bank && scene->state->bank_loaded[i]) return div_cpacked_bank_get(&scene->state->banks[i], id);
-    return NULL;
+    if (!scene || !scene->state || bank >= 14u) return NULL;
+    struct div_world_scene_state *s = scene->state;
+    if (!s->bank_loaded[bank] && !s->bank_tried[bank] && s->data_dir[0]) {
+        s->bank_tried[bank] = true;
+        char rel[256], idx[PATH_CAP], blob[PATH_CAP];
+        snprintf(rel, sizeof rel, "static/imagelists/CPackedi.%uc", (unsigned)bank);
+        if (resolve(idx, s->data_dir, rel)) {
+            snprintf(rel, sizeof rel, "static/imagelists/CPackedb.%uc", (unsigned)bank);
+            if (resolve(blob, s->data_dir, rel) &&
+                div_cpacked_bank_open(&s->banks[bank], idx, blob, 4u << 20) == DIV_OK) {
+                s->bank_loaded[bank] = true;
+            }
+        }
+    }
+    return s->bank_loaded[bank] ? div_cpacked_bank_get(&s->banks[bank], id) : NULL;
+}
+
+static bool blocking_box(const div_collide_entry_t *box)
+{
+    return box->flag != 0u && box->width > 8u && box->height > 8u;
+}
+
+void div_world_scene_set_retail_gfx(div_world_scene_t *scene, div_retail_gfx_t *gfx)
+{
+    if (!scene || !scene->state) return;
+    struct div_world_scene_state *s = scene->state;
+    s->retail_gfx = gfx;
+    free(s->roof_cov_bits);
+    s->roof_cov_count = gfx ? gfx->roofs.count : 0u;
+    s->roof_cov_bytes = s->roof_cov_count / 8u + (s->roof_cov_count % 8u != 0u);
+    s->roof_cov_bits = s->roof_cov_bytes ? malloc(s->roof_cov_bytes) : NULL;
+    s->collide_max_x = s->collide_max_y = 0;
+    if (!gfx || !gfx->has_collide_world) return;
+    for (uint32_t i = 0u; i < gfx->collide_world.count; ++i) {
+        const div_collide_entry_t *box = &gfx->collide_world.entries[i];
+        if (!blocking_box(box)) continue;
+        if (box->max_x > s->collide_max_x) s->collide_max_x = box->max_x;
+        if (box->max_y > s->collide_max_y) s->collide_max_y = box->max_y;
+    }
+}
+
+void div_world_scene_set_player_pos(div_world_scene_t *scene, int64_t wx, int64_t wy)
+{
+    if (scene && scene->state) {
+        scene->state->player_wx = wx;
+        scene->state->player_wy = wy;
+        scene->state->has_player_pos = true;
+    }
 }
 
 uint32_t div_world_scene_dd1_anim_sprite(div_world_scene_t *scene, uint32_t base_sprite_id,
@@ -1147,14 +1203,137 @@ bool div_world_scene_is_indoor_tile(div_world_scene_t *scene, int64_t wx, int64_
     return tile && (tile->flags1 & 0x04u) != 0;
 }
 
+static void draw_roof_bricks(uint8_t *fb, size_t stride, int64_t cam_x, int64_t cam_y,
+                             int64_t x0, int64_t y0, int64_t x1, int64_t y1, unsigned alpha)
+{
+    for (int64_t y = y0; y < y1; ++y) for (int64_t x = x0; x < x1; ++x) {
+        unsigned lx = (unsigned)(x % 64), ly = (unsigned)(y % 64);
+        bool mortar = (ly & 7u) == 0 || ((lx + ((ly / 8u & 1u) ? 8u : 0u)) & 15u) == 0;
+        int shade = mortar ? -9 : (ly < 3u || ly >= 61u ? 5 : 0);
+        const int color[3] = {56 + shade, 48 + shade, 42 + shade};
+        uint8_t *p = fb + (size_t)(y - cam_y) * stride + (size_t)(x - cam_x) * 4u;
+        for (size_t k = 0; k < 3; ++k)
+            p[k] = (uint8_t)(((unsigned)color[k] * alpha + p[k] * (255u - alpha) + 127u) / 255u);
+        p[3] = 255;
+    }
+}
+
+static void draw_uncovered_bricks(const div_retail_gfx_t *gfx, uint32_t want_map,
+                                  const uint8_t *cov_bits,
+                                  uint8_t *fb, size_t stride, int64_t cam_x, int64_t cam_y,
+                                  int64_t x0, int64_t y0, int64_t x1, int64_t y1, unsigned alpha)
+{
+    unsigned tw = (unsigned)(x1 - x0), th = (unsigned)(y1 - y0);
+    uint64_t cov[64] = {0};
+    uint64_t full = tw == 64u ? UINT64_MAX : (1ULL << tw) - 1ULL;
+    bool any_cov = false;
+    for (uint32_t i = 0u; cov_bits && i < gfx->roofs.count; ++i) {
+        if (!(cov_bits[i >> 3] & (1u << (i & 7u)))) continue;
+        const div_roof_entry_t *r = &gfx->roofs.entries[i];
+        if (r->map_id != want_map || !r->width || !r->height) continue;
+        int64_t rx0 = (int64_t)r->world_x - (int64_t)r->offset_x;
+        int64_t ry0 = (int64_t)r->world_y - (int64_t)r->offset_y - (int64_t)r->world_height;
+        if (rx0 >= x1 || ry0 >= y1 || rx0 + r->width <= x0 || ry0 + r->height <= y0) continue;
+        uint32_t bw, bh;
+        if (!div_roof_stream_get_dims(&gfx->roof_stream, r->id, &bw, &bh)) continue;
+        uint32_t rw = bw && bw < r->width ? bw : r->width;
+        uint32_t rh = bh && bh < r->height ? bh : r->height;
+        int64_t rx1 = rx0 + rw;
+        int64_t ry1 = ry0 + rh;
+        int64_t ix0 = rx0 > x0 ? rx0 : x0, iy0 = ry0 > y0 ? ry0 : y0;
+        int64_t ix1 = rx1 < x1 ? rx1 : x1, iy1 = ry1 < y1 ? ry1 : y1;
+        if (ix0 >= ix1 || iy0 >= iy1) continue;
+        unsigned lx0 = (unsigned)(ix0 - x0), lw = (unsigned)(ix1 - ix0);
+        uint64_t mask = lw == 64u ? UINT64_MAX : ((1ULL << lw) - 1ULL) << lx0;
+        for (int64_t y = iy0; y < iy1; ++y) cov[y - y0] |= mask;
+        any_cov = true;
+    }
+    if (!any_cov) {
+        draw_roof_bricks(fb, stride, cam_x, cam_y, x0, y0, x1, y1, alpha);
+        return;
+    }
+    bool all_cov = true;
+    for (unsigned dy = 0; dy < th; ++dy) {
+        if (cov[dy] != full) {
+            all_cov = false;
+            break;
+        }
+    }
+    if (all_cov) return;
+    for (unsigned dy = 0; dy < th; ++dy) {
+        uint64_t rem = ~cov[dy] & full;
+        unsigned ex = 0;
+        while (rem) {
+            while (!(rem & 1u)) {
+                rem >>= 1;
+                ++ex;
+            }
+            unsigned sx = ex;
+            while (rem & 1u) {
+                rem >>= 1;
+                ++ex;
+            }
+            draw_roof_bricks(fb, stride, cam_x, cam_y, x0 + sx, y0 + dy,
+                             x0 + ex, y0 + dy + 1, alpha);
+        }
+    }
+}
+
 void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb, uint32_t w, uint32_t h,
                                          size_t stride, int64_t cam_x, int64_t cam_y, float roof_alpha)
 {
-    if (!scene || !scene->state || !fb || !w || !h || !(roof_alpha > 0.02f) ||
+    if (!scene || !scene->state || !fb || !w || !h ||
         (uint64_t)w * 4u > SIZE_MAX || stride < (size_t)w * 4u ||
         (h > 1 && stride > (SIZE_MAX - (size_t)w * 4u) / (h - 1u))) return;
     if (cam_x >= 512 * 64 || cam_y >= 1024 * 64 ||
         cam_x <= -(int64_t)w || cam_y <= -(int64_t)h) return;
+    struct div_world_scene_state *s = scene->state;
+    /* Real retail roofs.000 streaming renderer with per-building proximity fade. */
+    uint32_t want_map = s->is_bd ? 0u : s->current_map_or_act;
+    bool has_retail_roofs = s->retail_gfx && s->retail_gfx->has_roofs && s->retail_gfx->has_roof_stream;
+    uint8_t stack_bits[64] = {0};
+    uint8_t *cov_bits = NULL;
+    if (has_retail_roofs && !s->is_bd) {
+        uint32_t count = s->retail_gfx->roofs.count;
+        if (s->roof_cov_bits && s->roof_cov_count == count) {
+            cov_bits = s->roof_cov_bits;
+            memset(cov_bits, 0, s->roof_cov_bytes);
+        } else if (count <= sizeof stack_bits * 8u) {
+            cov_bits = stack_bits;
+        }
+    }
+    bool render_retail = has_retail_roofs && (s->is_bd || cov_bits != NULL);
+    if (render_retail) {
+        for (uint32_t i = 0u; i < s->retail_gfx->roofs.count; ++i) {
+            const div_roof_entry_t *r = &s->retail_gfx->roofs.entries[i];
+            if (r->map_id != want_map || r->width == 0u || r->height == 0u) continue;
+            int64_t rx0 = (int64_t)r->world_x - (int64_t)r->offset_x;
+            int64_t ry0 = (int64_t)r->world_y - (int64_t)r->offset_y - (int64_t)r->world_height;
+            int64_t rx1 = rx0 + (int64_t)r->width;
+            int64_t ry1 = ry0 + (int64_t)r->height;
+            if (rx1 <= cam_x || ry1 <= cam_y || rx0 >= cam_x + (int64_t)w || ry0 >= cam_y + (int64_t)h)
+                continue;
+            /* Fade only the specific building roof whose footprint contains the player. */
+            int64_t fy0 = (int64_t)r->world_y - (int64_t)r->offset_y;
+            int64_t fy1 = fy0 + (int64_t)r->height;
+            float alpha_f = s->has_player_pos ? 1.0f : unit_ratio(roof_alpha);
+            int64_t px = s->player_wx, py = s->player_wy;
+            if (s->has_player_pos && px >= rx0 && px <= rx1 && py >= fy0 && py <= fy1) {
+                float dx = fminf((float)(px - rx0), (float)(rx1 - px));
+                float dy = fminf((float)(py - fy0), (float)(fy1 - py));
+                float half_min_dim = 0.5f * fminf((float)r->width, (float)r->height);
+                float t = unit_ratio(fminf(dx, dy) / fminf(48.0f, half_min_dim));
+                alpha_f = 1.0f - t * (1.0f - unit_ratio(roof_alpha) * 0.18f);
+            }
+            unsigned alpha = alpha_f > 0.02f ? (unsigned)(alpha_f * 255.0f + 0.5f) : 0u;
+            if (div_roof_stream_blit(&s->retail_gfx->roof_stream, r->id, fb, w, h, stride,
+                                     rx0, ry0, cam_x, cam_y, alpha, r->width, r->height) != DIV_OK)
+                continue;
+            if (cov_bits) cov_bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
+        }
+    }
+    if (s->is_bd) return;
+    if (!(roof_alpha > 0.02f)) return;
     int64_t left = cam_x > 0 ? cam_x : 0, top = cam_y > 0 ? cam_y : 0;
     int64_t right = cam_x + w, bottom = cam_y + h;
     if (right > 512 * 64) right = 512 * 64;
@@ -1167,16 +1346,12 @@ void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb, 
             int64_t y0 = ty * 64 > top ? ty * 64 : top;
             int64_t x1 = tx * 64 + 64 < right ? tx * 64 + 64 : right;
             int64_t y1 = ty * 64 + 64 < bottom ? ty * 64 + 64 : bottom;
-            for (int64_t y = y0; y < y1; ++y) for (int64_t x = x0; x < x1; ++x) {
-                unsigned lx = (unsigned)(x % 64), ly = (unsigned)(y % 64);
-                bool mortar = (ly & 7u) == 0 || ((lx + ((ly / 8u & 1u) ? 8u : 0u)) & 15u) == 0;
-                int shade = mortar ? -9 : (ly < 3u || ly >= 61u ? 5 : 0);
-                const int color[3] = {56 + shade, 48 + shade, 42 + shade};
-                uint8_t *p = fb + (size_t)(y - cam_y) * stride + (size_t)(x - cam_x) * 4u;
-                for (size_t k = 0; k < 3; ++k)
-                    p[k] = (uint8_t)(((unsigned)color[k] * alpha + p[k] * (255u - alpha) + 127u) / 255u);
-                p[3] = 255;
+            if (!has_retail_roofs) {
+                draw_roof_bricks(fb, stride, cam_x, cam_y, x0, y0, x1, y1, alpha);
+                continue;
             }
+            draw_uncovered_bricks(s->retail_gfx, want_map, cov_bits, fb, stride, cam_x, cam_y,
+                                  x0, y0, x1, y1, alpha);
         }
     }
 }
@@ -1232,20 +1407,60 @@ bool div_world_scene_has_los(div_world_scene_t *scene, int64_t x0, int64_t y0,
     return false;
 }
 
+static bool tile_objects_block(div_world_scene_t *scene, const div_world_tile_t *tile,
+                               const div_collide_table_t *boxes, int32_t lx, int32_t ly,
+                               bool on_tile)
+{
+    for (size_t i = 0; i < tile->obj_count; ++i) {
+        const div_world_obj_ref_t *o = &tile->objs[i];
+        uint32_t flags = o->sprite_id < scene->state->obj_def_count ? scene->state->st_w0[o->sprite_id] : 0;
+        if ((flags & 0x01000000u) || (o->w1 & 0x20000000u)) continue;
+        if (div_world_scene_is_marker_object(scene, o->sprite_id)) continue;
+        if (boxes && o->sprite_id < boxes->count) {
+            const div_collide_entry_t *ce = &boxes->entries[o->sprite_id];
+            if (blocking_box(ce)) {
+                if (div_collide_hits_box(boxes, o->sprite_id, lx, ly)) return true;
+                continue;
+            }
+        }
+        if (!on_tile) continue;
+        const div_sprite_rgba_t *sp = div_world_scene_sprite(scene, 0, o->sprite_id);
+        if (sp && sp->height >= 48) return true;
+    }
+    return false;
+}
+
 static bool tile_walkable(div_world_scene_t *scene, int64_t wx, int64_t wy, bool is_bd)
 {
-    if (!scene || !scene->state || wx < 0 || wy < 0 || wx >= 512 * 64 || wy >= 1024 * 64) return false;
+    if (!scene || !scene->state || wx < 0 || wy < 0 || wx >= WORLD_WIDTH || wy >= WORLD_HEIGHT) return false;
     uint32_t tx = (uint32_t)(wx / 64), ty = (uint32_t)(wy / 64);
     const div_world_sector_t *sector = div_world_scene_get_sector(scene, tx / 16, ty / 32);
     if (!sector) return false;
     const div_world_tile_t *tile = &sector->tiles[(ty % 32) * 16 + tx % 16];
     if (!ground_walkable(tile->g0, tile->flags1, is_bd)) return false;
-    for (size_t i = 0; i < tile->obj_count; ++i) {
-        const div_world_obj_ref_t *o = &tile->objs[i];
-        uint32_t flags = o->sprite_id < scene->state->obj_def_count ? scene->state->st_w0[o->sprite_id] : 0;
-        if ((flags & 0x01000000u) || (o->w1 & 0x20000000u)) continue;
-        const div_sprite_rgba_t *sp = div_world_scene_sprite(scene, 0, o->sprite_id);
-        if (sp && sp->height >= 48 && !div_world_scene_is_marker_object(scene, o->sprite_id)) return false;
+    const div_retail_gfx_t *gfx = scene->state->retail_gfx;
+    const div_collide_table_t *boxes = gfx && gfx->has_collide_world ? &gfx->collide_world : NULL;
+    int32_t lx = (int32_t)(wx % 64), ly = (int32_t)(wy % 64);
+    if (tile_objects_block(scene, tile, boxes, lx, ly, true)) return false;
+    if (!boxes || lx > scene->state->collide_max_x || ly > scene->state->collide_max_y) return true;
+
+    /* Unsigned box minima exclude tiles starting to the right or below the point. */
+    uint32_t rx = (uint32_t)(scene->state->collide_max_x - lx) / 64u;
+    uint32_t ry = (uint32_t)(scene->state->collide_max_y - ly) / 64u;
+    for (uint32_t dy = 0u; dy <= ry && dy <= ty; ++dy) {
+        uint32_t ny = ty - dy;
+        /* A wide scan can evict the starting sector before the next row. */
+        const div_world_sector_t *neighbor = div_world_scene_get_sector(scene, tx / 16u, ny / 32u);
+        for (uint32_t dx = 0u; dx <= rx && dx <= tx; ++dx) {
+            if (!dx && !dy) continue;
+            uint32_t nx = tx - dx;
+            if (dx && nx % 16u == 15u)
+                neighbor = div_world_scene_get_sector(scene, nx / 16u, ny / 32u);
+            if (!neighbor) continue;
+            const div_world_tile_t *other = &neighbor->tiles[(ny % 32) * 16 + nx % 16];
+            if (tile_objects_block(scene, other, boxes, lx + (int32_t)dx * 64,
+                                   ly + (int32_t)dy * 64, false)) return false;
+        }
     }
     return true;
 }

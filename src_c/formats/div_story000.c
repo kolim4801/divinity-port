@@ -740,7 +740,7 @@ static void parse_rete_graph_section(const uint8_t *buf, size_t start, size_t en
         uint8_t nt = buf[q];
         if (nt >= 1u && nt <= 8u && read_le32(buf + q + 1u) == next_id) {
             uint32_t ref = read_le32(buf + q + 5u);
-            char nm[48];
+            char nm[256];
             size_t body = 0u;
             if (ref <= 5000u && scan_xstr_inline(buf, q + 9u, end, nm, sizeof(nm), &body)) {
                 div_osiris_rete_node_t *rn = &nodes[count++];

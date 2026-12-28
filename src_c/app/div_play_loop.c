@@ -1322,6 +1322,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     if (div_world_scene_open_map(&scene,cfg->data_dir,bd,cfg->start_map_or_act,effective_save_dir)!=DIV_OK) goto done;
     (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
     (void)div_retail_gfx_load(&p.retail_gfx, cfg->data_dir, bd, div_world_scene_current_map(&scene));
+    div_world_scene_set_retail_gfx(&scene, &p.retail_gfx);
     (void)div_retail_world_pop_load(&p.retail_pop, cfg->data_dir, bd, div_world_scene_current_map(&scene), effective_save_dir);
     if (div_live_audio_init(&p.audio,cfg->data_dir,bd,cfg->headless)!=DIV_OK) goto done;
     divinity_init(); ada=true;
@@ -1693,6 +1694,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     div_retail_world_pop_free(&p.retail_pop);
                     (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
                     (void)div_retail_gfx_load(&p.retail_gfx, cfg->data_dir, bd, div_world_scene_current_map(&scene));
+    div_world_scene_set_retail_gfx(&scene, &p.retail_gfx);
                     (void)div_retail_world_pop_load(&p.retail_pop, cfg->data_dir, bd, div_world_scene_current_map(&scene), effective_save_dir);
                     (void)div_world_sim_stream_retail_population(&sim, &p.retail_pop, 1536.0);
                     memset(p.shroud, 0, sizeof(p.shroud));
@@ -1778,7 +1780,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)coop.p2_x,.world_y=(int64_t)coop.p2_y,.foot_sort_y=(int64_t)coop.p2_y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,24000,coop.p2_dir8,coop.p2_moving?DIV_ANIM_WALK:DIV_ANIM_IDLE,sim.anim_time),.draw_ring=true,.ring_rgb=0x30e860u};
             for (uint32_t i=0;i<sim.entity_count && count<64;i++) { div_sim_entity_t *v=&sim.entities[i]; if ((v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_ENEMY) && (v->alive || v->anim_state==DIV_ANIM_DIE) && v->x>=camx-128 && v->x<camx+(int64_t)p.game.width+128 && v->y>=camy-64 && v->y<camy+(int64_t)p.game.height+192) actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)v->x,.world_y=(int64_t)v->y,.foot_sort_y=(int64_t)v->y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(&scene,v->sprite_id,v->dir8,v->anim_state,(v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):sim.anim_time))}; } }
         if (div_world_scene_render_px(&scene,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,camx,camy,p.hd2d,false,bd,bd?NULL:actors,count)!=DIV_OK) goto done;
-        if (!bd) div_world_scene_render_roof_overlay(&scene,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,camx,camy,sim.roof_alpha);
+        div_world_scene_set_player_pos(&scene, (int64_t)ax, (int64_t)ay);
+        if (!bd || p.retail_gfx.has_roof_stream) div_world_scene_render_roof_overlay(&scene,p.game.rgba,p.game.width,p.game.height,p.game.stride_bytes,camx,camy,sim.roof_alpha);
         /* Subtle day/night ambient tint (peaks at midday=0.0, cools gently near dusk/night) + weather motes. */
         {
             float dusk = 0.5f - 0.5f * cosf(p.day_phase * 6.283185f);
@@ -1987,29 +1990,109 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 }
 #undef CHARACTER_LINE
             } else if (p.modal==4) {
-                int cell=4, cols=(w-24)/cell, rows=(h-64)/cell;
+                int mw = w - 24, mh = h - 64;
                 int64_t tx=(int64_t)floor(ax/64.0), ty=(int64_t)floor(ay/64.0);
-                int64_t ox=tx-cols/2, oy=ty-rows/2;
-                for (int yy=0;yy<rows;yy++) for (int xx=0;xx<cols;xx++) {
-                    int64_t x=ox+xx,y=oy+yy; uint32_t color=0x0c0a08u;
-                    if (x>=0 && y>=0 && x<512 && y<1024 && div_world_scene_get_sector(&scene,(uint32_t)x/16,(uint32_t)y/32)) {
-                        bool seen = p.shroud[(y/4)*128+(x/4)] != 0u;
-                        bool walk_ok = div_world_scene_is_walkable(&scene,x*64+32,y*64+32,bd);
-                        color = seen ? (walk_ok ? 0x766c56u : 0x302c26u) : (walk_ok ? 0x26221bu : 0x12100du);
+                if (p.retail_gfx.has_automap_img && p.retail_gfx.automap_img.rgb565 &&
+                    p.retail_gfx.automap_img.width > 0u && p.retail_gfx.automap_img.height > 0u) {
+                    const div_automap_img_t *am = &p.retail_gfx.automap_img;
+                    /* Center decoded retail 1024x2048 parchment automap around player tile (scale 2 px/tile), clamped cleanly to map edges. */
+                    int64_t half_w = mw / 2, rem_w = mw - half_w;
+                    int64_t half_h = mh / 2, rem_h = mh - half_h;
+                    int64_t pcx = tx * 2, pcy = ty * 2;
+                    if ((int64_t)am->width > mw) {
+                        if (pcx < half_w) pcx = half_w;
+                        if (pcx > (int64_t)am->width - rem_w) pcx = (int64_t)am->width - rem_w;
+                    } else {
+                        pcx = half_w;
                     }
-                    fill(&p.game,l+12+xx*cell,t+36+yy*cell,cell,cell,color,255);
+                    if ((int64_t)am->height > mh) {
+                        if (pcy < half_h) pcy = half_h;
+                        if (pcy > (int64_t)am->height - rem_h) pcy = (int64_t)am->height - rem_h;
+                    } else {
+                        pcy = half_h;
+                    }
+                    for (int yy = 0; yy < mh; ++yy) {
+                        int64_t my = pcy + (yy - mh / 2);
+                        uint8_t *dst = p.game.rgba + (size_t)(t + 36 + yy) * p.game.stride_bytes + (size_t)(l + 12) * 4u;
+                        for (int xx = 0; xx < mw; ++xx, dst += 4u) {
+                            int64_t mx = pcx + (xx - mw / 2);
+                            if (mx >= 0 && my >= 0 && mx < (int64_t)am->width && my < (int64_t)am->height) {
+                                uint16_t px = am->rgb565[(size_t)my * am->width + (size_t)mx];
+                                uint8_t r = (uint8_t)(((px >> 11) & 31u) << 3);
+                                uint8_t g = (uint8_t)(((px >> 5) & 63u) << 2);
+                                uint8_t b = (uint8_t)((px & 31u) << 3);
+                                int64_t stx = mx / 8, sty = my / 8;
+                                bool seen = (stx >= 0 && sty >= 0 && stx < 128 && sty < 256) && p.shroud[sty * 128 + stx] != 0u;
+                                /* Warm dimmed fog for unexplored areas, vivid retail map for explored areas. */
+                                if (!seen) { r = (uint8_t)(r / 3 + 8); g = (uint8_t)(g / 3 + 7); b = (uint8_t)(b / 3 + 5); }
+                                dst[0] = r; dst[1] = g; dst[2] = b; dst[3] = 255u;
+                            } else {
+                                dst[0] = 12u; dst[1] = 10u; dst[2] = 8u; dst[3] = 255u;
+                            }
+                        }
+                    }
+                    for (uint32_t i=0;i<sim.entity_count;i++) {
+                        div_sim_entity_t *v=&sim.entities[i]; uint32_t color=0;
+                        if (v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_SWITCH) color=0xe0b040u;
+                        else if (v->kind==DIV_ENT_TRAP && v->alive) color=0xff6020u;
+                        else if (v->kind==DIV_ENT_NPC) color=0x40e060u;
+                        else if (v->kind==DIV_ENT_ENEMY && v->alive) color=0xe04040u;
+                        int sx = mw / 2 + (int)((int64_t)floor(v->x / 32.0) - pcx);
+                        int sy = mh / 2 + (int)((int64_t)floor(v->y / 32.0) - pcy);
+                        int mx0 = sx - 1 < 0 ? 0 : sx - 1;
+                        int my0 = sy - 1 < 0 ? 0 : sy - 1;
+                        int mx1 = sx + 2 > mw ? mw : sx + 2;
+                        int my1 = sy + 2 > mh ? mh : sy + 2;
+                        if (color && mx0 < mx1 && my0 < my1)
+                            fill(&p.game, l + 12 + mx0, t + 36 + my0, mx1 - mx0, my1 - my0, color, 255);
+                    }
+                    if (p.retail_gfx.has_usernotes) {
+                        for (uint32_t ni = 0u; ni < p.retail_gfx.usernotes.count; ++ni) {
+                            const div_usernote_entry_t *un = &p.retail_gfx.usernotes.entries[ni];
+                            int sx = mw / 2 + (int)(un->x / 32 - pcx);
+                            int sy = mh / 2 + (int)(un->y / 32 - pcy);
+                            int mx0 = sx - 2 < 0 ? 0 : sx - 2;
+                            int my0 = sy - 2 < 0 ? 0 : sy - 2;
+                            int mx1 = sx + 2 > mw ? mw : sx + 2;
+                            int my1 = sy + 2 > mh ? mh : sy + 2;
+                            if (mx0 < mx1 && my0 < my1)
+                                fill(&p.game, l + 12 + mx0, t + 36 + my0, mx1 - mx0, my1 - my0, 0xffd040u, 255);
+                        }
+                    }
+                    {
+                        int psx = mw / 2 + (int)(tx * 2 - pcx);
+                        int psy = mh / 2 + (int)(ty * 2 - pcy);
+                        int mx0 = psx - 2 < 0 ? 0 : psx - 2;
+                        int my0 = psy - 2 < 0 ? 0 : psy - 2;
+                        int mx1 = psx + 3 > mw ? mw : psx + 3;
+                        int my1 = psy + 3 > mh ? mh : psy + 3;
+                        if (mx0 < mx1 && my0 < my1)
+                            fill(&p.game, l + 12 + mx0, t + 36 + my0, mx1 - mx0, my1 - my0, 0x4090ffu, 255);
+                    }
+                } else {
+                    int cell=4, cols=mw/cell, rows=mh/cell;
+                    int64_t ox=tx-cols/2, oy=ty-rows/2;
+                    for (int yy=0;yy<rows;yy++) for (int xx=0;xx<cols;xx++) {
+                        int64_t x=ox+xx,y=oy+yy; uint32_t color=0x0c0a08u;
+                        if (x>=0 && y>=0 && x<512 && y<1024 && div_world_scene_get_sector(&scene,(uint32_t)x/16,(uint32_t)y/32)) {
+                            bool seen = p.shroud[(y/4)*128+(x/4)] != 0u;
+                            bool walk_ok = div_world_scene_is_walkable(&scene,x*64+32,y*64+32,bd);
+                            color = seen ? (walk_ok ? 0x766c56u : 0x302c26u) : (walk_ok ? 0x26221bu : 0x12100du);
+                        }
+                        fill(&p.game,l+12+xx*cell,t+36+yy*cell,cell,cell,color,255);
+                    }
+                    for (uint32_t i=0;i<sim.entity_count;i++) {
+                        div_sim_entity_t *v=&sim.entities[i]; uint32_t color=0;
+                        if (v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_SWITCH) color=0xe0b040u;
+                        else if (v->kind==DIV_ENT_TRAP && v->alive) color=0xff6020u;
+                        else if (v->kind==DIV_ENT_NPC) color=0x40e060u;
+                        else if (v->kind==DIV_ENT_ENEMY && v->alive) color=0xe04040u;
+                        int64_t x=(int64_t)floor(v->x/64.0)-ox,y=(int64_t)floor(v->y/64.0)-oy;
+                        if (color && x>=0 && x<cols && y>=0 && y<rows) fill(&p.game,l+12+(int)x*cell,t+36+(int)y*cell,cell,cell,color,255);
+                    }
+                    fill(&p.game,l+12+(cols/2)*cell,t+36+(rows/2)*cell,cell,cell,0x4080ffu,255);
                 }
-                for (uint32_t i=0;i<sim.entity_count;i++) {
-                    div_sim_entity_t *v=&sim.entities[i]; uint32_t color=0;
-                    if (v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_SWITCH) color=0xe0b040u;
-                    else if (v->kind==DIV_ENT_TRAP && v->alive) color=0xff6020u;
-                    else if (v->kind==DIV_ENT_NPC) color=0x40e060u;
-                    else if (v->kind==DIV_ENT_ENEMY && v->alive) color=0xe04040u;
-                    int64_t x=(int64_t)floor(v->x/64.0)-ox,y=(int64_t)floor(v->y/64.0)-oy;
-                    if (color && x>=0 && x<cols && y>=0 && y<rows) fill(&p.game,l+12+(int)x*cell,t+36+(int)y*cell,cell,cell,color,255);
-                }
-                fill(&p.game,l+12+(cols/2)*cell,t+36+(rows/2)*cell,cell,cell,0x4080ffu,255);
-                snprintf(line,sizeof line,"(%" PRId64 ", %" PRId64 ") explored=%u roofs=%u automap=%ux%u",tx,ty,sim.shroud_explored_count,p.retail_gfx.roofs.count,p.retail_gfx.automap.width,p.retail_gfx.automap.height);
+                snprintf(line,sizeof line,"(%" PRId64 ", %" PRId64 ") explored=%u roofs=%u automap=%ux%u notes=%u",tx,ty,sim.shroud_explored_count,p.retail_gfx.roofs.count,p.retail_gfx.automap.width,p.retail_gfx.automap.height,p.retail_gfx.usernotes.count);
                 (void)div_ui_draw_text(&p.game,&ui,l+12,t+h-20,line,0xffffffffu,1);
             } else if (p.modal==5) {
                 /* Double-beveled bronze ornamental portrait frame badge. */
