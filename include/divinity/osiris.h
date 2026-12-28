@@ -101,6 +101,8 @@ typedef struct {
     uint32_t id;
     uint32_t arity;
     uint32_t tail_count;
+    uint32_t node_id;
+    uint8_t func_type;
     char name[DIV_OSIRIS_MAX_STRING_LEN];
 } div_osiris_compiled_func_t;
 
@@ -187,7 +189,8 @@ typedef struct {
     uint32_t id;
     uint8_t node_type; /* 1=DB/Query, 2=Event/Proc, 3=Builtin, 4=And, 5=NotAnd, 6=RelOp, 7=Rule, 8=Special */
     uint8_t edge_count;
-    uint16_t reserved;
+    uint8_t is_proc;
+    uint8_t reserved;
     uint32_t ref;
     uint32_t target_id;
     uint32_t left_id;

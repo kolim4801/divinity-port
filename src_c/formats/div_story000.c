@@ -245,6 +245,8 @@ div_status_t div_story000_parse_compiled(const uint8_t *buf, size_t len,
         f->id = i + 1u;
         f->arity = arity;
         f->tail_count = tc;
+        f->node_id = read_le32(buf + ns - 21u);
+        f->func_type = buf[ns - 17u];
         p = end_offset + 5u + tc;
     }
     out_story->func_count = func_count;
@@ -722,6 +724,7 @@ static uint32_t scan_xstr_inline(const uint8_t *buf, size_t start, size_t end,
 }
 
 static void parse_rete_graph_section(const uint8_t *buf, size_t start, size_t end,
+                                     const div_osiris_compiled_story_t *cs,
                                      div_osiris_story_db_t *db)
 {
     if (!buf || !db || start + 16u >= end) return;
@@ -781,6 +784,15 @@ static void parse_rete_graph_section(const uint8_t *buf, size_t start, size_t en
         free(nodes);
         return;
     }
+    if (cs && cs->funcs) {
+        for (uint32_t i = 0u; i < cs->func_count; ++i) {
+            uint32_t nid = cs->funcs[i].node_id;
+            if (cs->funcs[i].func_type == 5u && nid >= 1u && nid <= count &&
+                nodes[nid - 1u].id == nid && nodes[nid - 1u].node_type == 2u) {
+                nodes[nid - 1u].is_proc = 1u;
+            }
+        }
+    }
     db->rete_graph = nodes;
     db->parsed_rete_count = count;
 }
@@ -797,11 +809,13 @@ div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
     out_db->func_count = cs.func_count;
     out_db->rete_node_count = cs.rete_node_count;
     out_db->funcs_end_offset = cs.funcs_end_offset;
-    div_story000_compiled_free(&cs);
 
     /* Locate the exact goal table boundary between funcs_end_offset and EOF. */
     size_t scan_start = out_db->funcs_end_offset;
-    if (scan_start + 12u > len) return DIV_ERR_BOUNDS;
+    if (scan_start + 12u > len) {
+        div_story000_compiled_free(&cs);
+        return DIV_ERR_BOUNDS;
+    }
     bool found = false;
     for (size_t pos = scan_start; pos + 12u <= len; ++pos) {
         const uint32_t gc = read_le32(buf + pos);
@@ -815,14 +829,17 @@ div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
                 break;
             }
             div_story000_db_free(out_db);
+            div_story000_compiled_free(&cs);
             return DIV_ERR_INTERNAL;
         }
     }
     if (!found) {
         div_story000_db_free(out_db);
+        div_story000_compiled_free(&cs);
         return DIV_ERR_INVALID;
     }
-    parse_rete_graph_section(buf, out_db->funcs_end_offset, out_db->goals_start_offset, out_db);
+    parse_rete_graph_section(buf, out_db->funcs_end_offset, out_db->goals_start_offset, &cs, out_db);
+    div_story000_compiled_free(&cs);
     build_story_indices(out_db);
     return DIV_OK;
 }

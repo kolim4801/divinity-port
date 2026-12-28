@@ -83,7 +83,7 @@ static void put_call_hdr(buf_t *b, const char *fn, uint8_t argc)
     put_xstr(b, fn); put_u8(b, 1u); put_u8(b, argc); put_u8(b, 0u);
 }
 
-static void build_synthetic_story(buf_t *b)
+static void put_story_header(buf_t *b)
 {
     memset(b, 0, sizeof(*b));
     buf_grow(b, DIV_OSIRIS_STORY_HEADER_END + 64u);
@@ -98,6 +98,11 @@ static void build_synthetic_story(buf_t *b)
     b->len = DIV_OSIRIS_STORY_HEADER_END;
 
     put_u32(b, 128u);
+}
+
+static void build_synthetic_story(buf_t *b)
+{
+    put_story_header(b);
     put_u32(b, 1u); /* 1 ident */
     put_xstr(b, "SYN_NPC_Test");
     for (int i = 0; i < 17; ++i) put_u8(b, 0u);
@@ -181,6 +186,41 @@ static void build_synthetic_story(buf_t *b)
 
     /* 4-byte EOF trailer (matches retail story.000) */
     put_u32(b, 0u);
+}
+
+static void build_proc_story(buf_t *b)
+{
+    put_story_header(b);
+    put_u32(b, 0u); /* identifiers */
+    put_u32(b, 2u); /* functions */
+    put_u32(b, 3u); /* RETE nodes */
+    const char *names[] = { "EvStart", "SubProc" };
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        /* Zero-arity prefixes are 29 bytes for the first function and 34 thereafter. */
+        for (uint32_t j = 0u; j < (i == 0u ? 8u : 13u); ++j) put_u8(b, 0u);
+        put_u32(b, i + 1u);
+        put_u8(b, i == 0u ? 1u : 5u);
+        for (uint32_t j = 0u; j < 16u; ++j) put_u8(b, 0u);
+        put_xstr(b, names[i]);
+        put_u32(b, 0u); /* tail count */
+    }
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u); /* RETE preamble */
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        put_u8(b, 2u); put_u32(b, i + 1u); put_u32(b, 0u);
+        put_xstr(b, names[i]);
+        put_u8(b, 0u); put_u32(b, 1u); /* one target edge */
+        put_u32(b, i + 2u); put_u32(b, 0u); put_u32(b, 0u);
+    }
+    put_u8(b, 7u); put_u32(b, 3u); put_u32(b, 0u);
+    put_xstr(b, "");
+    for (uint32_t i = 0u; i < 12u; ++i) put_u8(b, 0u);
+    put_u32(b, 2u); /* rule input */
+    for (uint32_t i = 0u; i < 21u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u); put_xstr(b, "ProcAction");
+
+    put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "ProcGoal");
+    put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
+    put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u); /* init, exit, trailer */
 }
 
 typedef struct {
@@ -530,7 +570,7 @@ int main(void)
         div_osiris_rete_node_t nodes[] = {
             { .id = 4u, .node_type = 7u, .action_name = "Second" },
             { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "Event" },
-            { .id = 3u, .node_type = 6u, .target_id = 4u },
+            { .id = 3u, .node_type = 3u, .target_id = 4u },
             { .id = 2u, .node_type = 7u, .target_id = 3u, .action_name = "First" }
         };
         div_osiris_story_db_t graph = { .parsed_rete_count = 4u, .rete_graph = nodes };
@@ -544,7 +584,7 @@ int main(void)
         div_osiris_rete_node_t nodes[142] = {0};
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 2u, .target_id = 2u, .name = "Chain140" };
         for (uint32_t i = 1u; i <= 140u; ++i)
-            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 6u, .left_id = i, .target_id = i + 2u };
+            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 3u, .left_id = i, .target_id = i + 2u };
         nodes[141] = (div_osiris_rete_node_t){ .id = 142u, .node_type = 7u, .left_id = 141u, .action_name = "End140" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 142u };
         div_osiris_runtime_t ort = {0};
@@ -615,7 +655,7 @@ int main(void)
         div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .name = "False" },
             { .id = 2u, .node_type = 2u, .target_id = 3u, .name = "Trigger" },
-            { .id = 3u, .node_type = 6u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
+            { .id = 3u, .node_type = 3u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
             { .id = 4u, .node_type = 7u, .action_name = "Unexpected" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
@@ -637,7 +677,7 @@ int main(void)
     {
         div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .name = "Event" },
-            { .id = 2u, .node_type = 6u, .right_id = 1u },
+            { .id = 2u, .node_type = 3u, .right_id = 1u },
             { .id = 3u, .node_type = 7u, .left_id = 2u, .action_name = "Rule" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
@@ -695,9 +735,8 @@ int main(void)
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
         div_osiris_runtime_t ort = {0};
-        div_osi_rt_action_t action = {0};
-        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Start", NULL, 0, &action, 1u) == 1u);
-        CHECK(strcmp(action.action_name, "Routed") == 0);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Start", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "Other", NULL, 0, NULL, 0) == 2u);
         div_osiris_rt_set_flag(&ort, "Flag", 1);
         CHECK(div_osiris_rt_assert_fact(&ort, "Fact", NULL, 0));
         div_osiris_rt_init(&ort);
@@ -798,7 +837,7 @@ int main(void)
         div_osiris_rete_node_t nodes[203] = {0};
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "Seed200" };
         for (uint32_t i = 1u; i <= 200u; ++i)
-            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 6u, .left_id = i };
+            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 3u, .left_id = i };
         nodes[201] = (div_osiris_rete_node_t){ .id = 202u, .node_type = 7u, .left_id = 201u, .action_name = "Deep200" };
         nodes[202] = (div_osiris_rete_node_t){ .id = 203u, .node_type = 2u, .target_id = 202u, .name = "Check200" };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 203u };
@@ -996,7 +1035,7 @@ int main(void)
     {
         div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .name = "RMark", .target_id = 2u },
-            { .id = 2u, .node_type = 2u, .name = "MidEv", .target_id = 3u },
+            { .id = 2u, .node_type = 2u, .is_proc = 1u, .name = "MidProc", .target_id = 3u },
             { .id = 3u, .node_type = 7u, .action_name = "RMarkDone" }
         };
         div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
@@ -1074,6 +1113,61 @@ int main(void)
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "NegDia", NULL, 0, acts, 1u) == 1u &&
               strcmp(acts[0].action_name, "SavedRule") == 0);
         free(nodes);
+    }
+
+    {
+        buf_t story;
+        build_proc_story(&story);
+        div_osiris_story_db_t graph = {0};
+        CHECK(div_story000_parse_full(story.data, story.len, &graph) == DIV_OK);
+        free(story.data);
+        CHECK(graph.parsed_rete_count == 3u);
+        CHECK(strcmp(graph.rete_graph[0].name, "EvStart") == 0 && graph.rete_graph[0].is_proc == 0u);
+        CHECK(strcmp(graph.rete_graph[1].name, "SubProc") == 0 && graph.rete_graph[1].is_proc == 1u);
+        div_osiris_runtime_t ort = {0};
+        div_osi_rt_action_t action;
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "SubProc", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "EvStart", NULL, 0, &action, 1u) == 1u);
+        CHECK(strcmp(action.action_name, "ProcAction") == 0);
+        div_story000_db_free(&graph);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "RouteStart", .target_id = 2u },
+            { .id = 2u, .node_type = 1u, .name = "RouteDB", .target_id = 3u },
+            { .id = 3u, .node_type = 7u, .action_name = "RouteAction" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 3u };
+        div_osiris_runtime_t ort = {0};
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "RouteStart", NULL, 0, NULL, 0) == 0u);
+        CHECK(div_osiris_rt_assert_fact(&ort, "RouteDB", NULL, 0));
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "RouteStart", NULL, 0, NULL, 0) == 1u);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Active", .target_id = 3u },
+            { .id = 2u, .node_type = 2u, .name = "Inactive", .target_id = 5u },
+            { .id = 3u },
+            { .id = 4u, .node_type = 2u, .name = "Active", .target_id = 5u },
+            { .id = 5u, .node_type = 5u, .right_id = 3u, .target_id = 7u },
+            { .id = 6u, .node_type = 7u, .left_id = 3u, .action_name = "Positive" },
+            { .id = 7u, .node_type = 7u, .action_name = "Negated" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 7u };
+        const div_osiris_rete_node_t conditions[] = {
+            { .id = 3u, .node_type = 6u },
+            { .id = 3u, .node_type = 3u, .name = "ObjectInInventory" }
+        };
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            nodes[2] = conditions[i];
+            div_osiris_runtime_t ort = {0};
+            div_osi_rt_action_t action;
+            CHECK(div_osiris_rt_fire_event(&ort, &graph, "Active", NULL, 0, NULL, 0) == 0u);
+            CHECK(div_osiris_rt_fire_event(&ort, &graph, "Inactive", NULL, 0, &action, 1u) == 1u);
+            CHECK(strcmp(action.action_name, "Negated") == 0);
+        }
     }
 
     div_story_runtime_free(&rt);
