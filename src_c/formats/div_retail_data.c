@@ -6,6 +6,7 @@
 #include "divinity/formats.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -658,6 +659,258 @@ void div_dialogs000_free(div_dialogs000_table_t *t)
     memset(t, 0, sizeof(*t));
 }
 
+/* ---- Retail text tables ---- */
+static char *rd_text_copy(const char *text, size_t len)
+{
+    if (!text || len == SIZE_MAX) return NULL;
+    char *copy = malloc(len + 1u);
+    if (copy) { memcpy(copy, text, len); copy[len] = '\0'; }
+    return copy;
+}
+
+static char *rd_line(char **cursor)
+{
+    if (!**cursor) return NULL;
+    char *line = *cursor, *end = strchr(line, '\n');
+    if (end) { *end = '\0'; *cursor = end + 1; }
+    else *cursor += strlen(*cursor);
+    while (isspace((unsigned char)*line)) ++line;
+    end = line + strlen(line);
+    while (end > line && isspace((unsigned char)end[-1])) *--end = '\0';
+    return line;
+}
+
+static char *rd_directive_arg(char *line, const char *kw)
+{
+    size_t n = strlen(kw);
+    for (size_t i = 0; i < n; ++i)
+        if (!line[i] || tolower((unsigned char)line[i]) != tolower((unsigned char)kw[i])) return NULL;
+    if (line[n] != '\0' && !isspace((unsigned char)line[n])) return NULL;
+    char *p = line + n;
+    while (isspace((unsigned char)*p)) ++p;
+    return p;
+}
+
+static bool rd_number(char **cursor, int32_t *value)
+{
+    char *end;
+    errno = 0;
+    long n = strtol(*cursor, &end, 10);
+    if (end == *cursor || errno == ERANGE || n < INT32_MIN || n > INT32_MAX) return false;
+    *value = (int32_t)n; *cursor = end;
+    return true;
+}
+
+static bool rd_number_eol(char **cursor, int32_t *value)
+{
+    if (!rd_number(cursor, value)) return false;
+    while (isspace((unsigned char)**cursor)) ++(*cursor);
+    return **cursor == '\0';
+}
+
+static bool rd_quoted_ex(char *s, char *dst, size_t cap, bool colors, char **out_end)
+{
+    if (!s || !dst || cap == 0u) return false;
+    while (isspace((unsigned char)*s)) ++s;
+    if (*s != '"') return false;
+    ++s;
+    size_t n = 0u;
+    while (*s && *s != '"') {
+        if (colors && s[0] == '\\' && s[1] == 'r' && s[2] && s[2] != '"') { s += 3; continue; }
+        if (n + 1u >= cap) return false;
+        dst[n++] = *s++;
+    }
+    if (*s != '"') return false;
+    dst[n] = '\0';
+    ++s;
+    if (out_end) {
+        *out_end = s;
+        return true;
+    }
+    while (isspace((unsigned char)*s)) ++s;
+    return *s == '\0';
+}
+
+static bool rd_quoted(char *s, char *dst, size_t cap, bool colors)
+{
+    return rd_quoted_ex(s, dst, cap, colors, NULL);
+}
+
+static bool rd_grow(void *entries, uint32_t count, size_t size)
+{
+    if (count >= 65536u || (size_t)(count + 1u) > SIZE_MAX / size) return false;
+    void *old;
+    memcpy(&old, entries, sizeof(old));
+    void *p = realloc(old, (size_t)(count + 1u) * size);
+    if (!p) return false;
+    memcpy(entries, &p, sizeof(p));
+    memset((char *)p + (size_t)count * size, 0, size);
+    return true;
+}
+
+void div_magic_free(div_magic_table_t *t)
+{
+    if (t) { free(t->entries); memset(t, 0, sizeof(*t)); }
+}
+
+div_status_t div_magic_cmp_parse(const uint8_t *buf, size_t len, div_magic_table_t *out)
+{
+    if (!out) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!buf || len < 4u) return DIV_ERR_BOUNDS;
+    uint32_t count = rd_le32(buf);
+    if (count > 65536u || count > (len - 4u) / 28u || (len - 4u) != (size_t)count * 28u) return DIV_ERR_BOUNDS;
+    out->entries = count ? calloc(count, sizeof(*out->entries)) : NULL;
+    if (count && !out->entries) return DIV_ERR_INTERNAL;
+    out->count = count;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *p = buf + 4u + (size_t)i * 28u;
+        div_magic_timing_t *e = &out->entries[i];
+        e->id = rd_lei32(p); e->min_level = rd_lei32(p + 4); e->max_level = rd_lei32(p + 8);
+        e->cast_frames = rd_lei32(p + 12); e->connect_frames = rd_lei32(p + 16);
+        e->exec_frames = rd_lei32(p + 20); e->after_frames = rd_lei32(p + 24);
+    }
+    return DIV_OK;
+}
+
+div_status_t div_magic_dat_parse(const char *text, size_t len, div_magic_table_t *out)
+{
+    if (!out || !text || memchr(text, '\0', len) != NULL) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    char *copy = rd_text_copy(text, len);
+    if (!copy) return DIV_ERR_INTERNAL;
+    char *cursor = copy, *line;
+    div_status_t status = DIV_OK;
+    while ((line = rd_line(&cursor)) != NULL) {
+        if (!*line || *line == '#' || (line[0] == '/' && line[1] == '/')) continue;
+        int32_t v[7]; char *p = line;
+        for (size_t i = 0; i < 7u; ++i) {
+            if (!rd_number(&p, &v[i]) || (*p && !isspace((unsigned char)*p))) { status = DIV_ERR_INVALID; goto done_magic; }
+        }
+        while (isspace((unsigned char)*p)) ++p;
+        if (*p) { status = DIV_ERR_INVALID; goto done_magic; }
+        if (!rd_grow((void **)&out->entries, out->count, sizeof(*out->entries))) { status = DIV_ERR_INTERNAL; goto done_magic; }
+        out->entries[out->count++] = (div_magic_timing_t){v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+    }
+done_magic:
+    free(copy);
+    if (status != DIV_OK) div_magic_free(out);
+    return status;
+}
+
+void div_bd_skills_free(div_bd_skill_table_t *t)
+{
+    if (t) { free(t->entries); memset(t, 0, sizeof(*t)); }
+}
+
+div_status_t div_bd_skills_parse(const char *text, size_t len, div_bd_skill_table_t *out)
+{
+    if (!out || !text || memchr(text, '\0', len) != NULL) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    char *copy = rd_text_copy(text, len);
+    if (!copy) return DIV_ERR_INTERNAL;
+    char *cursor = copy, *line; div_status_t status = DIV_OK;
+    div_bd_skill_entry_t *e = NULL;
+    while ((line = rd_line(&cursor)) != NULL) {
+        char *arg;
+        if (!e && ((arg = rd_directive_arg(line, "name")) || (arg = rd_directive_arg(line, "general description")) ||
+                    (arg = rd_directive_arg(line, "cost")) || (arg = rd_directive_arg(line, "min level")) ||
+                    (arg = rd_directive_arg(line, "level step")) || (arg = rd_directive_arg(line, "grouping")) || rd_ci_eq(line, "passive"))) {
+            status = DIV_ERR_INVALID; break;
+        }
+        if ((arg = rd_directive_arg(line, "new skill"))) {
+            if (!*arg) { status = DIV_ERR_INVALID; break; }
+            if (!rd_grow((void **)&out->entries, out->count, sizeof(*out->entries))) { status = DIV_ERR_INTERNAL; break; }
+            e = &out->entries[out->count++];
+            if (!rd_quoted(arg, e->id, sizeof(e->id), false) || e->id[0] == '\0') { status = DIV_ERR_INVALID; break; }
+        } else if (e) {
+            char *p = NULL; int32_t *v = NULL;
+            if ((arg = rd_directive_arg(line, "name"))) { if (!*arg || !rd_quoted(arg, e->name, sizeof(e->name), true)) status = DIV_ERR_INVALID; }
+            else if ((arg = rd_directive_arg(line, "general description"))) { if (!*arg || !rd_quoted(arg, e->description, sizeof(e->description), true)) status = DIV_ERR_INVALID; }
+            else if (rd_ci_eq(line, "passive")) e->passive = true;
+            else if ((arg = rd_directive_arg(line, "cost"))) { p = arg; v = &e->cost; }
+            else if ((arg = rd_directive_arg(line, "min level"))) { p = arg; v = &e->min_level; }
+            else if ((arg = rd_directive_arg(line, "level step"))) { p = arg; v = &e->level_step; }
+            else if ((arg = rd_directive_arg(line, "grouping"))) {
+                p = arg;
+                if (!rd_number(&p, &e->group_cat)) status = DIV_ERR_INVALID;
+                else { while (isspace((unsigned char)*p)) ++p; if (*p++ != ',' || !rd_number_eol(&p, &e->group_sub)) status = DIV_ERR_INVALID; }
+                p = NULL;
+            }
+            if (p && !rd_number_eol(&p, v)) status = DIV_ERR_INVALID;
+            if (status != DIV_OK) break;
+        }
+    }
+    free(copy); if (status != DIV_OK) div_bd_skills_free(out); return status;
+}
+
+div_status_t div_skillprops_parse(const char *text, size_t len, div_skill_prop_table_t *out)
+{
+    if (!out || !text || memchr(text, '\0', len) != NULL) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    char *copy = rd_text_copy(text, len);
+    if (!copy) return DIV_ERR_INTERNAL;
+    char *cursor = copy, *line; div_status_t status = DIV_OK;
+    while ((line = rd_line(&cursor)) != NULL) {
+        char *arg = rd_directive_arg(line, "SkillList");
+        if (!arg) continue;
+        if (!*arg) { status = DIV_ERR_INVALID; break; }
+        if (!rd_grow((void **)&out->entries, out->count, sizeof(*out->entries))) { status = DIV_ERR_INTERNAL; break; }
+        div_skill_prop_entry_t *e = &out->entries[out->count++];
+        char *p = NULL;
+        if (!rd_quoted_ex(arg, e->name, sizeof(e->name), false, &p) || e->name[0] == '\0') { status = DIV_ERR_INVALID; break; }
+        while (isspace((unsigned char)*p)) ++p;
+        if (!rd_starts_ci(p, "List") || !isspace((unsigned char)p[4])) { status = DIV_ERR_INVALID; break; }
+        p += 4;
+        for (;;) {
+            int32_t v;
+            if (!rd_number(&p, &v)) { status = DIV_ERR_INVALID; break; }
+            if (e->value_count >= DIV_PROP_MAX_VALS) { status = DIV_ERR_BOUNDS; break; }
+            e->values[e->value_count++] = v;
+            while (isspace((unsigned char)*p)) ++p;
+            if (!*p) break;
+            if (*p++ != ',') { status = DIV_ERR_INVALID; break; }
+        }
+        if (status != DIV_OK) break;
+    }
+    free(copy); if (status != DIV_OK) div_props_free(out); return status;
+}
+
+void div_alignment_free(div_alignment_table_t *t)
+{
+    if (t) { free(t->entries); memset(t, 0, sizeof(*t)); }
+}
+
+div_status_t div_alignment_parse(const char *text, size_t len, div_alignment_table_t *out)
+{
+    if (!out || !text || memchr(text, '\0', len) != NULL) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    char *copy = rd_text_copy(text, len);
+    if (!copy) return DIV_ERR_INTERNAL;
+    char *cursor = copy, *line; div_status_t status = DIV_OK;
+    div_alignment_entry_t *e = NULL;
+    while ((line = rd_line(&cursor)) != NULL) {
+        char *arg;
+        if (!e && ((arg = rd_directive_arg(line, "default")) || (arg = rd_directive_arg(line, "new entity")))) {
+            status = DIV_ERR_INVALID; break;
+        }
+        if ((arg = rd_directive_arg(line, "new alignment"))) {
+            if (!*arg) { status = DIV_ERR_INVALID; break; }
+            if (!rd_grow((void **)&out->entries, out->count, sizeof(*out->entries))) { status = DIV_ERR_INTERNAL; break; }
+            e = &out->entries[out->count++];
+            if (!rd_quoted(arg, e->name, sizeof(e->name), false) || e->name[0] == '\0') { status = DIV_ERR_INVALID; break; }
+        } else if (e && (arg = rd_directive_arg(line, "default"))) {
+            if (!*arg || !rd_number_eol(&arg, &e->default_rel)) { status = DIV_ERR_INVALID; break; }
+        } else if (e && (arg = rd_directive_arg(line, "new entity"))) {
+            char ent[64];
+            if (!*arg || !rd_quoted(arg, ent, sizeof ent, false) || ent[0] == '\0') { status = DIV_ERR_INVALID; break; }
+            if (e->entity_count == UINT32_MAX) { status = DIV_ERR_BOUNDS; break; }
+            ++e->entity_count;
+        }
+    }
+    free(copy); if (status != DIV_OK) div_alignment_free(out); return status;
+}
+
 /* ---- Unified loader ---- */
 div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, bool is_bd, uint32_t act_or_map)
 {
@@ -668,6 +921,9 @@ div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, 
     size_t len = 0u;
     uint8_t *buf = NULL;
     if (!is_bd) {
+        if ((buf = rd_load_rel(data_dir, "dat/magic.cmp", &len)) != NULL) {
+            (void)div_magic_cmp_parse(buf, len, &out->magic); free(buf);
+        }
         if ((buf = rd_load_rel(data_dir, "main/startup/static/books.000", &len)) != NULL) {
             (void)div_books000_parse(buf, len, &out->books); free(buf);
         }
@@ -684,6 +940,18 @@ div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, 
             (void)div_dialogs000_parse(buf, len, &out->dialogs000); free(buf);
         }
     } else {
+        if ((buf = rd_load_rel(data_dir, "Common/skills.dat", &len)) != NULL) {
+            (void)div_bd_skills_parse((const char *)buf, len, &out->bd_skills); free(buf);
+        }
+        if ((buf = rd_load_rel(data_dir, "Common/skillprops.dat", &len)) != NULL) {
+            (void)div_skillprops_parse((const char *)buf, len, &out->skillprops); free(buf);
+        }
+        if ((buf = rd_load_rel(data_dir, "Common/magic.dat", &len)) != NULL) {
+            (void)div_magic_dat_parse((const char *)buf, len, &out->magic); free(buf);
+        }
+        if ((buf = rd_load_rel(data_dir, "Common/alignment.dat", &len)) != NULL) {
+            (void)div_alignment_parse((const char *)buf, len, &out->alignments); free(buf);
+        }
         uint32_t act = act_or_map >= 1u && act_or_map <= 5u ? act_or_map : 1u;
         char rel[128];
         if ((buf = rd_load_rel(data_dir, "Common/props.000", &len)) != NULL) {
@@ -728,5 +996,9 @@ void div_retail_data_free(div_retail_data_t *d)
     div_itemgen_free(&d->itemgen);
     div_books_free(&d->books);
     div_dialogs000_free(&d->dialogs000);
+    div_magic_free(&d->magic);
+    div_bd_skills_free(&d->bd_skills);
+    div_props_free(&d->skillprops);
+    div_alignment_free(&d->alignments);
     memset(d, 0, sizeof(*d));
 }

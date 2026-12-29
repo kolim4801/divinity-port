@@ -1074,18 +1074,28 @@ void div_world_scene_render_hud_vitals(div_world_scene_t *scene, uint8_t *fb, ui
                                       size_t stride, bool bd, int32_t cam_ty,
                                       float hp_ratio, float mp_ratio, float xp_ratio)
 {
+    div_world_scene_render_hud_vitals_party(scene, fb, w, h, stride, bd, cam_ty,
+                                           hp_ratio, mp_ratio, xp_ratio, 1.0f, 1.0f, 1.0f);
+}
+
+void div_world_scene_render_hud_vitals_party(div_world_scene_t *scene, uint8_t *fb, uint32_t w, uint32_t h,
+                                            size_t stride, bool bd, int32_t cam_ty,
+                                            float hp0, float mp0, float xp0,
+                                            float hp1, float mp1, float xp1)
+{
     if (!scene || !scene->state || !fb || !w || !h ||
         (uint64_t)w * 4u > SIZE_MAX || stride < (size_t)w * 4u ||
         (h > 1 && stride > (SIZE_MAX - (size_t)w * 4u) / (h - 1u))) return;
-    hp_ratio = unit_ratio(hp_ratio); mp_ratio = unit_ratio(mp_ratio); xp_ratio = unit_ratio(xp_ratio);
+    hp0 = unit_ratio(hp0); mp0 = unit_ratio(mp0); xp0 = unit_ratio(xp0);
+    hp1 = unit_ratio(hp1); mp1 = unit_ratio(mp1); xp1 = unit_ratio(xp1);
     if (!bd) {
         const div_sprite_rgba_t *bar = div_world_scene_sprite(scene, 8, 121);
         if (!bar) return;
         int64_t x = ((int64_t)w - 660) / 2, y = (int64_t)h - 101;
         blit(fb, w, h, stride, bar, x, y);
-        hud_vital(scene, fb, w, h, stride, 137, x + 31, y + 70, hp_ratio);
-        hud_vital(scene, fb, w, h, stride, 138, x + 530, y + 70, mp_ratio);
-        hud_vital(scene, fb, w, h, stride, 182, x + 280, y + 86, xp_ratio);
+        hud_vital(scene, fb, w, h, stride, 137, x + 31, y + 70, hp0);
+        hud_vital(scene, fb, w, h, stride, 138, x + 530, y + 70, mp0);
+        hud_vital(scene, fb, w, h, stride, 182, x + 280, y + 86, xp0);
         static const uint32_t icons[] = {126, 123, 129, 225, 229, 233};
         static const int64_t slot_x[6] = {171, 223, 275, 344, 396, 448};
         for (size_t i = 0; i < 6; ++i)
@@ -1101,9 +1111,9 @@ void div_world_scene_render_hud_vitals(div_world_scene_t *scene, uint8_t *fb, ui
         hud_sprite(scene, fb, w, h, stride, 8, 706, x + 66, y + 4);
         hud_sprite(scene, fb, w, h, stride, 8, 706, x + 66, y + 34);
         hud_sprite(scene, fb, w, h, stride, 8, 710, x + 66, y + 64);
-        hud_vital(scene, fb, w, h, stride, 714, x + 5, y + 66, i ? 1.0f : hp_ratio);
-        hud_vital(scene, fb, w, h, stride, 715, x + 5, y + 75, i ? 1.0f : mp_ratio);
-        hud_vital(scene, fb, w, h, stride, 746, x + 5, y + 84, i ? 1.0f : xp_ratio);
+        hud_vital(scene, fb, w, h, stride, 714, x + 5, y + 66, i ? hp1 : hp0);
+        hud_vital(scene, fb, w, h, stride, 715, x + 5, y + 75, i ? mp1 : mp0);
+        hud_vital(scene, fb, w, h, stride, 746, x + 5, y + 84, i ? xp1 : xp0);
     }
     int64_t x = (int64_t)w - 189, y = 102;
     hud_sprite(scene, fb, w, h, stride, 8, 716, x, y);

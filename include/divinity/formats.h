@@ -322,6 +322,9 @@ void div_world_scene_render_hud_vitals(div_world_scene_t *scene, uint8_t *fb,
                                        uint32_t w, uint32_t h, size_t stride,
                                        bool bd, int32_t cam_ty, float hp_ratio,
                                        float mp_ratio, float xp_ratio);
+void div_world_scene_render_hud_vitals_party(div_world_scene_t *scene, uint8_t *fb,
+    uint32_t w, uint32_t h, size_t stride, bool bd, int32_t cam_ty,
+    float hp0, float mp0, float xp0, float hp1, float mp1, float xp1);
 
 typedef struct {
     uint32_t offset, size, flags, reserved;
@@ -761,6 +764,19 @@ typedef struct {
 } div_dialogs000_table_t;
 
 typedef struct {
+    int32_t id, min_level, max_level, cast_frames, connect_frames, exec_frames, after_frames;
+} div_magic_timing_t;
+typedef struct { uint32_t count; div_magic_timing_t *entries; } div_magic_table_t;
+typedef struct {
+    char id[64], name[96], description[256];
+    int32_t cost, min_level, level_step, group_cat, group_sub;
+    bool passive;
+} div_bd_skill_entry_t;
+typedef struct { uint32_t count; div_bd_skill_entry_t *entries; } div_bd_skill_table_t;
+typedef struct { char name[64]; int32_t default_rel; uint32_t entity_count; } div_alignment_entry_t;
+typedef struct { uint32_t count; div_alignment_entry_t *entries; } div_alignment_table_t;
+
+typedef struct {
     bool is_bd;
     div_telpstate_table_t telpstates;
     div_quest_log_table_t quest_log;
@@ -772,8 +788,20 @@ typedef struct {
     div_itemgen_table_t itemgen;
     div_book_table_t books;
     div_dialogs000_table_t dialogs000;
+    div_magic_table_t magic;
+    div_bd_skill_table_t bd_skills;
+    div_skill_prop_table_t skillprops;
+    div_alignment_table_t alignments;
 } div_retail_data_t;
 
+div_status_t div_magic_cmp_parse(const uint8_t *buf, size_t len, div_magic_table_t *out);
+div_status_t div_magic_dat_parse(const char *text, size_t len, div_magic_table_t *out);
+void div_magic_free(div_magic_table_t *t);
+div_status_t div_bd_skills_parse(const char *text, size_t len, div_bd_skill_table_t *out);
+void div_bd_skills_free(div_bd_skill_table_t *t);
+div_status_t div_skillprops_parse(const char *text, size_t len, div_skill_prop_table_t *out);
+div_status_t div_alignment_parse(const char *text, size_t len, div_alignment_table_t *out);
+void div_alignment_free(div_alignment_table_t *t);
 div_status_t div_telpstates_parse(const uint8_t *buf, size_t len, div_telpstate_table_t *out);
 void div_telpstates_free(div_telpstate_table_t *t);
 div_status_t div_quest_log_parse_full(const uint8_t *buf, size_t len, div_quest_log_table_t *out);
