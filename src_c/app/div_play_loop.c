@@ -1595,7 +1595,7 @@ static bool resolve_story_dialog_target(const story_cb_ctx_t *ctx,
             const div_sim_entity_t *e = &ctx->sim->entities[i];
             if (pass > 0u && e->kind != DIV_ENT_NPC && e->kind != DIV_ENT_ENEMY) continue;
             const char *oname = ctx_entity_osiris_name(ctx, e);
-            bool match = pass == 0u ? (oname && play_ci_eq(npc_name, oname)) :
+            bool match = pass == 0u ? entity_matches_osiris_name(ctx, e, npc_name) :
                 pass == 1u ? (e->name[0] && play_ci_eq(npc_name, e->name) &&
                               !(is_qualified_osiris_id(npc_name) && oname && oname[0])) :
                 ((!oname || !oname[0]) && strlen(e->name) >= 3u && !play_ci_eq(e->name, "NPC") &&

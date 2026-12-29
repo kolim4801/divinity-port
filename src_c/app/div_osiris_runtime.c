@@ -852,9 +852,6 @@ static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_stor
                     uint32_t canon_idx = find_rete_index_fast(sc, n->id);
                     f->scan_i = canon_idx != UINT32_MAX ? sc->in_head[canon_idx] : UINT32_MAX;
                     goto scan_incoming;
-                } else if (n->node_type == 3u || n->node_type == 6u) {
-                    child = n->left_id ? n->left_id : n->right_id;
-                    f->stage = 3u;
                 } else if (n->left_id) {
                     child = n->left_id;
                     f->stage = 1u;
@@ -988,8 +985,8 @@ typedef struct {
 static bool positive_parent(const div_osiris_rete_node_t *c, uint32_t id)
 {
     return id && (c->left_id == id || (c->right_id == id &&
-        (c->node_type == 4u || c->node_type == 7u ||
-         ((c->node_type == 3u || c->node_type == 6u) && !c->left_id))));
+        (c->node_type == 3u || c->node_type == 4u ||
+         c->node_type == 6u || c->node_type == 7u)));
 }
 static void ring_push(ring_q_t *q, uint32_t idx)
 {

@@ -2719,6 +2719,27 @@ int main(void)
     {
         div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 3u },
+            { .id = 2u, .node_type = 1u, .name = "UnsetFact" },
+            { .id = 3u, .node_type = 6u, .name = "Opaque", .left_id = 1u, .right_id = 2u },
+            { .id = 4u, .node_type = 5u, .left_id = 1u, .right_id = 3u, .target_id = 5u },
+            { .id = 5u, .node_type = 7u, .action_name = "Rule" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u };
+        div_osi_rt_action_t acts[1];
+        for (uint32_t type = 3u; type <= 6u; type += 3u) {
+            div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+            CHECK(ort != NULL);
+            nodes[2].node_type = type;
+            CHECK(div_osiris_rt_fire_event(ort, &graph, "Ev", NULL, 0, acts, 1u) == 1u);
+            CHECK(div_osiris_rt_fire_event(ort, &graph, "UnsetFact", NULL, 0, acts, 1u) != DIV_OSI_RT_FIRE_OOM);
+            CHECK(div_osiris_rt_fire_event(ort, &graph, "Ev", NULL, 0, acts, 1u) == 0u);
+            free(ort);
+        }
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 3u },
             { .id = 2u, .node_type = 1u, .name = "DB_Blocked" },
             { .id = 3u, .node_type = 5u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
             { .id = 4u, .node_type = 7u, .action_name = "NotAnd" },
