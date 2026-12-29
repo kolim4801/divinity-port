@@ -1376,7 +1376,7 @@ static bool builtin_is_supported(const char *name)
 static bool db_uses_relational(const div_osiris_story_db_t *db)
 {
     if (!db || !db->rete_graph || !db->parsed_rete_count) return false;
-    if (db->adapter_count > 0u) return true;
+    if (db->adapter_count > 0u || db->init_db_count > 0u || db->init_fact_count > 0u || db->rete_action_arg_count > 0u) return true;
     for (uint32_t i = 0u; i < db->parsed_rete_count; ++i)
         if (db->rete_graph[i].has_relop != 0u || (db->rete_graph[i].node_type == 3u && db->rete_graph[i].name[0] && builtin_is_supported(db->rete_graph[i].name))) return true;
     return false;

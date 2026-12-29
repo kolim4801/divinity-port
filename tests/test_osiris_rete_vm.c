@@ -3290,6 +3290,30 @@ static void test_relational_queries(void)
         CHECK(acts[0].has_iarg && acts[0].iarg == 11);
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 2, acts, 1u, NULL, NULL) == 0u);
     }
+    {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 2u, .node_type = 1u, .ref = 1u, .node_arity = 1u, .name = "DB_InitOnly" },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u },
+            { .id = 4u, .node_type = 7u, .left_id = 3u, .action_count = 1u }
+        };
+        div_osiris_init_db_t init = { .id = 1u, .arity = 1u, .fact_count = 1u };
+        div_osiris_init_fact_t fact = { .col_count = 1u };
+        div_osiris_val_t val = { .kind = DIV_OSI_VAL_INT, .i32 = 42 };
+        char strings[] = "\0Action";
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 1u };
+        div_osiris_rete_action_arg_t arg = { .is_var = 1u, .var_slot = 0u };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 4u,
+            .init_dbs = &init, .init_db_count = 1u, .init_facts = &fact, .init_fact_count = 1u,
+            .init_fact_vals = &val, .init_fact_val_count = 1u, .adapters = NULL, .adapter_count = 0u,
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = &arg,
+            .rete_action_arg_count = 1u, .rete_action_strings = strings,
+            .rete_action_strings_len = sizeof(strings) };
+        div_osi_rt_action_t acts[1];
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(acts[0].has_iarg && acts[0].iarg == 42);
+    }
     div_story000_db_free(&parsed); free(story.data);
 }
 
