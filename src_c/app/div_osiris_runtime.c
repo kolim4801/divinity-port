@@ -885,7 +885,7 @@ eval_right:
         }
         idx = find_rete_index_fast(sc, child);
 push_child:
-        if (idx == UINT32_MAX) { result = TRI_FALSE; continue; }
+        if (idx == UINT32_MAX) { result = TRI_UNKNOWN; continue; }
         bool is_source = db->rete_graph[idx].node_type == 1u || db->rete_graph[idx].node_type == 2u;
         uint32_t mkey = (idx << 1u) | (uint32_t)(child_via && is_source);
         uint8_t state = sc->memo_tag[mkey] == sc->memo_epoch ? sc->memo_val[mkey] : 0u;

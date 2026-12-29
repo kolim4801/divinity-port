@@ -2295,6 +2295,68 @@ static void reload_map_retail_assets(play_t *p, div_world_scene_t *scene,
     }
 }
 
+static void seed_retail_campaign_state(const play_t *p, div_world_sim_t *sim,
+                                       div_story_runtime_t *story, bool import_retail_items)
+{
+    /* When importing a retail save, also pull named items into free inventory slots. */
+    if (import_retail_items && p->retail_pop.item_count > 0u) {
+        for (uint32_t k = 0; k < p->retail_pop.item_count && div_world_sim_total_items(sim) < DIV_SIM_TOTAL_ITEMS; ++k) {
+            const div_retail_item_rec_t *ri = &p->retail_pop.items[k];
+            bool exists = false;
+            for (uint32_t j = 0; j < div_world_sim_total_items(sim); ++j) {
+                const div_sim_item_t *item = div_world_sim_item_at_const(sim, j);
+                if (item && strcmp(item->name, ri->name) == 0) { exists = true; break; }
+            }
+            if (!exists) div_world_sim_add_item(sim, ri->kind ? ri->kind : DIV_ITEM_MISC, ri->name, ri->qty > 0 ? ri->qty : 1, ri->value);
+        }
+    }
+    if (p->retail_data.itemgen.count > 0u && sim->merchant_item_count < DIV_SIM_MAX_MERCHANT_ITEMS) {
+        for (uint32_t k = 0; k < p->retail_data.itemgen.count && sim->merchant_item_count < DIV_SIM_MAX_MERCHANT_ITEMS; ++k) {
+            const div_itemgen_entry_t *ig = &p->retail_data.itemgen.entries[k];
+            if (!(ig->slot_mask & 3u) || ig->gold <= 0) continue;
+            div_sim_item_t *mi = &sim->merchant_items[sim->merchant_item_count++];
+            memset(mi, 0, sizeof(*mi));
+            mi->id = 200u + k;
+            mi->kind = (ig->slot_mask & 1u) ? DIV_ITEM_WEAPON : DIV_ITEM_ARMOR;
+            mi->qty = 1;
+            mi->value = ig->gold;
+            mi->slot = (mi->kind == DIV_ITEM_WEAPON) ? 8u : 2u;
+            mi->power = ig->max_val > 0 ? ig->max_val + 4 : 6;
+            mi->durability = mi->max_durability = 60;
+            mi->weight = 6;
+            snprintf(mi->name, sizeof(mi->name), "%.24s %s", ig->affix,
+                     (mi->kind == DIV_ITEM_WEAPON) ? "Blade" : "Mail");
+        }
+    }
+    /* Baseline startup quest states loaded from static main/startup/quest_log.000 (independent of --import-retail-save). */
+    if (p->retail_data.quest_log.count > 0u) {
+        for (uint32_t i = 0; i < p->retail_data.quest_log.count; ++i) {
+            uint32_t qid = p->retail_data.quest_log.entries[i].id;
+            uint32_t qst = p->retail_data.quest_log.entries[i].state;
+            if (qst != 2u) continue;
+            for (uint32_t j = 0; j < story->quest_count; ++j)
+                if (story->quests[j].id == qid) story->quests[j].state = DIV_QUEST_COMPLETED;
+            for (uint32_t j = 0; j < story->all_quest_count; ++j)
+                if (story->all_quests[j].id == qid) story->all_quests[j].state = DIV_QUEST_COMPLETED;
+        }
+    }
+}
+
+static void run_campaign_init_story(play_t *p, div_world_sim_t *sim,
+                                    div_story_runtime_t *story)
+{
+    {
+        story_cb_ctx_t sctx = {p, sim, story, 0};
+        div_story_callbacks_t cbs = make_story_cbs();
+        (void)div_story_runtime_execute_init_goals(story, &cbs, &sctx);
+        if (div_story_runtime_fire_event(story, DIV_OSI_EV_STORY_STARTS, NULL, 0, 0, &cbs, &sctx) == DIV_OSI_RT_FIRE_OOM)
+            fprintf(stderr, "osiris rete: out of memory firing StoryStarts\n");
+        (void)div_story_runtime_fire_event(story, DIV_OSI_EV_NEW_HOUR, "Time", 0, 0, &cbs, &sctx);
+        if (story->has_story_db && story->story_db.xp_table_count > 0u)
+            div_world_sim_apply_xp_table(sim, story->story_db.xp_table, story->story_db.xp_table_count);
+    }
+}
+
 static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *scene,
                            div_story_runtime_t *story, const char *data_dir,
                            const char *effective_save_dir, const char *save_path,
@@ -2406,9 +2468,105 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
     set_toast(p,ok?"Quickloaded":map_failed?"Load failed: map unavailable":"Load failed");
     return ok;
 }
+/* New Game always starts a fresh un-imported campaign using cfg->save_dir (never inheriting --import-retail-save). */
+static bool start_new_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *scene,
+                           div_story_runtime_t *story, const div_play_config_t *cfg,
+                           const char **effective_save_dir, double *stream_x, double *stream_y,
+                           double *cam_fx, double *cam_fy)
+{
+    bool bd = cfg->campaign == DIV_CAMPAIGN_BD;
+    const char *new_save_dir = cfg->save_dir;
+    uint8_t *ada_snap = malloc(1024u * 1024u);
+    size_t ada_snap_len = 0u;
+    if (!ada_snap || div_ada_serialize_snapshot(ada_snap, 1024u * 1024u, &ada_snap_len) != DIV_OK) {
+        free(ada_snap);
+        set_toast(p, "New game failed");
+        return false;
+    }
+
+    div_world_scene_t next_scene = {0};
+    div_story_runtime_t *next_story = NULL;
+    bool ok = div_world_scene_open_map(&next_scene, cfg->data_dir, bd,
+                                       cfg->start_map_or_act, new_save_dir) == DIV_OK;
+    if (ok) {
+        next_story = calloc(1u, sizeof *next_story);
+        ok = next_story != NULL;
+    }
+    if (ok) {
+        div_ada_rules_reset(0);
+        div_ada_osiris_reset();
+        div_ada_quest_reset();
+        div_ada_campaign_reset(cfg->campaign);
+        ok = div_story_runtime_init(next_story, cfg->data_dir, bd) == DIV_OK;
+    }
+    uint32_t start_map = div_world_scene_current_map(&next_scene);
+    if (ok && bd && start_map >= 1u && start_map <= 5u) {
+        uint32_t active_act = 0u, gen = 0u;
+        ok = div_ada_campaign_stage_act(start_map, 0, start_map, 0, 0) == DIV_OK &&
+             div_ada_campaign_validate_and_commit_act(1, 1, 1, &active_act, &gen) == DIV_OK;
+    }
+    if (!ok) {
+        div_world_scene_close(&next_scene);
+        if (next_story) { div_story_runtime_free(next_story); free(next_story); }
+        (void)div_ada_restore_snapshot(ada_snap, ada_snap_len);
+        free(ada_snap);
+        set_toast(p, "New game failed");
+        return false;
+    }
+
+    free(ada_snap);
+    div_world_scene_close(scene);
+    *scene = next_scene;
+    if (*effective_save_dir != new_save_dir) {
+        *effective_save_dir = new_save_dir;
+        if (bd) for (uint32_t act = 1u; act <= 5u; ++act) {
+            div_retail_world_pop_free(&p->bd_act_pops[act]);
+            (void)div_retail_world_pop_load(&p->bd_act_pops[act], cfg->data_dir, true, act, new_save_dir);
+        } else {
+            div_retail_world_pop_free(&p->retail_pop);
+            (void)div_retail_world_pop_load(&p->retail_pop, cfg->data_dir, false, start_map, new_save_dir);
+        }
+        for (uint32_t m = bd ? 1u : 0u; m <= (bd ? 5u : 4u); ++m) {
+            free(p->door_bits[m]);
+            p->door_bits[m] = NULL;
+            p->door_bit_count[m] = 0u;
+            (void)div_world_scene_load_door_bitset(cfg->data_dir, bd, m, new_save_dir, &p->door_bits[m], &p->door_bit_count[m]);
+        }
+    }
+    reload_map_retail_assets(p, scene, cfg->data_dir, bd, new_save_dir);
+    div_story_runtime_free(story);
+    *story = *next_story;
+    free(next_story);
+    int64_t def_sx = 0, def_sy = 0;
+    div_world_scene_find_default_spawn(scene, bd, &def_sx, &def_sy);
+    bool bd_dk_joined = bd && (start_map >= 2u || def_sy <= 300 * 64);
+    div_world_sim_free(sim);
+    div_world_sim_init(sim, bd, bd_dk_joined, (double)def_sx, (double)def_sy);
+    div_world_sim_set_map(sim, start_map);
+    if (bd && start_map >= 2u) sim->bd_started_joined = false;
+    if (bd && sim->dk_joined && sim->hero.max_hp > 0)
+        (void)div_ada_campaign_soulforge_sync(sim->hero.hp > 0 ? (uint32_t)sim->hero.hp : 0u,
+                                              (uint32_t)sim->hero.max_hp);
+    memset(p->shroud, 0, sizeof p->shroud);
+    p->day_phase = sim->day_phase;
+    p->modal = 0; p->active_dialog_open = false; p->active_dialog_request_name[0] = '\0';
+    p->active_dialog_map_id = 0u; p->active_dialog_entity_id = 0u;
+    p->active_dialog_world_instance_id = 0u; p->active_dialog_npc_index = 0u;
+    p->journal_sel = 0u; p->journal_scroll = 0u; p->book_scroll = 0u;
+    p->book_cached_idx = UINT32_MAX; p->active_merchant[0] = '\0';
+    sync_paused(p, sim);
+    stream_and_apply_story_effects(p, scene, sim, story, true);
+    seed_retail_campaign_state(p, sim, story, false);
+    run_campaign_init_story(p, sim, story);
+    *stream_x = sim->x; *stream_y = sim->y;
+    *cam_fx = sim->x - p->game.width * 0.5; *cam_fy = sim->y - p->game.height * 0.5;
+    set_toast(p, "New game started");
+    return true;
+}
+
 static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_scene_t *scene,
-                                    div_story_runtime_t *story, const char *data_dir,
-                                    const char *effective_save_dir, const char *save_path,
+                                    div_story_runtime_t *story, const div_play_config_t *cfg,
+                                    const char **effective_save_dir, const char *save_path,
                                     bool bd, double *stream_x, double *stream_y,
                                     double *cam_fx, double *cam_fy,
                                     div_retail_ui_action_t act, int32_t idx)
@@ -2420,17 +2578,17 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
         break;
     case DIV_UI_ACT_NEW_GAME:
-        div_story_runtime_clear_pending_effects(story);
-        div_story_runtime_clear_aliases(story);
-        div_story_runtime_clear_pending_dialogs(story);
-        div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+        if (start_new_game(p, sim, scene, story, cfg, effective_save_dir, stream_x, stream_y, cam_fx, cam_fy)) {
+            div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
+            sfx = true;
+        }
         break;
     case DIV_UI_ACT_OPEN_CHARGEN:
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_CHARGEN);
         break;
     case DIV_UI_ACT_OPEN_LOAD:
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_LOAD);
-        start_save_scan(p, bd, story, effective_save_dir, save_path);
+        start_save_scan(p, bd, story, *effective_save_dir, save_path);
         p->need_refresh_saves = false;
         break;
     case DIV_UI_ACT_OPEN_OPTIONS:
@@ -2494,7 +2652,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
                 p->retail_ui.selected_idx = (uint32_t)idx;
                 refresh_thumb(p, bd, story);
             } else {
-                if (quickload_game(p, sim, scene, story, data_dir, effective_save_dir,
+                if (quickload_game(p, sim, scene, story, cfg->data_dir, *effective_save_dir,
                                    p->save_slot_paths[idx], p->save_slot_allow_symlink[idx], p->save_slot_hashes[idx], bd, stream_x, stream_y, cam_fx, cam_fy))
                     div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
                 else p->need_refresh_saves = true;
@@ -2874,57 +3032,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                                                   (uint32_t)sim.hero.max_hp);
     }
     stream_and_apply_story_effects(&p, &scene, &sim, &story, true);
-    /* When importing a retail save, also pull named items into free inventory slots. */
-    if (cfg->import_retail_save && cfg->import_retail_save[0] && p.retail_pop.item_count > 0u) {
-        for (uint32_t k = 0; k < p.retail_pop.item_count && div_world_sim_total_items(&sim) < DIV_SIM_TOTAL_ITEMS; ++k) {
-            const div_retail_item_rec_t *ri = &p.retail_pop.items[k];
-            bool exists = false;
-            for (uint32_t j = 0; j < div_world_sim_total_items(&sim); ++j) {
-                const div_sim_item_t *item = div_world_sim_item_at_const(&sim, j);
-                if (item && strcmp(item->name, ri->name) == 0) { exists = true; break; }
-            }
-            if (!exists) div_world_sim_add_item(&sim, ri->kind ? ri->kind : DIV_ITEM_MISC, ri->name, ri->qty > 0 ? ri->qty : 1, ri->value);
-        }
-    }
-    if (p.retail_data.itemgen.count > 0u && sim.merchant_item_count < DIV_SIM_MAX_MERCHANT_ITEMS) {
-        for (uint32_t k = 0; k < p.retail_data.itemgen.count && sim.merchant_item_count < DIV_SIM_MAX_MERCHANT_ITEMS; ++k) {
-            const div_itemgen_entry_t *ig = &p.retail_data.itemgen.entries[k];
-            if (!(ig->slot_mask & 3u) || ig->gold <= 0) continue;
-            div_sim_item_t *mi = &sim.merchant_items[sim.merchant_item_count++];
-            memset(mi, 0, sizeof(*mi));
-            mi->id = 200u + k;
-            mi->kind = (ig->slot_mask & 1u) ? DIV_ITEM_WEAPON : DIV_ITEM_ARMOR;
-            mi->qty = 1;
-            mi->value = ig->gold;
-            mi->slot = (mi->kind == DIV_ITEM_WEAPON) ? 8u : 2u;
-            mi->power = ig->max_val > 0 ? ig->max_val + 4 : 6;
-            mi->durability = mi->max_durability = 60;
-            mi->weight = 6;
-            snprintf(mi->name, sizeof(mi->name), "%.24s %s", ig->affix,
-                     (mi->kind == DIV_ITEM_WEAPON) ? "Blade" : "Mail");
-        }
-    }
-    if (p.retail_data.quest_log.count > 0u) {
-        for (uint32_t i = 0; i < p.retail_data.quest_log.count; ++i) {
-            uint32_t qid = p.retail_data.quest_log.entries[i].id;
-            uint32_t qst = p.retail_data.quest_log.entries[i].state;
-            if (qst != 2u) continue;
-            for (uint32_t j = 0; j < story.quest_count; ++j)
-                if (story.quests[j].id == qid) story.quests[j].state = DIV_QUEST_COMPLETED;
-            for (uint32_t j = 0; j < story.all_quest_count; ++j)
-                if (story.all_quests[j].id == qid) story.all_quests[j].state = DIV_QUEST_COMPLETED;
-        }
-    }
-    {
-        story_cb_ctx_t sctx = {&p, &sim, &story, 0};
-        div_story_callbacks_t cbs = make_story_cbs();
-        (void)div_story_runtime_execute_init_goals(&story, &cbs, &sctx);
-        if (div_story_runtime_fire_event(&story, DIV_OSI_EV_STORY_STARTS, NULL, 0, 0, &cbs, &sctx) == DIV_OSI_RT_FIRE_OOM)
-            fprintf(stderr, "osiris rete: out of memory firing StoryStarts\n");
-        (void)div_story_runtime_fire_event(&story, DIV_OSI_EV_NEW_HOUR, "Time", 0, 0, &cbs, &sctx);
-        if (story.has_story_db && story.story_db.xp_table_count > 0u)
-            div_world_sim_apply_xp_table(&sim, story.story_db.xp_table, story.story_db.xp_table_count);
-    }
+    seed_retail_campaign_state(&p, &sim, &story, cfg->import_retail_save && cfg->import_retail_save[0]);
+    run_campaign_init_story(&p, &sim, &story);
     double stream_x=sim.x, stream_y=sim.y;
     const div_platform_config_t pc={.width=cfg->width,.height=cfg->height,.title=bd?"Beyond Divinity - Clean-Room Port":"Divine Divinity - Clean-Room Port",.gl_profile=DIV_GL_NONE,.headless=cfg->headless};
     if (div_platform_init(&p.platform,&pc)!=DIV_OK) goto done;
@@ -2982,7 +3091,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     if (down && (e.key == DIV_KEY_BACKSPACE || (scripted && e.key == DIV_KEY_MINUS)))
                         div_ui_text_backspace(p.retail_ui.char_name, sizeof p.retail_ui.char_name);
                     else if (down && !e.key_repeat && e.key == DIV_KEY_RETURN)
-                        handle_retail_ui_action(&p,&sim,&scene,&story,cfg->data_dir,effective_save_dir,
+                        handle_retail_ui_action(&p,&sim,&scene,&story,cfg,&effective_save_dir,
                                                 save_path,bd,&stream_x,&stream_y,&cam_fx,&cam_fy,
                                                 DIV_UI_ACT_CONFIRM_CHARGEN,-1);
                     else if (down && scripted) {
@@ -3123,7 +3232,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         div_retail_ui_view_t view; int32_t hit_idx=-1;
                         fill_ui_view(&sim,p.retail_ui.char_name,p.active_merchant,p.toast_frames?p.toast:"",&view); view.book_count = p.retail_data.books.count;
                         div_retail_ui_action_t uact=div_retail_ui_hit_test(&p.retail_ui,&view,(uint32_t)gw,(uint32_t)gh,gx,gy,&hit_idx);
-                        handle_retail_ui_action(&p,&sim,&scene,&story,cfg->data_dir,effective_save_dir,save_path,bd,&stream_x,&stream_y,&cam_fx,&cam_fy,uact,hit_idx);
+                        handle_retail_ui_action(&p,&sim,&scene,&story,cfg,&effective_save_dir,save_path,bd,&stream_x,&stream_y,&cam_fx,&cam_fy,uact,hit_idx);
                         continue;
                     }
                     if (p.modal) {

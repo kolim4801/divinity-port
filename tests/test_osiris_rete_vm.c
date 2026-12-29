@@ -2607,6 +2607,25 @@ int main(void)
 
     {
         div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "DanglingDirect", .target_id = 2u },
+            { .id = 2u, .node_type = 5u, .left_id = 1u, .right_id = 999u, .target_id = 3u },
+            { .id = 3u, .node_type = 7u, .action_name = "DirectAction" },
+            { .id = 4u, .node_type = 2u, .name = "DanglingNested", .target_id = 5u },
+            { .id = 5u, .node_type = 5u, .left_id = 4u, .right_id = 6u, .target_id = 7u },
+            { .id = 6u, .node_type = 3u, .left_id = 999u },
+            { .id = 7u, .node_type = 7u, .action_name = "NestedAction" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 7u };
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        div_osi_rt_action_t acts[1];
+        CHECK(ort != NULL);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DanglingDirect", NULL, 0, acts, 1u) == 0u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DanglingNested", NULL, 0, acts, 1u) == 0u);
+        free(ort);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 3u },
             { .id = 2u, .node_type = 1u, .name = "DB_Blocked" },
             { .id = 3u, .node_type = 5u, .left_id = 1u, .right_id = 2u, .target_id = 4u },
