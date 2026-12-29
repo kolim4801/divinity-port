@@ -553,18 +553,12 @@ static bool ci_eq(const char *a, const char *b);
 static void seed_dd1_quests_from_story(div_story_runtime_t *rt);
 
 /* Caller must pass uninitialized/zeroed *rt; call div_story_runtime_free() before reusing. */
-div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_dir, bool is_bd)
+div_status_t div_story_runtime_load(div_story_runtime_t *rt, const char *data_dir, bool is_bd)
 {
     if (!rt) return DIV_ERR_INVALID;
     memset(rt, 0, sizeof(*rt));
     rt->is_bd = is_bd;
     rt->next_quest_id = 1u;
-    div_ada_osiris_reset(); div_ada_quest_reset();
-    for (uint32_t i = 1; i <= 4u; ++i) (void)div_ada_osiris_register_goal(i, 0);
-    (void)div_ada_osiris_register_rule(1, 10, DIV_OSIRIS_ACT_ASSERT_FACT, 11, 0, 0);
-    (void)div_ada_osiris_register_rule(2, 12, DIV_OSIRIS_ACT_COMPLETE_GOAL, 2, 0, 0);
-    (void)div_ada_osiris_register_rule(3, 13, DIV_OSIRIS_ACT_COMPLETE_GOAL, 1, 0, 0);
-    (void)div_ada_osiris_register_rule(4, 14, DIV_OSIRIS_ACT_COMPLETE_GOAL, 3, 0, 0);
     if (data_dir && *data_dir) {
         size_t len; uint8_t *buf = load(data_dir, is_bd ? "Acts/Act1/Localizations/text.cmp" : "localizations/english/text.cmp", &len);
         if (buf) { (void)div_text_cmp_parse(buf, len, &rt->text_table); free(buf); }
@@ -588,16 +582,18 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
                     rt->compiled_func_count = db.func_count;
                     rt->compiled_rete_count = db.rete_node_count;
                     rt->osiris_string_count = db.info.section_word1;
-                    for (uint32_t i = 0; i < db.func_count && i < 256u; ++i)
-                        (void)div_ada_osiris_assert_fact(1000u + i, 0u, 0u);
+                    for (uint32_t i = 0; i < db.func_count && i < 256u; ++i) {
+                        rt->init_meta_a[i] = 0u; rt->init_meta_b[i] = 0u; rt->init_meta_count = i + 1u;
+                    }
                     seed_dd1_quests_from_story(rt);
                 } else {
                     div_osiris_compiled_story_t cs = {0};
                     if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
                         rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
                         rt->osiris_string_count = cs.info.section_word1;
-                        for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i)
-                            (void)div_ada_osiris_assert_fact(1000u + i, cs.funcs[i].arity, cs.funcs[i].tail_count);
+                        for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i) {
+                            rt->init_meta_a[i] = cs.funcs[i].arity; rt->init_meta_b[i] = cs.funcs[i].tail_count; rt->init_meta_count = i + 1u;
+                        }
                         div_story000_compiled_free(&cs);
                     } else if (div_story000_parse(buf, len, &info, NULL, 0) == DIV_OK) rt->osiris_string_count = info.section_word1;
                 }
@@ -646,14 +642,16 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
                     rt->has_story_db = true;
                     rt->compiled_func_count = db.func_count;
                     rt->compiled_rete_count = db.rete_node_count;
-                    for (uint32_t i = 0; i < db.func_count && i < 256u; ++i)
-                        (void)div_ada_osiris_assert_fact(1000u + i, 0u, 0u);
+                    for (uint32_t i = 0; i < db.func_count && i < 256u; ++i) {
+                        rt->init_meta_a[i] = 0u; rt->init_meta_b[i] = 0u; rt->init_meta_count = i + 1u;
+                    }
                 } else {
                     div_osiris_compiled_story_t cs = {0};
                     if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
                         rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
-                        for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i)
-                            (void)div_ada_osiris_assert_fact(1000u + i, cs.funcs[i].arity, cs.funcs[i].tail_count);
+                        for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i) {
+                            rt->init_meta_a[i] = cs.funcs[i].arity; rt->init_meta_b[i] = cs.funcs[i].tail_count; rt->init_meta_count = i + 1u;
+                        }
                         div_story000_compiled_free(&cs);
                     }
                 }
@@ -692,9 +690,29 @@ div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_di
     }
     rt->kill_enemy_exact = is_bd;
     rt->kill_enemy_kind = is_bd ? 10u : 0u;
-    for (uint32_t i = 0; i < rt->quest_count; ++i)
-        if (rt->quests[i].state == DIV_QUEST_ACTIVE) (void)div_ada_quest_open(i + 1u);
     return DIV_OK;
+}
+
+void div_story_runtime_sync_ada(const div_story_runtime_t *rt)
+{
+    if (!rt) return;
+    div_ada_osiris_reset(); div_ada_quest_reset();
+    for (uint32_t i = 1; i <= 4u; ++i) (void)div_ada_osiris_register_goal(i, 0);
+    (void)div_ada_osiris_register_rule(1, 10, DIV_OSIRIS_ACT_ASSERT_FACT, 11, 0, 0);
+    (void)div_ada_osiris_register_rule(2, 12, DIV_OSIRIS_ACT_COMPLETE_GOAL, 2, 0, 0);
+    (void)div_ada_osiris_register_rule(3, 13, DIV_OSIRIS_ACT_COMPLETE_GOAL, 1, 0, 0);
+    (void)div_ada_osiris_register_rule(4, 14, DIV_OSIRIS_ACT_COMPLETE_GOAL, 3, 0, 0);
+    for (uint32_t i = 0u; i < rt->init_meta_count && i < 256u; ++i)
+        (void)div_ada_osiris_assert_fact(1000u + i, rt->init_meta_a[i], rt->init_meta_b[i]);
+    for (uint32_t i = 0u; i < rt->quest_count; ++i)
+        if (rt->quests[i].state == DIV_QUEST_ACTIVE) (void)div_ada_quest_open(i + 1u);
+}
+
+div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_dir, bool is_bd)
+{
+    div_status_t st = div_story_runtime_load(rt, data_dir, is_bd);
+    if (st == DIV_OK) div_story_runtime_sync_ada(rt);
+    return st;
 }
 
 void div_story_runtime_set_dd1_flag(div_story_runtime_t *rt, uint32_t flag_id, bool value)

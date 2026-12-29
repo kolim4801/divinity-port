@@ -19,6 +19,8 @@ package Divinity.Campaign with Preelaborate is
      (Campaign_Id : U32 := Campaign_BD; Rules_Flags : U32 := Rule_Classic;
       Status : out I32);
    procedure Reset (Campaign_Id : U32 := Campaign_BD);
+   procedure Reset_To_Act
+     (Campaign_Id : U32; Target_Act : U32; Status : out I32);
 
    function Current_Campaign return U32;
    function Current_Rules_Flags return U32;

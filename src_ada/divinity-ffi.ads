@@ -339,6 +339,9 @@ package Divinity.FFI with Preelaborate is
 
    procedure Campaign_Reset (Campaign_Id : U32)
      with Export, Convention => C, External_Name => "div_ada_campaign_reset";
+   function Campaign_Reset_To_Act (Campaign_Id, Target_Act : U32) return I32
+     with Export, Convention => C,
+       External_Name => "div_ada_campaign_reset_to_act";
    function Campaign_Stage_Act
      (Target_Act, Story_Mask, Spawn_Zone : U32; X_Q16, Y_Q16 : I32) return I32
      with Export, Convention => C, External_Name => "div_ada_campaign_stage_act";

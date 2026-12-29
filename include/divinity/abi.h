@@ -320,6 +320,7 @@ int32_t div_ada_replay_compare_peer(uint64_t tick, const div_sha256_t *peer_hash
 int32_t div_ada_replay_digest(div_sha256_t *out_hash);
 
 void div_ada_campaign_reset(uint32_t campaign_id);
+int32_t div_ada_campaign_reset_to_act(uint32_t campaign_id, uint32_t target_act);
 int32_t div_ada_campaign_stage_act(uint32_t target_act, uint32_t story_mask,
                                    uint32_t spawn_zone, int32_t x_q16, int32_t y_q16);
 int32_t div_ada_campaign_validate_and_commit_act(uint32_t assets_ok, uint32_t story_ok,

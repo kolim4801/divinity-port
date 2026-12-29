@@ -786,6 +786,15 @@ package body Divinity.FFI is
       when others => null;
    end Campaign_Reset;
 
+   function Campaign_Reset_To_Act (Campaign_Id, Target_Act : U32) return I32 is
+      Status : I32;
+   begin
+      Campaign.Reset_To_Act (Campaign_Id, Target_Act, Status);
+      return Status;
+   exception
+      when others => return Div_Err_Internal;
+   end Campaign_Reset_To_Act;
+
    function Campaign_Stage_Act
      (Target_Act, Story_Mask, Spawn_Zone : U32; X_Q16, Y_Q16 : I32) return I32
    is

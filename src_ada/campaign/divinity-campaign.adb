@@ -143,6 +143,51 @@ package body Divinity.Campaign is
       end if;
    end Reset;
 
+   procedure Reset_To_Act
+     (Campaign_Id : U32; Target_Act : U32; Status : out I32)
+   is
+      Next_Data : Campaign_State;
+   begin
+      if Campaign_Id not in Descriptors'Range then
+         Status := Div_Err_Invalid;
+         return;
+      end if;
+      if Target_Act /= 0 then
+         if Target_Act not in 1 .. 5
+           or else Act_Number (Target_Act) > Descriptors (Campaign_Id).Act_Count
+         then
+            Status := Div_Err_Bounds;
+            return;
+         end if;
+      end if;
+      if Data.Committed.Generation = U32'Last
+        or else (Target_Act /= 0
+                 and then Data.Committed.Generation >= U32'Last - 1)
+      then
+         Status := Div_Err_Bounds;
+         return;
+      end if;
+      Next_Data :=
+        (Id => Campaign_Id,
+         Rules_Flags => Descriptors (Campaign_Id).Default_Rules_Flags,
+         others => <>);
+      Next_Data.Committed.Generation := Data.Committed.Generation + 1;
+      if not Descriptors (Campaign_Id).Uses_Soul_Forge then
+         Next_Data.Soul_Forge_Active := False;
+         Next_Data.Shared_HP := 0;
+         Next_Data.Shared_Max_HP := 0;
+         Next_Data.Party (1).Active := False;
+      end if;
+      if Target_Act /= 0 then
+         Next_Data.Committed :=
+           (Act_Idx => Act_Number (Target_Act), Story_Mask => 0,
+            Spawn_Zone => Target_Act, Spawn_X_Q16 => 0, Spawn_Y_Q16 => 0,
+            Generation => Next_Data.Committed.Generation + 1);
+      end if;
+      Data := Next_Data;
+      Status := Div_Ok;
+   end Reset_To_Act;
+
    function Current_Campaign return U32 is (Data.Id);
    function Current_Rules_Flags return U32 is (Data.Rules_Flags);
    function Active_Act return Act_Number is (Data.Committed.Act_Idx);

@@ -95,6 +95,9 @@ typedef struct {
 
 typedef struct {
     uint32_t compiled_func_count, compiled_rete_count;
+    uint32_t init_meta_count;
+    uint32_t init_meta_a[256];
+    uint32_t init_meta_b[256];
     bool has_story_db;
     div_osiris_story_db_t story_db;
     div_osiris_runtime_t osiris_rt;
@@ -146,6 +149,9 @@ typedef struct {
 
 /* The caller must initialize divinity and Ada before initializing this runtime. */
 div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_dir, bool is_bd);
+/* Loads story assets into *rt without mutating Ada VM state; call div_story_runtime_sync_ada() to commit. */
+div_status_t div_story_runtime_load(div_story_runtime_t *rt, const char *data_dir, bool is_bd);
+void div_story_runtime_sync_ada(const div_story_runtime_t *rt);
 bool div_story_runtime_build_dd1_tree(div_story_runtime_t *rt, uint32_t dialog_id, uint32_t node_gidx, div_story_dialog_t *out_dlg);
 void div_story_runtime_set_dd1_flag(div_story_runtime_t *rt, uint32_t flag_id, bool value);
 bool div_story_runtime_get_dd1_flag(const div_story_runtime_t *rt, uint32_t flag_id);

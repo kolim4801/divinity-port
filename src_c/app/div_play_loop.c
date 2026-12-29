@@ -90,7 +90,9 @@ typedef struct {
     bool save_slot_allow_symlink[DIV_RETAIL_MAX_SAVES];
     uint8_t save_slot_hashes[DIV_RETAIL_MAX_SAVES][32];
     uint32_t scan_slot_next;
-    char *scan_dir_path;
+    uint32_t scan_dir_idx;
+    uint32_t scan_dir_count;
+    char *scan_dir_paths[2];
     div_save_file_id_t save_slot_ids[DIV_RETAIL_MAX_SAVES];
     uint8_t load_thumb_buf[DIV_SAVE_THUMB_BYTES];
     bool has_load_thumb;
@@ -2166,47 +2168,68 @@ static void clear_save_slots(play_t *p)
 
 static void clear_save_scan(play_t *p)
 {
-    free(p->scan_dir_path);
-    p->scan_dir_path = NULL;
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        free(p->scan_dir_paths[i]);
+        p->scan_dir_paths[i] = NULL;
+    }
+    p->scan_dir_idx = 0u;
+    p->scan_dir_count = 0u;
     p->scan_slot_next = DIV_RETAIL_NUMBERED_SAVES;
 }
 
-static void add_save_slot(play_t *p, const char *path, const char *name, bool allow_symlink)
+static bool add_save_slot(play_t *p, const char *path, const char *name, bool allow_symlink,
+                          const div_save_file_id_t *fid, const uint8_t hash[32])
 {
     uint32_t n = p->retail_ui.save_slot_count;
-    if (n >= DIV_RETAIL_MAX_SAVES) return;
-    for (uint32_t i = 0; i < n; ++i)
-#ifdef _WIN32
-        if (p->save_slot_paths[i] && _stricmp(p->save_slot_paths[i], path) == 0) return;
-#else
-        if (p->save_slot_paths[i] && strcmp(p->save_slot_paths[i], path) == 0) return;
-#endif
+    if (n >= DIV_RETAIL_MAX_SAVES) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        /* Deduplicate by OS file identity (GetFileInformationByHandle on Windows, fstat dev/ino on POSIX)
+         * so case-insensitive aliases never duplicate while distinct case-sensitive NTFS dirs stay separate. */
+        if (fid && p->save_slot_ids[i].a == fid->a &&
+            p->save_slot_ids[i].b == fid->b &&
+            p->save_slot_ids[i].c == fid->c) return false;
+        if (p->save_slot_paths[i] && strcmp(p->save_slot_paths[i], path) == 0) return false;
+    }
     size_t len = strlen(path);
     char *copy = malloc(len + 1u);
-    if (!copy) return;
+    if (!copy) return false;
     memcpy(copy, path, len + 1u);
     p->save_slot_allow_symlink[n] = allow_symlink;
     p->save_slot_paths[n] = copy;
+    if (fid) p->save_slot_ids[n] = *fid;
+    if (hash) memcpy(p->save_slot_hashes[n], hash, 32u);
     snprintf(p->retail_ui.save_slots[n], sizeof p->retail_ui.save_slots[n], "%s", name);
     p->retail_ui.save_slot_count++;
+    return true;
 }
 
 static void step_save_scan(play_t *p, bool bd, const div_story_runtime_t *story)
 {
-    if (!p->scan_dir_path || p->scan_slot_next >= DIV_RETAIL_NUMBERED_SAVES ||
+    while (p->scan_dir_idx < p->scan_dir_count &&
+           (!p->scan_dir_paths[p->scan_dir_idx] || p->scan_slot_next >= DIV_RETAIL_NUMBERED_SAVES)) {
+        p->scan_dir_idx++;
+        if (p->scan_dir_idx < p->scan_dir_count) p->scan_slot_next = 0u;
+    }
+    if (p->scan_dir_idx >= p->scan_dir_count ||
         p->retail_ui.save_slot_count >= DIV_RETAIL_MAX_SAVES) {
         clear_save_scan(p);
         return;
     }
+    const char *scan_dir = p->scan_dir_paths[p->scan_dir_idx];
     uint32_t k = p->scan_slot_next++;
     char name[32];
     snprintf(name, sizeof name, "slot_%u.divs1", k);
-    size_t dir_len = strlen(p->scan_dir_path), name_len = strlen(name);
+    char label[64];
+    if (p->scan_dir_count > 1u)
+        snprintf(label, sizeof label, "%s [%s]", name, p->scan_dir_idx == 0u ? "save" : "imported");
+    else
+        snprintf(label, sizeof label, "%s", name);
+    size_t dir_len = strlen(scan_dir), name_len = strlen(name);
     char *path = NULL;
     if (dir_len <= SIZE_MAX - 2u && name_len <= SIZE_MAX - dir_len - 2u) {
         size_t path_size = dir_len + name_len + 2u;
         path = malloc(path_size);
-        if (path) snprintf(path, path_size, "%s/%s", p->scan_dir_path, name);
+        if (path) snprintf(path, path_size, "%s/%s", scan_dir, name);
     }
     if (path) {
         {
@@ -2218,10 +2241,7 @@ static void step_save_scan(play_t *p, bool bd, const div_story_runtime_t *story)
                                               want_thumb ? p->load_thumb_buf : NULL,
                                               want_thumb ? &p->has_load_thumb : NULL, hash) == DIV_OK) {
                 uint32_t prev = p->retail_ui.save_slot_count;
-                add_save_slot(p, path, name, false);
-                if (p->retail_ui.save_slot_count > prev) {
-                    p->save_slot_ids[prev] = fid;
-                    memcpy(p->save_slot_hashes[prev], hash, 32u);
+                if (add_save_slot(p, path, label, false, &fid, hash)) {
                     if (prev == 0u) {
                         p->retail_ui.selected_idx = 0u;
                         p->loaded_thumb_slot = 0u;
@@ -2231,11 +2251,18 @@ static void step_save_scan(play_t *p, bool bd, const div_story_runtime_t *story)
         }
         free(path);
     }
-    if (p->scan_slot_next >= DIV_RETAIL_NUMBERED_SAVES ||
-        p->retail_ui.save_slot_count >= DIV_RETAIL_MAX_SAVES) clear_save_scan(p);
+    if (p->retail_ui.save_slot_count >= DIV_RETAIL_MAX_SAVES) {
+        clear_save_scan(p);
+    } else if (p->scan_slot_next >= DIV_RETAIL_NUMBERED_SAVES) {
+        p->scan_dir_idx++;
+        if (p->scan_dir_idx < p->scan_dir_count && p->scan_dir_paths[p->scan_dir_idx])
+            p->scan_slot_next = 0u;
+        else
+            clear_save_scan(p);
+    }
 }
 
-static void start_save_scan(play_t *p, bool bd, const div_story_runtime_t *story, const char *save_dir, const char *save_path)
+static void start_save_scan(play_t *p, bool bd, const div_story_runtime_t *story, const char *primary_save_dir, const char *secondary_save_dir, const char *save_path)
 {
     clear_save_slots(p);
     clear_save_scan(p);
@@ -2250,19 +2277,36 @@ static void start_save_scan(play_t *p, bool bd, const div_story_runtime_t *story
                                           p->load_thumb_buf, &p->has_load_thumb, hash) == DIV_OK) {
             const char *base = strrchr(save_path, '/'), *b = strrchr(save_path, '\\');
             if (b && (!base || b > base)) base = b;
-            add_save_slot(p, save_path, base ? base + 1 : save_path, true);
-            if (p->retail_ui.save_slot_count > 0u) {
-                p->save_slot_ids[0] = fid;
-                memcpy(p->save_slot_hashes[0], hash, 32u);
-            }
-            else p->has_load_thumb = false;
+            if (!add_save_slot(p, save_path, base ? base + 1 : save_path, true, &fid, hash))
+                p->has_load_thumb = false;
         }
     }
-    const char *dir = save_dir && *save_dir ? save_dir : ".";
-    size_t dir_len = strlen(dir);
-    if (dir_len < SIZE_MAX) p->scan_dir_path = malloc(dir_len + 1u);
-    if (p->scan_dir_path) {
-        memcpy(p->scan_dir_path, dir, dir_len + 1u);
+    const char *dir0 = (primary_save_dir && *primary_save_dir) ? primary_save_dir : ".";
+    size_t dir0_len = strlen(dir0);
+    if (dir0_len < SIZE_MAX) {
+        p->scan_dir_paths[p->scan_dir_count] = malloc(dir0_len + 1u);
+        if (p->scan_dir_paths[p->scan_dir_count]) {
+            memcpy(p->scan_dir_paths[p->scan_dir_count], dir0, dir0_len + 1u);
+            p->scan_dir_count++;
+        }
+    }
+    if (secondary_save_dir && *secondary_save_dir) {
+        /* Skip only exact path duplicates; case-insensitive aliases on Windows are deduplicated per file
+         * by OS file ID in div_world_sim_probe_save_file/add_save_slot, keeping case-sensitive NTFS dirs distinct. */
+        bool same_dir = (strcmp(dir0, secondary_save_dir) == 0);
+        if (!same_dir) {
+            size_t dir1_len = strlen(secondary_save_dir);
+            if (dir1_len < SIZE_MAX) {
+                p->scan_dir_paths[p->scan_dir_count] = malloc(dir1_len + 1u);
+                if (p->scan_dir_paths[p->scan_dir_count]) {
+                    memcpy(p->scan_dir_paths[p->scan_dir_count], secondary_save_dir, dir1_len + 1u);
+                    p->scan_dir_count++;
+                }
+            }
+        }
+    }
+    if (p->scan_dir_count > 0u) {
+        p->scan_dir_idx = 0u;
         p->scan_slot_next = 0u;
     }
 }
@@ -2476,16 +2520,10 @@ static bool start_new_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
 {
     bool bd = cfg->campaign == DIV_CAMPAIGN_BD;
     const char *new_save_dir = cfg->save_dir;
-    uint8_t *ada_snap = malloc(1024u * 1024u);
-    size_t ada_snap_len = 0u;
-    if (!ada_snap || div_ada_serialize_snapshot(ada_snap, 1024u * 1024u, &ada_snap_len) != DIV_OK) {
-        free(ada_snap);
-        set_toast(p, "New game failed");
-        return false;
-    }
-
     div_world_scene_t next_scene = {0};
     div_story_runtime_t *next_story = NULL;
+    uint8_t *ada_snap = NULL;
+    size_t ada_snap_len = 0u;
     bool ok = div_world_scene_open_map(&next_scene, cfg->data_dir, bd,
                                        cfg->start_map_or_act, new_save_dir) == DIV_OK;
     if (ok) {
@@ -2493,31 +2531,45 @@ static bool start_new_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
         ok = next_story != NULL;
     }
     if (ok) {
-        ok = div_ada_init(cfg->campaign, cfg->rules, UINT64_C(0xD171417400000001)) == DIV_OK;
-        if (ok) {
-            div_ada_rules_reset(0);
-            div_ada_osiris_reset();
-            div_ada_quest_reset();
-            div_ada_campaign_reset(cfg->campaign);
-            ok = div_story_runtime_init(next_story, cfg->data_dir, bd) == DIV_OK;
-        }
+        ok = div_story_runtime_load(next_story, cfg->data_dir, bd) == DIV_OK;
     }
-    uint32_t start_map = div_world_scene_current_map(&next_scene);
-    if (ok && bd && start_map >= 1u && start_map <= 5u) {
-        uint32_t active_act = 0u, gen = 0u;
-        ok = div_ada_campaign_stage_act(start_map, 0, start_map, 0, 0) == DIV_OK &&
-             div_ada_campaign_validate_and_commit_act(1, 1, 1, &active_act, &gen) == DIV_OK;
+    if (ok) {
+        ada_snap = malloc(1024u * 1024u);
+        ok = ada_snap != NULL &&
+             div_ada_serialize_snapshot(ada_snap, 1024u * 1024u, &ada_snap_len) == DIV_OK;
     }
     if (!ok) {
+        free(ada_snap);
         div_world_scene_close(&next_scene);
         if (next_story) { div_story_runtime_free(next_story); free(next_story); }
-        (void)div_ada_restore_snapshot(ada_snap, ada_snap_len);
-        free(ada_snap);
         set_toast(p, "New game failed");
         return false;
     }
 
+    if (div_ada_init(cfg->campaign, cfg->rules, UINT64_C(0xD171417400000001)) != DIV_OK) {
+        (void)div_ada_restore_snapshot(ada_snap, ada_snap_len);
+        free(ada_snap);
+        div_world_scene_close(&next_scene);
+        div_story_runtime_free(next_story);
+        free(next_story);
+        set_toast(p, "New game failed");
+        return false;
+    }
+    uint32_t start_map = div_world_scene_current_map(&next_scene);
+    uint32_t target_act = (bd && start_map >= 1u && start_map <= 5u) ? start_map : 0u;
+    if (div_ada_campaign_reset_to_act(cfg->campaign, target_act) != DIV_OK) {
+        fprintf(stderr, "new game: failed to reset campaign act %u\n", (unsigned)target_act);
+        (void)div_ada_restore_snapshot(ada_snap, ada_snap_len);
+        free(ada_snap);
+        div_world_scene_close(&next_scene);
+        div_story_runtime_free(next_story);
+        free(next_story);
+        set_toast(p, "New game failed");
+        return false;
+    }
     free(ada_snap);
+    div_ada_rules_reset(0);
+    div_story_runtime_sync_ada(next_story);
     div_world_scene_close(scene);
     *scene = next_scene;
     if (*effective_save_dir != new_save_dir) {
@@ -2597,7 +2649,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
         break;
     case DIV_UI_ACT_OPEN_LOAD:
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_LOAD);
-        start_save_scan(p, bd, story, *effective_save_dir, save_path);
+        start_save_scan(p, bd, story, cfg->save_dir, *effective_save_dir, save_path);
         p->need_refresh_saves = false;
         break;
     case DIV_UI_ACT_OPEN_OPTIONS:
@@ -3072,12 +3124,12 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         if (script_active) script_step_frame(&script, &p);
         if (p.retail_ui.screen == DIV_UI_SCREEN_LOAD) {
             if (p.need_refresh_saves) {
-                start_save_scan(&p, bd, &story, effective_save_dir, save_path);
+                start_save_scan(&p, bd, &story, cfg->save_dir, effective_save_dir, save_path);
                 p.need_refresh_saves = false;
-            } else if (p.scan_dir_path && p.scan_slot_next < DIV_RETAIL_NUMBERED_SAVES) {
+            } else if (p.scan_dir_idx < p.scan_dir_count) {
                 step_save_scan(&p, bd, &story);
             }
-        } else if (p.scan_dir_path) {
+        } else if (p.scan_dir_count > 0u) {
             clear_save_scan(&p);
         }
         div_platform_event_t e;
