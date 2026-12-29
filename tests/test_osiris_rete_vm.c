@@ -15,6 +15,108 @@ typedef struct {
 } dispatch_log_t;
 
 static void log_open(void *u, const char *s) { dispatch_log_t *l = u; ++l->open_calls; l->last_open = s; }
+typedef struct { bool loaded; int open_calls, loaded_open_calls, hp_calls, rete_calls; } effect_capacity_ctx_t;
+static void capacity_rete(void *u, const char *name)
+{
+    effect_capacity_ctx_t *ctx = u;
+    (void)name; ++ctx->rete_calls;
+}
+static uint32_t capacity_collect_targets(void *u, uint8_t kind, const char *name,
+                                         uint32_t *out_loaded_ids, uint32_t max_loaded_ids,
+                                         uint32_t *out_loaded_count,
+                                         div_story_effect_target_t *out_unloaded, uint32_t max_unloaded)
+{
+    effect_capacity_ctx_t *ctx = u;
+    (void)kind; (void)name;
+    if (ctx->loaded) {
+        *out_loaded_count = 1u;
+        if (max_loaded_ids) out_loaded_ids[0] = 42u;
+        return 0u;
+    }
+    *out_loaded_count = 0u;
+    if (max_unloaded) out_unloaded[0] = (div_story_effect_target_t){0u, 123u};
+    return 1u;
+}
+static void capacity_open_loaded(void *u, const char *name)
+{
+    effect_capacity_ctx_t *ctx = u;
+    (void)name; ++ctx->loaded_open_calls;
+}
+static void capacity_apply_loaded(void *user, uint8_t kind, const uint32_t *loaded_ids, uint32_t loaded_count, int32_t value)
+{
+    effect_capacity_ctx_t *ctx = user;
+    (void)loaded_ids; (void)loaded_count; (void)value;
+    if (kind == DIV_STORY_EFFECT_OPEN_DOOR) ++ctx->open_calls;
+    if (kind == DIV_STORY_EFFECT_SET_HP) ++ctx->hp_calls;
+}
+static void capacity_open(void *u, const char *name)
+{
+    effect_capacity_ctx_t *ctx = u;
+    (void)name; ++ctx->open_calls;
+}
+static void capacity_hp(void *u, const char *name, int32_t hp)
+{
+    effect_capacity_ctx_t *ctx = u;
+    (void)name; (void)hp; ++ctx->hp_calls;
+}
+typedef struct { div_story_runtime_t *rt; int flag_calls, open_calls, quest_calls; } effect_order_ctx_t;
+static uint32_t order_collect(void *u, uint8_t kind, const char *name,
+                              uint32_t *ids, uint32_t max_ids, uint32_t *count,
+                              div_story_effect_target_t *out, uint32_t max_out)
+{
+    (void)u;
+    CHECK(kind == DIV_STORY_EFFECT_OPEN_DOOR && strcmp(name, "DoorTarget") == 0);
+    *count = 1u;
+    if (max_ids) ids[0] = 42u;
+    if (max_out) out[0] = (div_story_effect_target_t){0u, 555u};
+    return 1u;
+}
+static void order_flag(void *u, const char *name, int32_t value)
+{
+    effect_order_ctx_t *ctx = u;
+    CHECK(strcmp(name, "FLAG_FIRST") == 0 && value == 1);
+    CHECK(ctx->open_calls == 0 && ctx->rt->pending_effect_count == 0u);
+    ++ctx->flag_calls;
+}
+static void fill_reserved_flag(void *u, const char *name, int32_t value)
+{
+    effect_order_ctx_t *ctx = u;
+    (void)name; (void)value;
+    for (uint32_t i = 0u; i < DIV_STORY_MAX_PENDING_EFFECTS - 1u; ++i)
+        CHECK(div_story_runtime_push_pending_effect(ctx->rt, 0u, DIV_STORY_EFFECT_SET_HP, (uint64_t)i + 1u, 1));
+    CHECK(!div_story_runtime_push_pending_effect(ctx->rt, 0u, DIV_STORY_EFFECT_SET_HP,
+                                                 DIV_STORY_MAX_PENDING_EFFECTS, 1));
+    ++ctx->flag_calls;
+}
+static void remove_planned_flag(void *u, const char *name, int32_t value)
+{
+    effect_order_ctx_t *ctx = u;
+    CHECK(strcmp(name, "FLAG_FIRST") == 0 && value == 1);
+    div_story_runtime_remove_pending_effect(ctx->rt, 0u, DIV_STORY_EFFECT_OPEN_DOOR, 555u);
+    CHECK(ctx->rt->pending_effect_count == DIV_STORY_MAX_PENDING_EFFECTS - 1u);
+    CHECK(!div_story_runtime_push_pending_effect(ctx->rt, 0u, DIV_STORY_EFFECT_OPEN_DOOR, 999999u, 0));
+    ++ctx->flag_calls;
+}
+static void fill_reserved_apply(void *u, uint8_t kind, const uint32_t *ids, uint32_t count, int32_t value)
+{
+    (void)u; (void)kind; (void)ids; (void)count; (void)value;
+}
+static void order_apply(void *u, uint8_t kind, const uint32_t *ids, uint32_t count, int32_t value)
+{
+    effect_order_ctx_t *ctx = u;
+    CHECK(kind == DIV_STORY_EFFECT_OPEN_DOOR && count == 1u && ids[0] == 42u && value == 0);
+    CHECK(ctx->flag_calls == 1 && ctx->quest_calls == 0);
+    ++ctx->open_calls;
+}
+static void order_quest(void *u, const char *name, int32_t value)
+{
+    effect_order_ctx_t *ctx = u;
+    CHECK(strcmp(name, "Q_AFTER") == 0 && value == 1);
+    CHECK(ctx->open_calls == 1 && ctx->rt->pending_effect_count == 1u);
+    CHECK(ctx->rt->pending_effects[0].world_instance_id == 555u &&
+          ctx->rt->pending_effects[0].kind == DIV_STORY_EFFECT_OPEN_DOOR);
+    ++ctx->quest_calls;
+}
 static void log_flag(void *u, const char *s, int32_t v) { dispatch_log_t *l = u; ++l->flag_calls; l->last_flag = s; l->last_flag_val = v; }
 static void log_tp(void *u, const char *s) { dispatch_log_t *l = u; ++l->tp_calls; l->last_tp = s; }
 static void log_quest(void *u, const char *s, int32_t v) { dispatch_log_t *l = u; ++l->quest_calls; l->last_quest = s; l->last_qstat = v; }
@@ -529,6 +631,54 @@ static void cb_rete(void *u, const char *a) { cb_log_t *l = u; l->rete_calls++; 
 
 int main(void)
 {
+    {
+        div_story_runtime_t rt = {0};
+        CHECK(div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, 1u, 50));
+        CHECK(div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_RESURRECT, 1u, 0));
+        CHECK(div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, 1u, 10));
+        CHECK(rt.pending_effect_count == 2u && rt.pending_effects[0].kind == DIV_STORY_EFFECT_RESURRECT &&
+              rt.pending_effects[1].kind == DIV_STORY_EFFECT_SET_HP && rt.pending_effects[1].value == 10);
+        div_story_runtime_remove_pending_effect(&rt, 0u, DIV_STORY_EFFECT_RESURRECT, 1u);
+        CHECK(rt.pending_effect_count == 1u && rt.pending_effects[0].value == 10);
+        CHECK(div_story_runtime_push_pending_effect(&rt, 1u, DIV_STORY_EFFECT_SET_HP, 1u, 20));
+        CHECK(rt.pending_effect_count == 2u && rt.pending_effects[0].map_id == 0u &&
+              rt.pending_effects[1].map_id == 1u && rt.pending_effects[1].value == 20);
+        div_story_runtime_remove_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, 1u);
+        CHECK(rt.pending_effect_count == 1u && rt.pending_effects[0].map_id == 1u &&
+              rt.pending_effects[0].value == 20);
+        CHECK(div_story_runtime_push_pending_effect(&rt, DIV_STORY_EFFECT_ANY_MAP, DIV_STORY_EFFECT_OPEN_DOOR, 1u, 0));
+        CHECK(rt.pending_effect_count == 2u && rt.pending_effects[1].map_id == DIV_STORY_EFFECT_ANY_MAP);
+        div_story_runtime_remove_pending_effect(&rt, DIV_STORY_EFFECT_ANY_MAP, DIV_STORY_EFFECT_OPEN_DOOR, 1u);
+        CHECK(rt.pending_effect_count == 1u && rt.pending_effects[0].map_id == 1u);
+        CHECK(div_story_runtime_push_pending_effect(&rt, DIV_STORY_EFFECT_ANY_MAP, DIV_STORY_EFFECT_SET_HP, 1u, 1));
+        CHECK(rt.pending_effect_count == 2u && rt.pending_effects[1].map_id == DIV_STORY_EFFECT_ANY_MAP);
+        div_story_runtime_remove_pending_effect(&rt, DIV_STORY_EFFECT_ANY_MAP, DIV_STORY_EFFECT_SET_HP, 1u);
+        rt.is_bd = true;
+        CHECK(!div_story_runtime_push_pending_effect(&rt, DIV_STORY_EFFECT_ANY_MAP, DIV_STORY_EFFECT_OPEN_DOOR, 1u, 0));
+        CHECK(!div_story_runtime_push_pending_effect(&rt, DIV_STORY_EFFECT_ANY_MAP, DIV_STORY_EFFECT_SET_HP, 1u, 1));
+        rt.is_bd = false;
+        CHECK(!div_story_runtime_push_pending_effect(&rt, DIV_STORY_EFFECT_ANY_MAP + 1u, DIV_STORY_EFFECT_OPEN_DOOR, 1u, 0));
+        CHECK(!div_story_runtime_push_pending_effect(&rt, DIV_STORY_EFFECT_ANY_MAP + 1u, DIV_STORY_EFFECT_SET_HP, 1u, 1));
+        CHECK(!div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, 1u, 0));
+        CHECK(!div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, 1u, -1));
+        CHECK(!div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, 0u, 1));
+        CHECK(!div_story_runtime_push_pending_effect(&rt, 0u, 0u, 1u, 1));
+        CHECK(!div_story_runtime_push_pending_effect(&rt, 0u, 6u, 1u, 1));
+        div_story_runtime_clear_pending_effects(&rt);
+        for (uint32_t i = 0u; i < DIV_STORY_MAX_PENDING_EFFECTS; ++i) {
+            CHECK(div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, (uint64_t)i + 1u, 1));
+        }
+        div_story_pending_effect_t first = rt.pending_effects[0];
+        CHECK(!div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, DIV_STORY_MAX_PENDING_EFFECTS + 1u, 1));
+        CHECK(rt.pending_effect_count == DIV_STORY_MAX_PENDING_EFFECTS &&
+              memcmp(&rt.pending_effects[0], &first, sizeof first) == 0);
+        CHECK(!div_story_runtime_reserve_pending_effects(&rt, 1u));
+        CHECK(div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, 1u, 2));
+        CHECK(rt.pending_effect_count == DIV_STORY_MAX_PENDING_EFFECTS &&
+              rt.pending_effects[rt.pending_effect_count - 1u].value == 2);
+        div_story_runtime_free(&rt);
+    }
+
     divinity_init();
     CHECK(div_ada_init(DIV_CAMPAIGN_DD1, DIV_RULE_CLASSIC, 1u) == DIV_OK);
     div_ada_osiris_reset();
@@ -589,6 +739,131 @@ int main(void)
     CHECK(div_story_runtime_fire_event(&rt, DIV_OSI_EV_GLOBAL_FLAG_SET, "FL_Syn", 1, 0, &cbs, &log) == 1u);
     CHECK(log.flag_calls == 1);
 
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 3u }
+        };
+        static char strings[] = "\0GlobalFlagSet\0FLAG_FIRST\0Open\0DoorTarget\0SetQuestStatus\0Q_AFTER";
+        div_osiris_rete_action_t actions[] = {
+            { .name_off = 1u, .arg0_off = 1u + sizeof("GlobalFlagSet"), .has_iarg = 1u, .iarg = 1 },
+            { .name_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_FIRST"),
+              .arg0_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_FIRST") + sizeof("Open") },
+            { .name_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_FIRST") + sizeof("Open") + sizeof("DoorTarget"),
+              .arg0_off = 1u + sizeof("GlobalFlagSet") + sizeof("FLAG_FIRST") + sizeof("Open") + sizeof("DoorTarget") + sizeof("SetQuestStatus"),
+              .has_iarg = 1u, .iarg = 1 }
+        };
+        static div_story_runtime_t order_rt;
+        order_rt.has_story_db = true;
+        order_rt.story_db.rete_graph = nodes; order_rt.story_db.parsed_rete_count = 2u;
+        order_rt.story_db.rete_actions = actions; order_rt.story_db.rete_action_count = 3u;
+        order_rt.story_db.rete_action_strings = strings; order_rt.story_db.rete_action_strings_len = sizeof(strings);
+        effect_order_ctx_t ctx = { .rt = &order_rt };
+        const div_story_callbacks_t callbacks = { .on_set_flag = order_flag, .on_quest_update = order_quest,
+            .on_collect_effect_targets = order_collect, .on_apply_loaded_effect = order_apply };
+        CHECK(div_story_runtime_fire_event(&order_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &callbacks, &ctx) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.flag_calls == 1 && ctx.open_calls == 1 && ctx.quest_calls == 1);
+        order_rt.has_story_db = false;
+        div_story_runtime_free(&order_rt);
+        order_rt.has_story_db = true;
+        order_rt.story_db.rete_graph = nodes; order_rt.story_db.parsed_rete_count = 2u;
+        order_rt.story_db.rete_actions = actions; order_rt.story_db.rete_action_count = 3u;
+        order_rt.story_db.rete_action_strings = strings; order_rt.story_db.rete_action_strings_len = sizeof(strings);
+        ctx = (effect_order_ctx_t){ .rt = &order_rt };
+        const div_story_callbacks_t fill_callbacks = { .on_set_flag = fill_reserved_flag,
+            .on_collect_effect_targets = order_collect, .on_apply_loaded_effect = fill_reserved_apply };
+        CHECK(div_story_runtime_fire_event(&order_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &fill_callbacks, &ctx) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.flag_calls == 1 && order_rt.active_effect_plans == NULL);
+        bool found = false;
+        for (uint32_t i = 0u; i < order_rt.pending_effect_count; ++i)
+            if (order_rt.pending_effects[i].map_id == 0u && order_rt.pending_effects[i].world_instance_id == 555u &&
+                order_rt.pending_effects[i].kind == DIV_STORY_EFFECT_OPEN_DOOR) found = true;
+        CHECK(found);
+        order_rt.has_story_db = false;
+        div_story_runtime_free(&order_rt);
+        order_rt.has_story_db = true;
+        order_rt.story_db.rete_graph = nodes; order_rt.story_db.parsed_rete_count = 2u;
+        order_rt.story_db.rete_actions = actions; order_rt.story_db.rete_action_count = 3u;
+        order_rt.story_db.rete_action_strings = strings; order_rt.story_db.rete_action_strings_len = sizeof(strings);
+        CHECK(div_story_runtime_reserve_pending_effects(&order_rt, DIV_STORY_MAX_PENDING_EFFECTS));
+        order_rt.pending_effects[0] = (div_story_pending_effect_t){DIV_STORY_EFFECT_OPEN_DOOR, 0u, 555u, 0};
+        for (uint32_t i = 1u; i < DIV_STORY_MAX_PENDING_EFFECTS; ++i)
+            order_rt.pending_effects[i] = (div_story_pending_effect_t){DIV_STORY_EFFECT_OPEN_DOOR, 0u, (uint64_t)i + 1000u, 0};
+        order_rt.pending_effect_count = DIV_STORY_MAX_PENDING_EFFECTS;
+        ctx = (effect_order_ctx_t){ .rt = &order_rt };
+        const div_story_callbacks_t remove_callbacks = { .on_set_flag = remove_planned_flag,
+            .on_collect_effect_targets = order_collect, .on_apply_loaded_effect = fill_reserved_apply };
+        CHECK(div_story_runtime_fire_event(&order_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &remove_callbacks, &ctx) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.flag_calls == 1 && order_rt.pending_effect_count == DIV_STORY_MAX_PENDING_EFFECTS &&
+              order_rt.active_effect_plans == NULL);
+        found = false;
+        for (uint32_t i = 0u; i < order_rt.pending_effect_count; ++i)
+            if (order_rt.pending_effects[i].map_id == 0u && order_rt.pending_effects[i].world_instance_id == 555u &&
+                order_rt.pending_effects[i].kind == DIV_STORY_EFFECT_OPEN_DOOR) found = true;
+        CHECK(found);
+        order_rt.has_story_db = false;
+        div_story_runtime_free(&order_rt);
+    }
+    {
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+            { .id = 2u, .node_type = 7u, .action_offset = 0u, .action_count = 1u }
+        };
+        static char strings[] = "\0Open\0DoorTarget";
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg0_off = 1u + sizeof("Open") };
+        div_osiris_call_t call = { .name = "SetHitpoints", .argc = 2u };
+        strcpy(call.args[0].str_val, "NpcTarget");
+        call.args[1].int_val = 100;
+        static div_story_runtime_t effect_rt;
+        effect_rt.has_story_db = true;
+        effect_rt.story_db.rete_graph = nodes; effect_rt.story_db.parsed_rete_count = 2u;
+        effect_rt.story_db.rete_actions = &action; effect_rt.story_db.rete_action_count = 1u;
+        effect_rt.story_db.rete_action_strings = strings; effect_rt.story_db.rete_action_strings_len = sizeof(strings);
+        effect_rt.story_db.calls = &call; effect_rt.story_db.call_count = 1u;
+        effect_rt.pending_effects = calloc(DIV_STORY_MAX_PENDING_EFFECTS, sizeof(*effect_rt.pending_effects));
+        CHECK(effect_rt.pending_effects != NULL);
+        effect_rt.pending_effect_count = effect_rt.pending_effect_cap = DIV_STORY_MAX_PENDING_EFFECTS;
+        effect_capacity_ctx_t ctx = { .loaded = true };
+        const div_story_callbacks_t effect_cbs = { .on_collect_effect_targets = capacity_collect_targets,
+                                                   .on_apply_loaded_effect = capacity_apply_loaded,
+                                                   .on_open_door = capacity_open, .on_set_hp = capacity_hp };
+        CHECK(div_story_runtime_fire_event(&effect_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &effect_cbs, &ctx) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.open_calls == 1);
+        CHECK(div_story_runtime_execute_init_goals(&effect_rt, &effect_cbs, &ctx) == 1u && ctx.hp_calls == 1);
+        ctx.loaded = false;
+        div_story_callbacks_t loaded_cbs = effect_cbs;
+        loaded_cbs.on_open_loaded_door = capacity_open_loaded;
+        CHECK(div_story_runtime_fire_event(&effect_rt, DIV_OSI_EV_OBJECT_USED, "door", 0, 0, &loaded_cbs, &ctx) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.loaded_open_calls == 1 && ctx.open_calls == 1);
+        CHECK(div_story_runtime_fire_event(&effect_rt, DIV_OSI_EV_OBJECT_USED, "door", 0, 0, &effect_cbs, &ctx) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.open_calls == 1);
+        --effect_rt.pending_effect_count;
+        CHECK(div_story_runtime_fire_event(&effect_rt, DIV_OSI_EV_OBJECT_USED, "door", 0, 0, &effect_cbs, &ctx) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.open_calls == 1);
+        CHECK(effect_rt.pending_effect_count == DIV_STORY_MAX_PENDING_EFFECTS);
+        CHECK(effect_rt.pending_effects[effect_rt.pending_effect_count - 1u].kind == DIV_STORY_EFFECT_OPEN_DOOR &&
+              effect_rt.pending_effects[effect_rt.pending_effect_count - 1u].map_id == 0u &&
+              effect_rt.pending_effects[effect_rt.pending_effect_count - 1u].world_instance_id == 123u);
+        effect_rt.pending_effects[effect_rt.pending_effect_count - 1u].world_instance_id = 124u;
+        CHECK(div_story_runtime_fire_event(&effect_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &effect_cbs, &ctx) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.open_calls == 1);
+        CHECK(div_story_runtime_execute_init_goals(&effect_rt, &effect_cbs, &ctx) == 0u && ctx.hp_calls == 1);
+        div_story_callbacks_t standalone_cbs = effect_cbs;
+        standalone_cbs.on_rete_action = capacity_rete;
+        div_osi_rt_action_t standalone = { .action_name = "Open", .arg0 = "DoorTarget" };
+        div_story_runtime_dispatch_rete_action(&effect_rt, &standalone, &standalone_cbs, &ctx);
+        CHECK(ctx.rete_calls == 0);
+        strcpy(standalone.action_name, "Resurrect");
+        div_story_runtime_dispatch_rete_action(&effect_rt, &standalone, &standalone_cbs, &ctx);
+        CHECK(ctx.rete_calls == 0);
+        effect_rt.pending_effects[0].kind = DIV_STORY_EFFECT_OPEN_DOOR;
+        effect_rt.pending_effects[0].map_id = 0u;
+        effect_rt.pending_effects[0].world_instance_id = 123u;
+        CHECK(div_story_runtime_fire_event(&effect_rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &effect_cbs, &ctx) != DIV_OSI_RT_FIRE_OOM);
+        CHECK(ctx.open_calls == 1);
+        effect_rt.has_story_db = false;
+        div_story_runtime_free(&effect_rt);
+    }
     {
         div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },

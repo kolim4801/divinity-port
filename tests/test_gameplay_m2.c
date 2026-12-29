@@ -306,7 +306,7 @@ static void test_embedded_thumb(void)
           div_world_sim_payload_size(8u) == div_world_sim_payload_size(9u) &&
           div_world_sim_payload_size(9u) == div_world_sim_payload_size(10u) &&
           div_world_sim_payload_size(6u) > 0u && div_world_sim_payload_size(0u) == 0u &&
-          div_world_sim_payload_size(11u) == div_world_sim_payload_size(10u) && div_world_sim_payload_size(12u) == 0u);
+          div_world_sim_payload_size(11u) == div_world_sim_payload_size(10u) && div_world_sim_payload_size(12u) == div_world_sim_payload_size(11u) && div_world_sim_payload_size(13u) == 0u);
     CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
     bool has_thumb = true;
     CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, NULL, NULL, &has_thumb, NULL) == DIV_OK);
@@ -388,6 +388,64 @@ static void test_embedded_thumb(void)
           memcmp(loaded_shroud->scene_shroud, scene_shroud, DIV_SIM_SCENE_SHROUD_BYTES) == 0);
     free(loaded_shroud->scene_shroud);
     free(loaded_shroud);
+    /* Effect records survive v12 and older saves clear the queue. */
+    CHECK(div_story_runtime_push_pending_effect(&story, 0u, DIV_STORY_EFFECT_SET_HP, 101u, 42));
+    CHECK(div_story_runtime_push_pending_effect(&story, 2u, DIV_STORY_EFFECT_RESURRECT, 202u, 0));
+    CHECK(div_world_sim_save_file_ex(&sim, &story, path, NULL, 0u, NULL, 0u, NULL, 0u) == DIV_OK);
+    f = fopen(path, "rb");
+    CHECK(f && fread(header, 1, sizeof header, f) == sizeof header && fclose(f) == 0 && header[8] == 12u);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    div_story_runtime_clear_pending_effects(&story);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);
+    CHECK(story.pending_effect_count == 2u && story.pending_effects[0].map_id == 0u && story.pending_effects[0].kind == DIV_STORY_EFFECT_SET_HP &&
+          story.pending_effects[0].value == 42 && story.pending_effects[0].world_instance_id == 101u &&
+          story.pending_effects[1].map_id == 2u && story.pending_effects[1].kind == DIV_STORY_EFFECT_RESURRECT && story.pending_effects[1].value == 0 &&
+          story.pending_effects[1].world_instance_id == 202u);
+    /* The effect block is the final 12 + 2 * 17 bytes. */
+    f = fopen(path, "r+b");
+    CHECK(f && fseek(f, -(long)(12u + 2u * 17u), SEEK_END) == 0);
+    long effect_off = ftell(f);
+    CHECK(effect_off >= 0 && fputc('X', f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    CHECK(fseek(f, effect_off, SEEK_SET) == 0 && fputc('D', f) != EOF);
+    CHECK(fseek(f, effect_off + 12, SEEK_SET) == 0 && fputc(0, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+    CHECK(fseek(f, effect_off + 12, SEEK_SET) == 0 && fputc(DIV_STORY_EFFECT_SET_HP, f) != EOF);
+    CHECK(fputc(DIV_STORY_EFFECT_ANY_MAP + 1u, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+    CHECK(fseek(f, effect_off + 13, SEEK_SET) == 0 && fputc(DIV_STORY_EFFECT_ANY_MAP, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    CHECK(fseek(f, effect_off + 12, SEEK_SET) == 0 && fputc(DIV_STORY_EFFECT_OPEN_DOOR, f) != EOF);
+    CHECK(fseek(f, effect_off + 25, SEEK_SET) == 0 && fputc(0, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    CHECK(fseek(f, effect_off + 12, SEEK_SET) == 0 && fputc(DIV_STORY_EFFECT_SET_HP, f) != EOF);
+    CHECK(fseek(f, effect_off + 25, SEEK_SET) == 0 && fputc(42, f) != EOF);
+    CHECK(fseek(f, effect_off + 17, SEEK_SET) == 0 && fputc(0, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+    CHECK(fseek(f, effect_off + 17, SEEK_SET) == 0 && fputc(101, f) != EOF);
+    CHECK(fseek(f, effect_off + 13, SEEK_SET) == 0 && fputc(0, f) != EOF);
+    CHECK(fseek(f, effect_off + 12 + 17, SEEK_SET) == 0 && fputc(DIV_STORY_EFFECT_SET_HP, f) != EOF);
+    CHECK(fputc(0, f) != EOF && fputc(0, f) != EOF && fputc(0, f) != EOF && fputc(0, f) != EOF);
+    CHECK(fputc(101, f) != EOF);
+    CHECK(fseek(f, effect_off + 42, SEEK_SET) == 0 && fputc(42, f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(fclose(f) == 0);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    div_story_runtime_clear_pending_effects(&story);
+    CHECK(div_world_sim_save_file(&sim, &story, path) == DIV_OK);
+    CHECK(div_story_runtime_push_pending_effect(&story, 0u, DIV_STORY_EFFECT_OPEN_DOOR, 303u, 0));
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK && story.pending_effect_count == 0u);
+    CHECK(div_world_sim_save_file_ex(&sim, &story, path, NULL, 0u, automap, DIV_SIM_AUTOMAP_SHROUD_BYTES, scene_shroud, DIV_SIM_SCENE_SHROUD_BYTES) == DIV_OK);
+    CHECK(div_story_runtime_push_pending_effect(&story, 0u, DIV_STORY_EFFECT_OPEN_DOOR, 303u, 0));
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK && story.pending_effect_count == 0u);
     f = fopen(path, "r+b");
     CHECK(f && fseek(f, -(long)(DIV_SIM_SCENE_SHROUD_BYTES + 4u + DIV_SIM_AUTOMAP_SHROUD_BYTES / 8u + 1u + 8u), SEEK_END) == 0);
     long shroud_off = ftell(f);
@@ -848,6 +906,22 @@ static void test_bd_save_catalog_independence(void)
     CHECK(div_world_sim_load_file_ex(&bd_sim, &bd_story, path, false, NULL) == DIV_OK);
     CHECK(bd_story.pending_dialog_count == 1u);
     CHECK(strcmp(bd_story.pending_dialogs[0].dialog_name, "dlg_canon.dlg") == 0);
+    CHECK(div_story_runtime_push_pending_effect(&bd_story, 1u, DIV_STORY_EFFECT_SET_HP, 101u, 42));
+    CHECK(div_world_sim_save_file(&bd_sim, &bd_story, path) == DIV_OK);
+    save = fopen(path, "r+b");
+    CHECK(save && fseek(save, -(long)(12u + 17u), SEEK_END) == 0);
+    long effect_off = ftell(save);
+    CHECK(effect_off >= 0 && fseek(save, effect_off + 13, SEEK_SET) == 0 &&
+          fputc(DIV_STORY_EFFECT_ANY_MAP, save) != EOF);
+    rewrite_save_hash(save);
+    CHECK(div_world_sim_probe_save_file(true, &bd_story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&bd_sim, &bd_story, path, false, NULL) != DIV_OK);
+    CHECK(fseek(save, effect_off + 12, SEEK_SET) == 0 && fputc(DIV_STORY_EFFECT_OPEN_DOOR, save) != EOF);
+    CHECK(fseek(save, effect_off + 25, SEEK_SET) == 0 && fputc(0, save) != EOF);
+    rewrite_save_hash(save);
+    CHECK(fclose(save) == 0);
+    CHECK(div_world_sim_probe_save_file(true, &bd_story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&bd_sim, &bd_story, path, false, NULL) != DIV_OK);
     CHECK(remove(path) == 0);
     remove_dir(dir);
     div_story_runtime_free(&bd_story);

@@ -7,6 +7,21 @@
 #include "divinity/osiris.h"
 #include "div_osiris_runtime.h"
 
+#define DIV_STORY_MAX_PENDING_EFFECTS 4096u
+#define DIV_STORY_MAX_LOADED_EFFECT_TARGETS 256u
+/* DD1 (!is_bd) campaign-global retail targets, including doors and actors; rejected for BD. */
+#define DIV_STORY_EFFECT_ANY_MAP 6u
+
+typedef enum { DIV_STORY_EFFECT_SET_HP = 1u, DIV_STORY_EFFECT_SET_ENEMY = 2u,
+    DIV_STORY_EFFECT_OPEN_DOOR = 3u, DIV_STORY_EFFECT_SET_TRADER = 4u,
+    DIV_STORY_EFFECT_RESURRECT = 5u } div_story_effect_kind_t;
+typedef struct {
+    uint8_t kind;
+    uint32_t map_id;
+    uint64_t world_instance_id;
+    int32_t value;
+} div_story_pending_effect_t;
+
 #define DIV_STORY_MAX_QUESTS 16u
 #define DIV_STORY_MAX_ALIASES 1024u
 #define DIV_STORY_MAX_PENDING_DIALOGS 65536u /* Bounded FIFO queue cap (matches DIVS1 v9/v10 limit); pushing a new distinct entry at capacity evicts the oldest unread entry. */
@@ -47,6 +62,11 @@ typedef struct {
     uint32_t hero_choice_cap;
 } div_story_bd_dialog_t;
 typedef struct {
+    uint32_t map_id;
+    uint64_t world_instance_id;
+} div_story_effect_target_t;
+
+typedef struct {
     void (*on_set_hp)(void *user, const char *npc_name, int32_t hp);
     void (*on_resurrect)(void *user, const char *npc_name);
     void (*on_set_trader)(void *user, const char *npc_name, const char *table_name, int32_t buy_pct, int32_t sell_pct, int32_t gold);
@@ -64,6 +84,13 @@ typedef struct {
     void (*on_open_door)(void *user, const char *obj_name);
     void (*on_set_flag)(void *user, const char *flag_name, int32_t val);
     void (*on_rete_action)(void *user, const char *action_name);
+    void (*on_open_loaded_door)(void *user, const char *obj_name);
+    uint32_t (*on_collect_effect_targets)(void *user, uint8_t kind, const char *target_name,
+                                          uint32_t *out_loaded_ids, uint32_t max_loaded_ids,
+                                          uint32_t *out_loaded_count,
+                                          div_story_effect_target_t *out_unloaded, uint32_t max_unloaded);
+    void (*on_apply_loaded_effect)(void *user, uint8_t kind, const uint32_t *loaded_ids,
+                                   uint32_t loaded_count, int32_t value);
 } div_story_callbacks_t;
 
 typedef struct {
@@ -111,6 +138,10 @@ typedef struct {
     uint32_t pending_dialog_count;
     uint32_t pending_dialog_cap;
     uint64_t pending_dialog_gen;
+    div_story_pending_effect_t *pending_effects;
+    uint32_t pending_effect_count;
+    uint32_t pending_effect_cap;
+    void *active_effect_plans;
 } div_story_runtime_t;
 
 /* The caller must initialize divinity and Ada before initializing this runtime. */
@@ -140,9 +171,15 @@ void div_story_runtime_on_enemy_killed(div_story_runtime_t *rt, uint32_t enemy_k
 uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div_story_callbacks_t *cbs, void *user);
 void div_story_runtime_dispatch_rete_action(div_story_runtime_t *rt, const div_osi_rt_action_t *act,
                                             const div_story_callbacks_t *cbs, void *user);
-/* Fails closed and returns DIV_OSI_RT_FIRE_OOM without mutating stored flags,
- * Ada facts, or firing callbacks if flag, default-dialog, or pending-dialog storage
- * or RETE evaluation runs out of capacity or memory. */
+/* Fails closed on RETE or storage exhaustion without firing callbacks.
+ * on_collect_effect_targets and on_apply_loaded_effect form a paired protocol;
+ * unless both are set, legacy callbacks are used. The collector reports loaded
+ * IDs via out_loaded_count and unloaded targets via its return value from one
+ * preflight snapshot; exceeding either supplied maximum fails the event.
+ * fire_event and execute_init_goals reserve exact pending capacity upfront and
+ * apply each step's pre-resolved loaded IDs (when count is nonzero) and unloaded
+ * targets in strict RETE action order. OBJECT_USED fallback runs after RETE
+ * actions when on_open_loaded_door is NULL. */
 uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine_event_t ev,
                                       const char *subject, int32_t arg0, int32_t arg1,
                                       const div_story_callbacks_t *cbs, void *user);
@@ -156,5 +193,11 @@ bool div_story_runtime_reserve_pending_dialogs(div_story_runtime_t *rt, uint32_t
 bool div_story_runtime_push_pending_dialog(div_story_runtime_t *rt, const div_story_pending_dialog_t *req);
 bool div_story_runtime_pop_pending_dialog(div_story_runtime_t *rt, div_story_pending_dialog_t *out);
 void div_story_runtime_clear_pending_dialogs(div_story_runtime_t *rt);
+/* Exceeding capacity fails without eviction; updating an existing (map_id, kind, world_instance_id) succeeds at capacity.
+ * map_id <= DIV_STORY_EFFECT_ANY_MAP: 0..5 are specific maps/acts; 6 (DIV_STORY_EFFECT_ANY_MAP) is for DD1 (!is_bd) campaign-global retail targets (doors and actors) and is rejected for BD (is_bd). */
+bool div_story_runtime_reserve_pending_effects(div_story_runtime_t *rt, uint32_t additional_count);
+bool div_story_runtime_push_pending_effect(div_story_runtime_t *rt, uint32_t map_id, uint8_t kind, uint64_t world_instance_id, int32_t value);
+void div_story_runtime_remove_pending_effect(div_story_runtime_t *rt, uint32_t map_id, uint8_t kind, uint64_t world_instance_id);
+void div_story_runtime_clear_pending_effects(div_story_runtime_t *rt);
 void div_story_runtime_free(div_story_runtime_t *rt);
 #endif

@@ -58,6 +58,9 @@ typedef struct {
     div_retail_data_t retail_data;
     div_retail_gfx_t retail_gfx;
     div_retail_world_pop_t retail_pop;
+    uint8_t *door_bits[6];
+    uint32_t door_bit_count[6];
+    div_retail_world_pop_t bd_act_pops[6];
     uint8_t shroud[128 * 256];
     float day_phase;
     div_framebuffer_t full, game;
@@ -980,7 +983,7 @@ static const char *story_entity_osiris_name(const play_t *p, const div_sim_entit
         return (p->retail_pop.agents && idx < p->retail_pop.agent_count && p->retail_pop.agents[idx].unique_name[0])
             ? p->retail_pop.agents[idx].unique_name : NULL;
     }
-    if (e->world_instance_id != 0u)
+    if (e->world_instance_id != 0u && e->world_instance_id <= UINT32_MAX)
         return div_retail_world_pop_find_osiris_name(&p->retail_pop, (uint32_t)(e->world_instance_id & 0xFFFFFFFFu));
     return NULL;
 }
@@ -1024,7 +1027,37 @@ static const char *ctx_entity_osiris_name(const story_cb_ctx_t *ctx, const div_s
     if ((!name || !name[0]) && e && (e->kind == DIV_ENT_NPC || e->kind == DIV_ENT_ENEMY) && ctx->story && ctx->sim)
         name = div_story_runtime_find_alias(ctx->story, ctx->sim->current_map_or_act,
                                             e->id, e->world_instance_id, e->npc_index);
+    if ((!name || !name[0]) && e && ctx->sim && !ctx->sim->is_bd &&
+        (e->world_instance_id >> 32) == UINT64_C(0x52455400) &&
+        (e->kind == DIV_ENT_NPC || e->kind == DIV_ENT_ENEMY) && ctx->story) {
+        for (uint32_t i = 0u; i < ctx->story->alias_count; ++i) {
+            const div_story_alias_t *a = &ctx->story->aliases[i];
+            if (a->world_instance_id == e->world_instance_id && a->osiris_name[0]) return a->osiris_name;
+        }
+    }
     return name;
+}
+
+static bool same_pending_entity(uint32_t a_map, uint32_t a_eid, uint64_t a_wid, uint32_t a_nidx,
+                                uint32_t b_map, uint32_t b_eid, uint64_t b_wid, uint32_t b_nidx);
+
+static bool entity_matches_osiris_name(const story_cb_ctx_t *ctx, const div_sim_entity_t *e, const char *target_name)
+{
+    const char *on = ctx_entity_osiris_name(ctx, e);
+    if (on && play_ci_eq(on, target_name)) return true;
+    if ((e->kind == DIV_ENT_NPC || e->kind == DIV_ENT_ENEMY) && ctx->story && ctx->sim) {
+        bool dd1_retail = !ctx->sim->is_bd && (e->world_instance_id >> 32) == UINT64_C(0x52455400);
+        for (uint32_t i = 0u; i < ctx->story->alias_count; ++i) {
+            const div_story_alias_t *a = &ctx->story->aliases[i];
+            if (!play_ci_eq(a->osiris_name, target_name)) continue;
+            if ((dd1_retail && a->world_instance_id == e->world_instance_id) ||
+                (a->map_id == ctx->sim->current_map_or_act &&
+                 same_pending_entity(ctx->sim->current_map_or_act, e->id, e->world_instance_id, e->npc_index,
+                                     a->map_id, a->entity_id, a->world_instance_id, a->npc_index)))
+                return true;
+        }
+    }
+    return false;
 }
 
 static uint32_t match_story_entities(const story_cb_ctx_t *ctx, const char *target_name,
@@ -1036,8 +1069,7 @@ static uint32_t match_story_entities(const story_cb_ctx_t *ctx, const char *targ
     for (uint32_t i = 0; i < ctx->sim->entity_count; ++i) {
         const div_sim_entity_t *e = &ctx->sim->entities[i];
         if (e->kind >= 32u || !((1u << e->kind) & kind_mask)) continue;
-        const char *name = ctx_entity_osiris_name(ctx, e);
-        if (name && play_ci_eq(target_name, name)) {
+        if (entity_matches_osiris_name(ctx, e, target_name)) {
             if (count < max_out) out_indices[count] = i;
             ++count;
         }
@@ -1071,29 +1103,376 @@ static uint32_t match_story_entities(const story_cb_ctx_t *ctx, const char *targ
 }
 
 
-static void cb_story_set_hp(void *user, const char *npc_name, int32_t hp)
+static bool sim_has_cleared_instance(const div_world_sim_t *sim, uint32_t map_id, uint64_t key)
 {
-    story_cb_ctx_t *ctx = user;
-    if (!ctx || !npc_name || hp <= 0) return;
-    uint32_t matched[DIV_SIM_MAX_ENTITIES];
-    uint32_t n = match_story_entities(ctx, npc_name, (1u << DIV_ENT_NPC) | (1u << DIV_ENT_ENEMY), "NPC", 3u, true, matched, DIV_SIM_MAX_ENTITIES);
-    for (uint32_t i = 0; i < n; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[matched[i]];
-        e->max_hp = hp; e->hp = hp;
-    }
-    ++ctx->callbacks_fired;
+    if (!sim || map_id >= 6u) return false;
+    for (uint32_t i = 0u; i < sim->cleared_instance_count[map_id]; ++i)
+        if (sim->cleared_instances[map_id][i] == key) return true;
+    return false;
 }
 
-static void cb_story_set_trader(void *user, const char *npc_name, const char *table_name,
-                                int32_t buy_pct, int32_t sell_pct, int32_t gold)
+static bool sim_has_cleared_instance_any_map(const div_world_sim_t *sim, uint64_t key)
+{
+    for (uint32_t m = 0u; m < 6u; ++m)
+        if (sim_has_cleared_instance(sim, m, key)) return true;
+    return false;
+}
+
+static bool map_object_is_door(const play_t *p, uint32_t map_id, uint64_t wid)
+{
+    return p && map_id < 6u && p->door_bits[map_id] && wid > 0u && wid < p->door_bit_count[map_id] &&
+           ((p->door_bits[map_id][wid >> 3] & (1u << (wid & 7u))) != 0u);
+}
+
+static bool is_retail_actor_loaded(const div_world_sim_t *sim, uint64_t wid)
+{
+    for (uint32_t i = 0u; i < sim->entity_count; ++i) {
+        const div_sim_entity_t *e = &sim->entities[i];
+        if ((e->kind == DIV_ENT_NPC || e->kind == DIV_ENT_ENEMY) && e->world_instance_id == wid) return true;
+    }
+    return false;
+}
+
+static bool is_alias_loaded(const div_world_sim_t *sim, const div_story_alias_t *a)
+{
+    if (!sim->is_bd && (a->world_instance_id >> 32) == UINT64_C(0x52455400))
+        return is_retail_actor_loaded(sim, a->world_instance_id);
+    if (sim->current_map_or_act != a->map_id) return false;
+    for (uint32_t i = 0u; i < sim->entity_count; ++i) {
+        const div_sim_entity_t *e = &sim->entities[i];
+        if ((e->kind == DIV_ENT_NPC || e->kind == DIV_ENT_ENEMY) &&
+            same_pending_entity(sim->current_map_or_act, e->id, e->world_instance_id, e->npc_index,
+                                a->map_id, a->entity_id, a->world_instance_id, a->npc_index)) return true;
+    }
+    return false;
+}
+
+static void add_loaded_index(uint32_t *out, uint32_t max_out, uint32_t *count, uint32_t idx)
+{
+    if (!out || !count) return;
+    for (uint32_t i = 0u; i < *count; ++i) if (out[i] == idx) return;
+    if (*count < max_out) out[(*count)++] = idx;
+}
+
+static bool agent_has_story_alias(const div_story_runtime_t *story, bool is_bd, uint32_t map_id, uint64_t wid)
+{
+    for (uint32_t i = 0u; i < story->alias_count; ++i) {
+        const div_story_alias_t *a = &story->aliases[i];
+        if (a->world_instance_id == wid && (a->map_id == map_id || (!is_bd && map_id == DIV_STORY_EFFECT_ANY_MAP))) return true;
+    }
+    return false;
+}
+
+static void emit_effect_target(bool is_bd, div_story_effect_target_t *out, uint32_t max_out,
+                               uint32_t *total, uint32_t map_id, uint64_t wid)
+{
+    if (!wid || map_id > DIV_STORY_EFFECT_ANY_MAP || (is_bd && map_id == DIV_STORY_EFFECT_ANY_MAP)) return;
+    for (uint32_t i = 0u; i < *total && i < max_out; ++i)
+        if (out[i].map_id == map_id && out[i].world_instance_id == wid) return;
+    if (*total < max_out) out[*total] = (div_story_effect_target_t){map_id, wid};
+    ++*total;
+}
+
+static bool effect_instance_cleared(const div_world_sim_t *sim, uint32_t map_id, uint64_t wid)
+{
+    return map_id == DIV_STORY_EFFECT_ANY_MAP ? sim_has_cleared_instance_any_map(sim, wid) :
+        sim_has_cleared_instance(sim, map_id, wid);
+}
+
+static bool alias_matches_effect_kind(const story_cb_ctx_t *ctx, const div_story_alias_t *a, uint8_t kind)
+{
+    if (kind == DIV_STORY_EFFECT_SET_ENEMY && (a->world_instance_id >> 32) == UINT64_C(0x52455400)) {
+        const div_retail_world_pop_t *pop = (!ctx->sim->is_bd || a->map_id == ctx->sim->current_map_or_act)
+            ? &ctx->p->retail_pop : (a->map_id >= 1u && a->map_id <= 5u ? &ctx->p->bd_act_pops[a->map_id] : NULL);
+        uint32_t idx = (uint32_t)(a->world_instance_id & 0xFFFFFFFFu);
+        if (pop && pop->agents && idx < pop->agent_count && pop->agents[idx].is_hostile) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    uint32_t count;
+    bool is_unloaded;
+    bool eligible;
+    uint32_t loaded_idx, map_id;
+    uint64_t wid;
+} display_match_acc_t;
+
+static void collect_pop_named_targets(const story_cb_ctx_t *ctx, const div_retail_world_pop_t *pop,
+                                      uint32_t map_id, bool current, uint8_t kind, const char *name,
+                                      div_story_effect_target_t *out, uint32_t max_out, uint32_t *total, bool *tier1_any)
+{
+    if (kind == DIV_STORY_EFFECT_OPEN_DOOR) {
+        for (uint32_t i = 0u; i < pop->osiris_obj_count; ++i) {
+            uint32_t id = pop->osiris_objs[i].object_id;
+            const char *on = div_retail_world_pop_find_osiris_name(pop, id);
+            if (!id || !on || !play_ci_eq(on, name)) continue;
+            if (ctx->sim->is_bd) {
+                if (!map_object_is_door(ctx->p, map_id, id)) continue;
+                *tier1_any = true;
+                bool loaded = false;
+                if (current)
+                    for (uint32_t j = 0u; j < ctx->sim->entity_count; ++j)
+                        if (ctx->sim->entities[j].world_instance_id == id) { loaded = true; break; }
+                if (loaded || sim_has_cleared_instance(ctx->sim, map_id, id)) continue;
+                emit_effect_target(true, out, max_out, total, map_id, id);
+            } else {
+                uint32_t cur = ctx->sim->current_map_or_act;
+                if (cur <= 4u && map_object_is_door(ctx->p, cur, id)) {
+                    *tier1_any = true;
+                    bool loaded = false;
+                    for (uint32_t j = 0u; j < ctx->sim->entity_count; ++j)
+                        if (ctx->sim->entities[j].world_instance_id == id) { loaded = true; break; }
+                    if (!loaded && !sim_has_cleared_instance(ctx->sim, cur, id))
+                        emit_effect_target(false, out, max_out, total, cur, id);
+                } else {
+                    uint32_t door_maps = 0u, target_m = 0u;
+                    bool missing_bitset = (cur <= 4u && !ctx->p->door_bits[cur]);
+                    for (uint32_t m = 0u; m <= 4u; ++m)
+                        if (m != cur) {
+                            if (!ctx->p->door_bits[m]) missing_bitset = true;
+                            else if (map_object_is_door(ctx->p, m, id)) { ++door_maps; target_m = m; }
+                        }
+                    if (door_maps > 0u) *tier1_any = true;
+                    if (!missing_bitset && door_maps == 1u && !sim_has_cleared_instance(ctx->sim, target_m, id))
+                        emit_effect_target(false, out, max_out, total, target_m, id);
+                }
+            }
+        }
+        return;
+    }
+    for (uint32_t i = 0u; i < pop->agent_count; ++i) {
+        const div_retail_agent_t *ag = &pop->agents[i];
+        const char *disp = ag->display_name[0] ? ag->display_name : ag->unique_name;
+        if (ag->is_hero || ag->is_dk || !disp[0] || strstr(disp, "Dummy") ||
+            !ag->unique_name[0] || !play_ci_eq(ag->unique_name, name)) continue;
+        uint64_t wid = (UINT64_C(0x52455400) << 32) | i;
+        if (current && is_retail_actor_loaded(ctx->sim, wid)) continue;
+        *tier1_any = true;
+        if (!effect_instance_cleared(ctx->sim, map_id, wid) &&
+            (kind != DIV_STORY_EFFECT_SET_ENEMY || !ag->is_hostile))
+            emit_effect_target(ctx->sim->is_bd, out, max_out, total, map_id, wid);
+    }
+}
+
+static void collect_pop_display_matches(const story_cb_ctx_t *ctx, const div_retail_world_pop_t *pop,
+                                        uint32_t map_id, bool current, uint8_t kind, const char *name,
+                                        display_match_acc_t *exact, display_match_acc_t *unique)
+{
+    for (uint32_t i = 0u; i < pop->agent_count; ++i) {
+        const div_retail_agent_t *ag = &pop->agents[i];
+        const char *disp = ag->display_name[0] ? ag->display_name : ag->unique_name;
+        if (ag->is_hero || ag->is_dk || !disp[0] || strstr(disp, "Dummy")) continue;
+        bool exact_name = play_ci_eq(disp, name);
+        bool bound_name = strlen(disp) >= 3u && !play_ci_eq(disp, "NPC") && play_ci_boundary_match(name, disp);
+        if (!exact_name && !bound_name) continue;
+        uint64_t wid = (UINT64_C(0x52455400) << 32) | i;
+        if ((current && is_retail_actor_loaded(ctx->sim, wid)) || effect_instance_cleared(ctx->sim, map_id, wid)) continue;
+        bool has_osiris = ag->unique_name[0] || agent_has_story_alias(ctx->story, ctx->sim->is_bd, map_id, wid);
+        if (exact_name && !(is_qualified_osiris_id(name) && has_osiris)) {
+            ++exact->count; exact->is_unloaded = true; exact->map_id = map_id; exact->wid = wid;
+            exact->eligible = kind != DIV_STORY_EFFECT_SET_ENEMY || !ag->is_hostile;
+        }
+        if (!has_osiris && bound_name) {
+            ++unique->count; unique->is_unloaded = true; unique->map_id = map_id; unique->wid = wid;
+            unique->eligible = kind != DIV_STORY_EFFECT_SET_ENEMY || !ag->is_hostile;
+        }
+    }
+}
+
+/* Dynamic scene streaming names every door "Door", which the boundary pass skips;
+ * generic unnamed doors are not queued out of range, so deferred streamed doors
+ * match through retail_pop.osiris_objs verified against per-map door bitsets. */
+/* For SetEnemy, all actors (friendly NPCs and already-hostile enemies) participate
+ * in name resolution so addressing an already-hostile actor is a no-op rather than
+ * falling through to an unrelated NPC; only friendly NPCs are mutated or queued. */
+static uint32_t resolve_effect_targets(const story_cb_ctx_t *ctx, uint8_t kind, const char *target_name,
+                                       uint32_t *out_loaded, uint32_t max_loaded, uint32_t *out_loaded_count,
+                                       div_story_effect_target_t *out_unloaded, uint32_t max_unloaded)
+{
+    if (out_loaded_count) *out_loaded_count = 0u;
+    if (!ctx || !ctx->p || !ctx->sim || !ctx->story || !target_name || !target_name[0] ||
+        (!out_unloaded && max_unloaded)) return 0u;
+    const div_world_sim_t *sim = ctx->sim;
+    uint32_t total = 0u, cur = sim->current_map_or_act;
+    bool tier1_any = false;
+    for (uint32_t i = 0u; i < sim->entity_count; ++i) {
+        const div_sim_entity_t *e = &sim->entities[i];
+        if (kind == DIV_STORY_EFFECT_OPEN_DOOR ? e->kind != DIV_ENT_DOOR :
+            (e->kind != DIV_ENT_NPC && e->kind != DIV_ENT_ENEMY)) continue;
+        if (entity_matches_osiris_name(ctx, e, target_name)) {
+            tier1_any = true;
+            if (kind != DIV_STORY_EFFECT_SET_ENEMY || e->kind == DIV_ENT_NPC)
+                add_loaded_index(out_loaded, max_loaded, out_loaded_count, i);
+        }
+    }
+    if (!sim->is_bd || cur < 6u)
+        collect_pop_named_targets(ctx, &ctx->p->retail_pop, sim->is_bd ? cur : DIV_STORY_EFFECT_ANY_MAP,
+                                  true, kind, target_name, out_unloaded, max_unloaded, &total, &tier1_any);
+    if (sim->is_bd) for (uint32_t m = 1u; m < 6u; ++m) if (m != cur)
+        collect_pop_named_targets(ctx, &ctx->p->bd_act_pops[m], m, false, kind, target_name,
+                                  out_unloaded, max_unloaded, &total, &tier1_any);
+    if (kind != DIV_STORY_EFFECT_OPEN_DOOR) for (uint32_t i = 0u; i < ctx->story->alias_count; ++i) {
+        const div_story_alias_t *a = &ctx->story->aliases[i];
+        if (a->map_id >= 6u || !a->world_instance_id || !play_ci_eq(a->osiris_name, target_name)) continue;
+        if (is_alias_loaded(sim, a)) continue;
+        uint32_t emap = !sim->is_bd && (a->world_instance_id >> 32) == UINT64_C(0x52455400)
+            ? DIV_STORY_EFFECT_ANY_MAP : a->map_id;
+        tier1_any = true;
+        if (!effect_instance_cleared(sim, emap, a->world_instance_id) && alias_matches_effect_kind(ctx, a, kind))
+            emit_effect_target(sim->is_bd, out_unloaded, max_unloaded, &total, emap, a->world_instance_id);
+    }
+    if (tier1_any) return total;
+    if (kind == DIV_STORY_EFFECT_OPEN_DOOR) {
+        if (out_loaded && max_loaded > 0u && out_loaded_count)
+            *out_loaded_count = match_story_entities(ctx, target_name, 1u << DIV_ENT_DOOR, "Door", 1u, false, out_loaded, max_loaded);
+        return total;
+    }
+    display_match_acc_t cur_exact = {0}, cur_unique = {0}, other_exact = {0}, other_unique = {0};
+    for (uint32_t i = 0u; i < sim->entity_count; ++i) {
+        const div_sim_entity_t *e = &sim->entities[i];
+        if (e->kind != DIV_ENT_NPC && e->kind != DIV_ENT_ENEMY) continue;
+        const char *on = ctx_entity_osiris_name(ctx, e);
+        bool has_osiris = on && on[0];
+        if (e->name[0] && play_ci_eq(e->name, target_name) && !(is_qualified_osiris_id(target_name) && has_osiris)) {
+            ++cur_exact.count; cur_exact.is_unloaded = false; cur_exact.loaded_idx = i;
+            cur_exact.eligible = kind != DIV_STORY_EFFECT_SET_ENEMY || e->kind == DIV_ENT_NPC;
+        }
+        if (!has_osiris && strlen(e->name) >= 3u && !play_ci_eq(e->name, "NPC") && play_ci_boundary_match(target_name, e->name)) {
+            ++cur_unique.count; cur_unique.is_unloaded = false; cur_unique.loaded_idx = i;
+            cur_unique.eligible = kind != DIV_STORY_EFFECT_SET_ENEMY || e->kind == DIV_ENT_NPC;
+        }
+    }
+    if (!sim->is_bd || cur < 6u)
+        collect_pop_display_matches(ctx, &ctx->p->retail_pop, sim->is_bd ? cur : DIV_STORY_EFFECT_ANY_MAP,
+                                    true, kind, target_name, &cur_exact, &cur_unique);
+    if (sim->is_bd && cur_exact.count == 0u)
+        for (uint32_t m = 1u; m < 6u; ++m) if (m != cur)
+            collect_pop_display_matches(ctx, &ctx->p->bd_act_pops[m], m, false, kind, target_name, &other_exact, &other_unique);
+    /* Match match_story_entities uniqueness semantics: ambiguous display names (count > 1) are intentionally skipped. */
+    const display_match_acc_t *match = cur_exact.count > 0u ? (cur_exact.count == 1u ? &cur_exact : NULL) :
+        other_exact.count > 0u ? (other_exact.count == 1u ? &other_exact : NULL) :
+        cur_unique.count > 0u ? (cur_unique.count == 1u ? &cur_unique : NULL) :
+        (other_unique.count == 1u ? &other_unique : NULL);
+    if (match && match->eligible) {
+        if (match->is_unloaded) emit_effect_target(sim->is_bd, out_unloaded, max_unloaded, &total, match->map_id, match->wid);
+        else if (out_loaded && max_loaded > 0u && out_loaded_count) { out_loaded[0] = match->loaded_idx; *out_loaded_count = 1u; }
+    }
+    return total;
+}
+
+static uint32_t cb_story_collect_effect_targets(void *user, uint8_t kind, const char *name,
+                                                 uint32_t *out_loaded_ids, uint32_t max_loaded_ids,
+                                                 uint32_t *out_loaded_count,
+                                                 div_story_effect_target_t *out_unloaded, uint32_t max_unloaded)
 {
     story_cb_ctx_t *ctx = user;
-    (void)table_name; (void)buy_pct; (void)sell_pct; (void)gold;
-    if (!ctx || !npc_name) return;
+    if (out_loaded_count) *out_loaded_count = 0u;
+    if (!ctx || !ctx->sim) return 0u;
+    uint32_t matched[DIV_SIM_MAX_ENTITIES], count = 0u;
+    uint32_t total = resolve_effect_targets(ctx, kind, name, matched, DIV_SIM_MAX_ENTITIES, &count,
+                                            out_unloaded, max_unloaded);
+    if (out_loaded_count) *out_loaded_count = count;
+    if (out_loaded_ids) {
+        uint32_t copy = count < max_loaded_ids ? count : max_loaded_ids;
+        for (uint32_t i = 0u; i < copy; ++i) out_loaded_ids[i] = ctx->sim->entities[matched[i]].id;
+    }
+    return total;
+}
+
+static void apply_effect_to_entity(div_sim_entity_t *e, uint8_t kind, int32_t value)
+{
+    switch (kind) {
+    case DIV_STORY_EFFECT_SET_HP: e->max_hp = value; e->hp = value; break;
+    case DIV_STORY_EFFECT_SET_ENEMY:
+        if (e->kind == DIV_ENT_NPC) { e->kind = DIV_ENT_ENEMY; if (e->atk <= 0) e->atk = 8; e->aggro = true; } break;
+    case DIV_STORY_EFFECT_OPEN_DOOR: e->open = true; e->lock_level = 0u; break;
+    case DIV_STORY_EFFECT_SET_TRADER: e->is_merchant = true; break;
+    case DIV_STORY_EFFECT_RESURRECT: if (!e->alive) { e->alive = true; e->hp = e->max_hp > 0 ? e->max_hp : 50; } break;
+    default: break;
+    }
+}
+
+static void cb_story_open_loaded_door(void *user, const char *name)
+{
+    story_cb_ctx_t *ctx = user;
     uint32_t matched[DIV_SIM_MAX_ENTITIES];
-    uint32_t n = match_story_entities(ctx, npc_name, (1u << DIV_ENT_NPC) | (1u << DIV_ENT_ENEMY), "NPC", 3u, true, matched, DIV_SIM_MAX_ENTITIES);
-    for (uint32_t i = 0; i < n; ++i) ctx->sim->entities[matched[i]].is_merchant = true;
-    ++ctx->callbacks_fired;
+    uint32_t count = match_story_entities(ctx, name, 1u << DIV_ENT_DOOR, "Door", 1u, false, matched, DIV_SIM_MAX_ENTITIES);
+    for (uint32_t i = 0u; i < count; ++i) apply_effect_to_entity(&ctx->sim->entities[matched[i]], DIV_STORY_EFFECT_OPEN_DOOR, 0);
+    if (count) ++ctx->callbacks_fired;
+}
+
+static void cb_story_apply_loaded_effect(void *user, uint8_t kind, const uint32_t *loaded_ids,
+                                         uint32_t loaded_count, int32_t value)
+{
+    story_cb_ctx_t *ctx = user;
+    if (!ctx || !ctx->sim || !ctx->story || !loaded_ids || loaded_count == 0u ||
+        kind < DIV_STORY_EFFECT_SET_HP || kind > DIV_STORY_EFFECT_RESURRECT ||
+        (kind == DIV_STORY_EFFECT_SET_HP && value <= 0)) return;
+    uint32_t applied = 0u;
+    for (uint32_t i = 0u; i < loaded_count; ++i) {
+        for (uint32_t j = 0u; j < ctx->sim->entity_count; ++j) {
+            div_sim_entity_t *e = &ctx->sim->entities[j];
+            if (e->id != loaded_ids[i]) continue;
+            apply_effect_to_entity(e, kind, value);
+            if (e->world_instance_id) {
+                div_story_runtime_remove_pending_effect(ctx->story, ctx->sim->current_map_or_act, kind, e->world_instance_id);
+                if (!ctx->sim->is_bd)
+                    div_story_runtime_remove_pending_effect(ctx->story, DIV_STORY_EFFECT_ANY_MAP, kind, e->world_instance_id);
+            }
+            ++applied;
+            break;
+        }
+    }
+    if (applied) ++ctx->callbacks_fired;
+}
+
+static void apply_pending_story_effects(const play_t *p, div_world_sim_t *sim, div_story_runtime_t *story)
+{
+    uint32_t dst = 0u;
+    for (uint32_t i = 0u; i < story->pending_effect_count; ++i) {
+        div_story_pending_effect_t *e = &story->pending_effects[i];
+        if (e->map_id == DIV_STORY_EFFECT_ANY_MAP && sim->is_bd) continue;
+        if (e->map_id != DIV_STORY_EFFECT_ANY_MAP && e->map_id != sim->current_map_or_act) {
+            story->pending_effects[dst++] = *e; continue;
+        }
+        bool found = false;
+        if (e->kind == DIV_STORY_EFFECT_OPEN_DOOR) {
+            for (uint32_t j = 0u; j < sim->entity_count; ++j) {
+                div_sim_entity_t *ent = &sim->entities[j];
+                if (ent->world_instance_id != e->world_instance_id) continue;
+                if (ent->kind == DIV_ENT_DOOR) {
+                    apply_effect_to_entity(ent, e->kind, e->value);
+                    found = true; break;
+                }
+                if (e->map_id != DIV_STORY_EFFECT_ANY_MAP) {
+                    found = true; break;
+                }
+            }
+            if (!found && e->map_id == sim->current_map_or_act && e->map_id < 6u &&
+                p->door_bits[e->map_id] && !map_object_is_door(p, e->map_id, e->world_instance_id)) continue;
+            if (!found && e->map_id == DIV_STORY_EFFECT_ANY_MAP) {
+                bool keep = false;
+                for (uint32_t m = 0u; m <= 4u; ++m) {
+                    if ((!p->door_bits[m] || map_object_is_door(p, m, e->world_instance_id)) &&
+                        !sim_has_cleared_instance(sim, m, e->world_instance_id)) {
+                        keep = true; break;
+                    }
+                }
+                if (keep) story->pending_effects[dst++] = *e;
+                continue;
+            }
+        } else {
+            for (uint32_t j = 0u; j < sim->entity_count; ++j) {
+                div_sim_entity_t *ent = &sim->entities[j];
+                if ((ent->kind == DIV_ENT_NPC || ent->kind == DIV_ENT_ENEMY) && ent->world_instance_id == e->world_instance_id) {
+                    apply_effect_to_entity(ent, e->kind, e->value); found = true; break;
+                }
+            }
+        }
+        if (!found && !effect_instance_cleared(sim, e->map_id, e->world_instance_id)) story->pending_effects[dst++] = *e;
+    }
+    story->pending_effect_count = dst;
 }
 
 static void cb_story_quest_update(void *user, const char *quest_name, int32_t status)
@@ -1326,54 +1705,6 @@ static void cb_story_set_flag(void *user, const char *flag_name, int32_t val)
     ++ctx->callbacks_fired;
 }
 
-static void cb_story_resurrect(void *user, const char *npc_name)
-{
-    story_cb_ctx_t *ctx = user;
-    if (!ctx || !npc_name || !npc_name[0]) return;
-    uint32_t matched[DIV_SIM_MAX_ENTITIES];
-    uint32_t n = match_story_entities(ctx, npc_name, (1u << DIV_ENT_NPC) | (1u << DIV_ENT_ENEMY), "NPC", 3u, true, matched, DIV_SIM_MAX_ENTITIES);
-    for (uint32_t i = 0; i < n; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[matched[i]];
-        if (!e->alive) {
-            e->alive = true;
-            e->hp = e->max_hp > 0 ? e->max_hp : 50;
-        }
-    }
-    ++ctx->callbacks_fired;
-}
-
-static void cb_story_open_door(void *user, const char *obj_name)
-{
-    story_cb_ctx_t *ctx = user;
-    if (!ctx || !obj_name || !obj_name[0]) return;
-    uint32_t matched[DIV_SIM_MAX_ENTITIES];
-    uint32_t n = match_story_entities(ctx, obj_name, 1u << DIV_ENT_DOOR, "Door", 1u, false, matched, DIV_SIM_MAX_ENTITIES);
-    for (uint32_t i = 0; i < n; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[matched[i]];
-        e->open = true;
-        e->lock_level = 0u;
-    }
-    ++ctx->callbacks_fired;
-}
-
-static void cb_story_set_enemy(void *user, const char *npc_name, const char *alignment)
-{
-    story_cb_ctx_t *ctx = user;
-    (void)alignment;
-    if (!ctx || !npc_name || !npc_name[0]) return;
-    uint32_t matched[DIV_SIM_MAX_ENTITIES];
-    uint32_t n = match_story_entities(ctx, npc_name, 1u << DIV_ENT_NPC, "NPC", 3u, true, matched, DIV_SIM_MAX_ENTITIES);
-    for (uint32_t i = 0; i < n; ++i) {
-        div_sim_entity_t *e = &ctx->sim->entities[matched[i]];
-        if (e->kind == DIV_ENT_NPC) {
-            e->kind = DIV_ENT_ENEMY;
-            e->aggro = true;
-            if (e->atk <= 0) e->atk = 8;
-        }
-    }
-    ++ctx->callbacks_fired;
-}
-
 static void cb_story_teleport(void *user, const char *target_name)
 {
     story_cb_ctx_t *ctx = user;
@@ -1404,17 +1735,15 @@ static void cb_story_rete_action(void *user, const char *action_name)
 static div_story_callbacks_t make_story_cbs(void)
 {
     return (div_story_callbacks_t){
-        .on_set_hp = cb_story_set_hp,
-        .on_resurrect = cb_story_resurrect,
-        .on_set_trader = cb_story_set_trader,
+        .on_apply_loaded_effect = cb_story_apply_loaded_effect,
         .on_quest_update = cb_story_quest_update,
         .on_add_xp = cb_story_add_xp,
         .on_teleport = cb_story_teleport,
         .on_resolve_dialog_target = cb_story_resolve_dialog_target,
         .on_start_dialog = cb_story_start_dialog,
         .on_set_default_dialog = cb_story_set_default_dialog,
-        .on_set_enemy = cb_story_set_enemy,
-        .on_open_door = cb_story_open_door,
+        .on_collect_effect_targets = cb_story_collect_effect_targets,
+        .on_open_loaded_door = cb_story_open_loaded_door,
         .on_set_flag = cb_story_set_flag,
         .on_rete_action = cb_story_rete_action
     };
@@ -1913,6 +2242,14 @@ static void start_save_scan(play_t *p, bool bd, const div_story_runtime_t *story
     }
 }
 static void resolve_streamed_portals(const play_t *p, div_world_sim_t *sim);
+static void stream_and_apply_story_effects(play_t *p, div_world_scene_t *scene, div_world_sim_t *sim,
+                                           div_story_runtime_t *story, bool stream_dynamic)
+{
+    if (stream_dynamic) (void)div_world_sim_stream_dynamic_entities(sim, scene, 1024.0);
+    (void)div_world_sim_stream_retail_population(sim, &p->retail_pop, 1536.0);
+    resolve_streamed_portals(p, sim);
+    apply_pending_story_effects(p, sim, story);
+}
 static void reload_map_retail_assets(play_t *p, div_world_scene_t *scene,
                                      const char *data_dir, bool bd,
                                      const char *effective_save_dir)
@@ -1921,12 +2258,15 @@ static void reload_map_retail_assets(play_t *p, div_world_scene_t *scene,
     p->book_cached_idx = UINT32_MAX;
     div_world_scene_set_retail_gfx(scene, NULL);
     div_retail_gfx_free(&p->retail_gfx);
-    div_retail_world_pop_free(&p->retail_pop);
     uint32_t map_id = div_world_scene_current_map(scene);
     (void)div_retail_data_load(&p->retail_data, data_dir, bd, map_id);
     (void)div_retail_gfx_load(&p->retail_gfx, data_dir, bd, map_id);
     div_world_scene_set_retail_gfx(scene, &p->retail_gfx);
-    (void)div_retail_world_pop_load(&p->retail_pop, data_dir, bd, map_id, effective_save_dir);
+    /* DD1 shares one campaign-global data.000 across all maps; only BD reloads per-Act data.000. */
+    if (bd) {
+        div_retail_world_pop_free(&p->retail_pop);
+        (void)div_retail_world_pop_load(&p->retail_pop, data_dir, bd, map_id, effective_save_dir);
+    }
 }
 
 static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *scene,
@@ -1954,6 +2294,12 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
         prev_pending = malloc((size_t)prev_pending_count * sizeof *prev_pending);
         if (prev_pending) memcpy(prev_pending, story->pending_dialogs, (size_t)prev_pending_count * sizeof *prev_pending);
     }
+    uint32_t prev_effect_count = story->pending_effect_count;
+    div_story_pending_effect_t *prev_effects = NULL;
+    if (prev_effect_count) {
+        prev_effects = malloc((size_t)prev_effect_count * sizeof *prev_effects);
+        if (prev_effects) memcpy(prev_effects, story->pending_effects, (size_t)prev_effect_count * sizeof *prev_effects);
+    }
     uint64_t prev_dd1_flags[32];
     memcpy(prev_dd1_flags, story->dd1_flags, sizeof prev_dd1_flags);
     size_t snapshot_len=0;
@@ -1961,6 +2307,7 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
     div_world_sim_shroud_t *loaded_shroud = calloc(1u, sizeof *loaded_shroud);
     bool ok=loaded_shroud && prev_osiris && snapshot && (prev_alias_count == 0u || prev_aliases != NULL) &&
             (prev_pending_count == 0u || prev_pending != NULL) &&
+            (prev_effect_count == 0u || prev_effects != NULL) &&
             div_ada_serialize_snapshot(snapshot,1024u*1024u,&snapshot_len)==DIV_OK;
     if (ok) ok=div_world_sim_load_file_with_shroud(&loaded_sim,story,save_path,allow_symlink,expected_sha256,loaded_shroud)==DIV_OK;
     bool map_failed=false;
@@ -1989,9 +2336,7 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
         double lax = (sim->dk_joined && sim->party_active) ? sim->dkx : sim->x;
         double lay = (sim->dk_joined && sim->party_active) ? sim->dky : sim->y;
         *stream_x = lax; *stream_y = lay;
-        (void)div_world_sim_stream_dynamic_entities(sim,scene,1024.0);
-        (void)div_world_sim_stream_retail_population(sim, &p->retail_pop, 1536.0);
-        resolve_streamed_portals(p, sim);
+        stream_and_apply_story_effects(p, scene, sim, story, true);
         *cam_fx = lax - p->game.width * 0.5; *cam_fy = lay - p->game.height * 0.5;
     } else {
         div_world_scene_close(&next_scene); div_world_sim_free(&loaded_sim);
@@ -2000,6 +2345,13 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
         story->osiris_rules_executed=prev_rules; story->osiris_goals_completed=prev_goals;
         if (prev_osiris) story->osiris_rt = *prev_osiris;
         memcpy(story->dd1_flags, prev_dd1_flags, sizeof prev_dd1_flags);
+        if (prev_effect_count == 0u || prev_effects) {
+            free(story->pending_effects);
+            story->pending_effects = prev_effects;
+            story->pending_effect_count = prev_effect_count;
+            story->pending_effect_cap = prev_effect_count;
+            prev_effects = NULL;
+        }
         if (prev_alias_count == 0u || prev_aliases != NULL) {
             free(story->aliases);
             story->aliases = prev_aliases;
@@ -2022,6 +2374,7 @@ static bool quickload_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
     free(prev_osiris);
     free(prev_aliases);
     free(prev_pending);
+    free(prev_effects);
     free(snapshot);
     sync_paused(p,sim);
     set_toast(p,ok?"Quickloaded":map_failed?"Load failed: map unavailable":"Load failed");
@@ -2041,6 +2394,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
         break;
     case DIV_UI_ACT_NEW_GAME:
+        div_story_runtime_clear_pending_effects(story);
         div_story_runtime_clear_aliases(story);
         div_story_runtime_clear_pending_dialogs(story);
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_GAMEPLAY);
@@ -2395,7 +2749,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     if (cfg->input_script && cfg->input_script[0]) {
         if (!script_load(&script, cfg->input_script)) {
             fprintf(stderr, "failed to load input script: %s\n", cfg->input_script);
-            return 1;
+            goto done;
         }
         script_active = true;
     }
@@ -2436,6 +2790,11 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         effective_save_dir=cfg->import_retail_save;
         set_toast(&p,"Imported retail save (world + spawn)");
     }
+    if (bd)
+        for (uint32_t act = 1u; act <= 5u; ++act)
+            (void)div_retail_world_pop_load(&p.bd_act_pops[act], cfg->data_dir, true, act, effective_save_dir);
+    for (uint32_t m = bd ? 1u : 0u; m <= (bd ? 5u : 4u); ++m)
+        (void)div_world_scene_load_door_bitset(cfg->data_dir, bd, m, effective_save_dir, &p.door_bits[m], &p.door_bit_count[m]);
     if (div_world_scene_open_map(&scene,cfg->data_dir,bd,cfg->start_map_or_act,effective_save_dir)!=DIV_OK) goto done;
     (void)div_retail_data_load(&p.retail_data, cfg->data_dir, bd, div_world_scene_current_map(&scene));
     (void)div_retail_gfx_load(&p.retail_gfx, cfg->data_dir, bd, div_world_scene_current_map(&scene));
@@ -2488,9 +2847,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             (void)div_ada_campaign_soulforge_sync(sim.hero.hp > 0 ? (uint32_t)sim.hero.hp : 0u,
                                                   (uint32_t)sim.hero.max_hp);
     }
-    (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
-    (void)div_world_sim_stream_retail_population(&sim,&p.retail_pop,1536.0);
-    resolve_streamed_portals(&p, &sim);
+    stream_and_apply_story_effects(&p, &scene, &sim, &story, true);
     /* When importing a retail save, also pull named items into free inventory slots. */
     if (cfg->import_retail_save && cfg->import_retail_save[0] && p.retail_pop.item_count > 0u) {
         for (uint32_t k = 0; k < p.retail_pop.item_count && div_world_sim_total_items(&sim) < DIV_SIM_TOTAL_ITEMS; ++k) {
@@ -2818,8 +3175,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 if (div_world_sim_transition_map(&sim,&scene,cfg->data_dir,effective_save_dir,
                         sim.pending_target_map,sim.pending_target_tx,sim.pending_target_ty)==DIV_OK) {
                     reload_map_retail_assets(&p, &scene, cfg->data_dir, bd, effective_save_dir);
-                    (void)div_world_sim_stream_retail_population(&sim, &p.retail_pop, 1536.0);
-                    resolve_streamed_portals(&p, &sim);
+                    stream_and_apply_story_effects(&p, &scene, &sim, &story, false);
                     memset(p.shroud, 0, sizeof(p.shroud));
                     sim.shroud_explored_count = 0u;
                     stream_x=sim.x; stream_y=sim.y;
@@ -2833,9 +3189,7 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             footstep|=step_foot; hit_sfx|=step_hit;
             ax=sim.party_active?sim.dkx:sim.x; ay=sim.party_active?sim.dky:sim.y;
             if (!sim.paused && hypot(ax-stream_x,ay-stream_y)>320.0) {
-                (void)div_world_sim_stream_dynamic_entities(&sim,&scene,1024.0);
-                (void)div_world_sim_stream_retail_population(&sim,&p.retail_pop,1536.0);
-                resolve_streamed_portals(&p, &sim);
+                stream_and_apply_story_effects(&p, &scene, &sim, &story, true);
                 stream_x=ax; stream_y=ay;
             }
             cam_fx+=(ax-p.game.width*0.5-cam_fx)*cam_alpha; cam_fy+=(ay-p.game.height*0.5-cam_fy)*cam_alpha;
@@ -3554,6 +3908,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
            p.hd2d?"hd2d":"classic",p.audio.frames_mixed,p.audio.rms_samples?sqrt(p.audio.rms_accum/p.audio.rms_samples):0.0,p.opened,sim.saves_done,p.border,sim.current_map_or_act,sim.entity_count,
            cfg->coop_host?"host":(cfg->coop_join?"join":"off"),coop.ticks,coop.checkpoints_ok,coop.diverged?1:0,script.executed);
 done:
+    for (uint32_t m = 0u; m < 6u; ++m) free(p.door_bits[m]);
+    for (uint32_t act = 0u; act <= 5u; ++act) div_retail_world_pop_free(&p.bd_act_pops[act]);
     clear_save_scan(&p);
     coop_stop(&coop);
     clear_save_slots(&p);

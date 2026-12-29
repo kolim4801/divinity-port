@@ -292,6 +292,49 @@ static bool load_world_layer(struct div_world_scene_state *s, const char *data_d
     return false;
 }
 
+bool div_world_scene_load_door_bitset(const char *data_dir, bool is_bd, uint32_t map_or_act,
+                                      const char *save_dir, uint8_t **out_bits, uint32_t *out_count)
+{
+    if (!out_bits || !out_count) return false;
+    *out_bits = NULL; *out_count = 0u;
+    if (!data_dir || !*data_dir || map_or_act > (is_bd ? 5u : 4u)) return false;
+    uint32_t eff_map = is_bd && !map_or_act ? 1u : map_or_act;
+    char path[PATH_CAP], world_root[PATH_CAP], world_dir[128], file[32];
+    bool world_from_save, save_world_rejected;
+    uint64_t size;
+    uint8_t *defs = NULL, *obj_raw = NULL;
+    size_t defs_len = 0u, obj_len = 0u;
+    if (!layer_file_size(data_dir, "static/objects.000", path, &size) || size > MAX_META_SIZE ||
+        !read_file(path, &defs, &defs_len, MAX_META_SIZE)) return false;
+    size_t def_count = defs_len / 148u;
+    if (!def_count) { free(defs); return false; }
+    struct div_world_scene_state *tmp = calloc(1, sizeof *tmp);
+    if (!tmp) { free(defs); return false; }
+    tmp->is_bd = is_bd;
+    tmp->current_map_or_act = eff_map;
+    if (!load_world_layer(tmp, data_dir, save_dir, world_root, world_dir,
+                          &world_from_save, &save_world_rejected)) {
+        free(defs); free(tmp->world); free(tmp); return false;
+    }
+    free(tmp->world); free(tmp);
+    (void)snprintf(file, sizeof(file), "objects.x%u", is_bd ? 0u : (unsigned)eff_map);
+    (void)try_layer(world_root, world_dir, file, NULL, &obj_raw, &obj_len, LAYER_OBJECTS);
+    size_t obj_count = obj_len / sizeof(world_object_disk_t);
+    size_t ids = obj_count < OBJECT_ID_LIMIT ? obj_count : OBJECT_ID_LIMIT;
+    if (!ids) { free(defs); free(obj_raw); return false; }
+    uint8_t *bits = calloc((ids + 7u) / 8u, 1u);
+    if (!bits) { free(defs); free(obj_raw); return false; }
+    for (size_t id = 0u; id < ids; ++id) {
+        const uint8_t *r = obj_raw + id * sizeof(world_object_disk_t);
+        uint32_t static_def_id = u32(r + 24) >> 16;
+        if (static_def_id < def_count && (u32(defs + static_def_id * 148u) & 0x00000002u))
+            bits[id >> 3] |= (uint8_t)(1u << (id & 7u));
+    }
+    free(defs); free(obj_raw);
+    *out_bits = bits; *out_count = (uint32_t)ids;
+    return true;
+}
+
 div_status_t div_world_scene_open(div_world_scene_t *scene, const char *data_dir,
                                    bool is_bd, const char *save_dir)
 {

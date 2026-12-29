@@ -138,6 +138,23 @@ static bool size_mul_ok(size_t a, size_t b, size_t *out)
     return true;
 }
 
+static bool grow_array(void **ptr, uint32_t *cap, uint32_t needed, size_t elem_size)
+{
+    if (needed <= *cap) return true;
+    uint32_t next = *cap ? *cap : 16u;
+    while (next < needed) {
+        if (next > UINT32_MAX / 2u) { next = needed; break; }
+        next *= 2u;
+    }
+    size_t bytes;
+    if (!size_mul_ok(next, elem_size, &bytes)) return false;
+    void *p = realloc(*ptr, bytes);
+    if (!p) return false;
+    *ptr = p;
+    *cap = next;
+    return true;
+}
+
 static bool grow_quests(div_story_runtime_t *rt)
 {
     if (rt->all_quest_count < rt->all_quest_cap) return true;
@@ -1530,9 +1547,131 @@ static bool apply_resolved_start_dialog(div_story_runtime_t *rt, const div_story
     return true;
 }
 
+static bool pending_effect_exists(const div_story_runtime_t *rt, uint32_t map_id, uint8_t kind, uint64_t world_instance_id)
+{
+    for (uint32_t i = 0u; i < rt->pending_effect_count; ++i)
+        if (rt->pending_effects[i].map_id == map_id && rt->pending_effects[i].kind == kind &&
+            rt->pending_effects[i].world_instance_id == world_instance_id) return true;
+    return false;
+}
+
+typedef struct {
+    uint8_t kind;
+    uint32_t map_id;
+    uint64_t wid;
+    uint32_t pending_uses;
+} active_effect_key_t;
+
+typedef struct active_effect_plan {
+    active_effect_key_t *keys;
+    uint32_t key_count;
+    struct active_effect_plan *next;
+} active_effect_plan_t;
+
+static bool active_plans_contain_key(const div_story_runtime_t *rt, uint32_t map_id, uint8_t kind, uint64_t wid)
+{
+    for (const active_effect_plan_t *p = rt->active_effect_plans; p; p = p->next)
+        for (uint32_t i = 0u; i < p->key_count; ++i)
+            if (p->keys[i].pending_uses > 0u && p->keys[i].kind == kind &&
+                p->keys[i].map_id == map_id && p->keys[i].wid == wid) return true;
+    return false;
+}
+
+static bool key_in_earlier_plans(const active_effect_plan_t *head, const active_effect_plan_t *stop_plan,
+                                 uint32_t stop_idx, uint32_t map_id, uint8_t kind, uint64_t wid)
+{
+    for (const active_effect_plan_t *p = head; p; p = p->next) {
+        uint32_t limit = p == stop_plan ? stop_idx : p->key_count;
+        for (uint32_t i = 0u; i < limit; ++i)
+            if (p->keys[i].pending_uses > 0u && p->keys[i].kind == kind &&
+                p->keys[i].map_id == map_id && p->keys[i].wid == wid) return true;
+        if (p == stop_plan) break;
+    }
+    return false;
+}
+
+static uint32_t active_plans_unbacked_count(const div_story_runtime_t *rt)
+{
+    if (!rt || !rt->active_effect_plans) return 0u;
+    const active_effect_plan_t *head = rt->active_effect_plans;
+    uint32_t count = 0u;
+    for (const active_effect_plan_t *p = head; p; p = p->next)
+        for (uint32_t i = 0u; i < p->key_count; ++i) {
+            const active_effect_key_t *k = &p->keys[i];
+            if (k->pending_uses > 0u && !pending_effect_exists(rt, k->map_id, k->kind, k->wid) &&
+                !key_in_earlier_plans(head, p, i, k->map_id, k->kind, k->wid)) ++count;
+        }
+    return count;
+}
+
+static bool effect_target_valid(const div_story_runtime_t *rt, const div_story_effect_target_t *t)
+{
+    return rt && t && t->world_instance_id != 0u && t->map_id <= DIV_STORY_EFFECT_ANY_MAP &&
+        !(rt->is_bd && t->map_id == DIV_STORY_EFFECT_ANY_MAP);
+}
+
+static bool story_dispatch_effect(div_story_runtime_t *rt, const div_story_callbacks_t *cbs,
+                                  void *user, uint8_t kind, const char *target, int32_t value)
+{
+    if (!rt || !cbs || !cbs->on_collect_effect_targets || !cbs->on_apply_loaded_effect ||
+        !target || !target[0] || (kind == DIV_STORY_EFFECT_SET_HP && value <= 0)) return false;
+    div_story_effect_target_t *buf = malloc((size_t)DIV_STORY_MAX_PENDING_EFFECTS * sizeof *buf);
+    if (!buf) return false;
+    uint32_t loaded_ids[DIV_STORY_MAX_LOADED_EFFECT_TARGETS], loaded_count = 0u;
+    uint32_t total = cbs->on_collect_effect_targets(user, kind, target, loaded_ids,
+        DIV_STORY_MAX_LOADED_EFFECT_TARGETS, &loaded_count, buf, DIV_STORY_MAX_PENDING_EFFECTS);
+    if (loaded_count > DIV_STORY_MAX_LOADED_EFFECT_TARGETS || total > DIV_STORY_MAX_PENDING_EFFECTS) {
+        free(buf); return false;
+    }
+    active_effect_key_t *plan_keys = total > 0u ? malloc((size_t)total * sizeof *plan_keys) : NULL;
+    if (total > 0u && !plan_keys) { free(buf); return false; }
+    uint32_t plan_key_count = 0u, unique_need = 0u;
+    uint32_t unbacked = active_plans_unbacked_count(rt);
+    if (rt->pending_effect_count > DIV_STORY_MAX_PENDING_EFFECTS ||
+        unbacked > DIV_STORY_MAX_PENDING_EFFECTS - rt->pending_effect_count) {
+        free(plan_keys); free(buf); return false;
+    }
+    uint32_t used = rt->pending_effect_count + unbacked;
+    for (uint32_t i = 0u; i < total; ++i) {
+        if (!effect_target_valid(rt, &buf[i])) continue;
+        bool duplicate = false;
+        for (uint32_t j = 0u; j < plan_key_count; ++j)
+            if (plan_keys[j].map_id == buf[i].map_id && plan_keys[j].wid == buf[i].world_instance_id) { duplicate = true; break; }
+        if (duplicate) continue;
+        plan_keys[plan_key_count++] = (active_effect_key_t){kind, buf[i].map_id, buf[i].world_instance_id, 1u};
+        if (!pending_effect_exists(rt, buf[i].map_id, kind, buf[i].world_instance_id) &&
+            !active_plans_contain_key(rt, buf[i].map_id, kind, buf[i].world_instance_id)) {
+            if (unique_need >= DIV_STORY_MAX_PENDING_EFFECTS - used) { free(plan_keys); free(buf); return false; }
+            ++unique_need;
+        }
+    }
+    if (plan_key_count > 0u && !div_story_runtime_reserve_pending_effects(rt, unique_need)) {
+        fprintf(stderr, "story effect queue full or OOM: kind=%u target=%s\n", (unsigned)kind, target);
+        free(plan_keys); free(buf); return false;
+    }
+    active_effect_plan_t active_plan = {plan_keys, plan_key_count, rt->active_effect_plans};
+    if (plan_key_count > 0u) rt->active_effect_plans = &active_plan;
+    if (loaded_count > 0u) cbs->on_apply_loaded_effect(user, kind, loaded_ids, loaded_count, value);
+    bool pushed_ok = true;
+    for (uint32_t k = 0u; k < plan_key_count; ++k) {
+        active_effect_key_t *pk = &plan_keys[k];
+        if (!div_story_runtime_push_pending_effect(rt, pk->map_id, pk->kind, pk->wid, value)) {
+            fprintf(stderr, "story effect: failed to enqueue kind=%u map=%u wid=%llu\n",
+                    (unsigned)kind, (unsigned)pk->map_id, (unsigned long long)pk->wid);
+            pushed_ok = false;
+        }
+        pk->pending_uses = 0u;
+    }
+    if (plan_key_count > 0u) rt->active_effect_plans = active_plan.next;
+    free(plan_keys); free(buf);
+    return pushed_ok;
+
+}
+
 uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div_story_callbacks_t *cbs, void *user)
 {
     if (!rt || !rt->has_story_db) return 0u;
+    bool paired_effects = (cbs && cbs->on_collect_effect_targets && cbs->on_apply_loaded_effect);
     uint32_t dispatched = 0u;
     /* Register parsed goals into Ada Osiris VM (up to arena capacity). */
     for (uint32_t g = 0; g < rt->story_db.goal_count && g < DIV_OSIRIS_MAX_GOALS; ++g) {
@@ -1546,10 +1685,18 @@ uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div
         const div_osiris_call_t *c = &rt->story_db.calls[i];
         if (c->is_marker || c->is_exit) continue;
         if (strcmp(c->name, "SetHitpoints") == 0 && c->argc >= 2u && c->args[0].str_val[0]) {
-            if (cbs && cbs->on_set_hp) cbs->on_set_hp(user, c->args[0].str_val, c->args[1].int_val);
+            if (paired_effects) {
+                if (!story_dispatch_effect(rt, cbs, user, DIV_STORY_EFFECT_SET_HP, c->args[0].str_val, c->args[1].int_val)) continue;
+            } else if (cbs && cbs->on_set_hp) {
+                cbs->on_set_hp(user, c->args[0].str_val, c->args[1].int_val);
+            }
             ++dispatched;
         } else if (strcmp(c->name, "Resurrect") == 0 && c->argc >= 1u && c->args[0].str_val[0]) {
-            if (cbs && cbs->on_resurrect) cbs->on_resurrect(user, c->args[0].str_val);
+            if (paired_effects) {
+                if (!story_dispatch_effect(rt, cbs, user, DIV_STORY_EFFECT_RESURRECT, c->args[0].str_val, 0)) continue;
+            } else if (cbs && cbs->on_resurrect) {
+                cbs->on_resurrect(user, c->args[0].str_val);
+            }
             ++dispatched;
         } else if (strcmp(c->name, "SetQuestStatus") == 0 && c->argc >= 2u && c->args[0].str_val[0]) {
             if (cbs && cbs->on_quest_update) cbs->on_quest_update(user, c->args[0].str_val, c->args[1].int_val);
@@ -1569,12 +1716,19 @@ uint32_t div_story_runtime_execute_init_goals(div_story_runtime_t *rt, const div
                                              strcmp(c->name, "SetAndStartDialog") == 0)) continue;
             ++dispatched;
         } else if (strcmp(c->name, "SetAlignmentRelation") == 0 && c->argc >= 3u && c->args[2].int_val < 0) {
-            if (cbs && cbs->on_set_enemy) cbs->on_set_enemy(user, c->args[0].str_val, c->args[1].str_val);
+            if (paired_effects) {
+                if (!story_dispatch_effect(rt, cbs, user, DIV_STORY_EFFECT_SET_ENEMY, c->args[0].str_val, 0)) continue;
+            } else if (cbs && cbs->on_set_enemy) {
+                cbs->on_set_enemy(user, c->args[0].str_val, c->args[1].str_val);
+            }
             ++dispatched;
         } else if (strcmp(c->name, "Trader") == 0 || strcmp(c->name, "IsTrader") == 0) {
             const div_osiris_trade_bind_t *tr = div_story_runtime_find_trader(rt, c->args[0].str_val);
-            if (tr && cbs && cbs->on_set_trader)
+            if (tr && paired_effects) {
+                if (!story_dispatch_effect(rt, cbs, user, DIV_STORY_EFFECT_SET_TRADER, tr->npc_name, 0)) continue;
+            } else if (tr && cbs && cbs->on_set_trader) {
                 cbs->on_set_trader(user, tr->npc_name, tr->table_name, tr->buy_pct, tr->sell_pct, tr->gold);
+            }
             ++dispatched;
         }
     }
@@ -1611,13 +1765,53 @@ static bool action_is_start_dialog(const div_story_runtime_t *rt, const div_osi_
             ci_eq(nm, "StartDialogForNpc")) && story_loaded_dialog_exists(rt, act->arg1);
 }
 
+typedef struct {
+    uint8_t kind;
+    uint32_t step_idx, loaded_off, loaded_count, unloaded_off, unloaded_count;
+} planned_effect_step_t;
+typedef struct { uint32_t key_idx; } planned_unloaded_t;
+typedef struct {
+    const planned_effect_step_t *steps;
+    uint32_t step_count, cursor;
+    const uint32_t *loaded_ids;
+    const planned_unloaded_t *unloaded;
+    active_effect_key_t *keys;
+    uint32_t key_count;
+    bool failed;
+} planned_effect_exec_t;
+
+static void apply_planned_effect_step(div_story_runtime_t *rt, const div_story_callbacks_t *cbs,
+                                      void *user, uint32_t step_idx, planned_effect_exec_t *plan)
+{
+    if (!plan || plan->cursor >= plan->step_count || plan->steps[plan->cursor].step_idx != step_idx) return;
+    const planned_effect_step_t *st = &plan->steps[plan->cursor++];
+    if (st->loaded_count > 0u)
+        cbs->on_apply_loaded_effect(user, st->kind, &plan->loaded_ids[st->loaded_off], st->loaded_count, 0);
+    for (uint32_t k = 0u; k < st->unloaded_count; ++k) {
+        active_effect_key_t *ak = &plan->keys[plan->unloaded[st->unloaded_off + k].key_idx];
+        if (!div_story_runtime_push_pending_effect(rt, ak->map_id, ak->kind, ak->wid, 0)) {
+            fprintf(stderr, "osiris rete: failed to enqueue planned effect kind=%u map=%u wid=%llu\n",
+                    (unsigned)ak->kind, (unsigned)ak->map_id, (unsigned long long)ak->wid);
+            plan->failed = true;
+        }
+        if (ak->pending_uses > 0u) --ak->pending_uses;
+    }
+}
+
 static bool dispatch_rete_action_impl(div_story_runtime_t *rt, const div_osi_rt_action_t *act,
-                                      const div_story_callbacks_t *cbs, void *user)
+                                      const div_story_callbacks_t *cbs, void *user, uint32_t step_idx, planned_effect_exec_t *plan)
 {
     if (!act || !act->action_name[0]) return true;
     const char *nm = act->action_name;
     if (ci_eq(nm, "Open")) {
-        if (act->arg0[0] && cbs && cbs->on_open_door) cbs->on_open_door(user, act->arg0);
+        if (act->arg0[0] && cbs) {
+            if (plan) {
+                apply_planned_effect_step(rt, cbs, user, step_idx, plan);
+                if (plan->failed) return false;
+            } else if (cbs->on_collect_effect_targets && cbs->on_apply_loaded_effect) {
+                if (!story_dispatch_effect(rt, cbs, user, DIV_STORY_EFFECT_OPEN_DOOR, act->arg0, 0)) return false;
+            } else if (cbs->on_open_door) cbs->on_open_door(user, act->arg0);
+        }
     } else if (ci_eq(nm, "GlobalFlagSet") || ci_eq(nm, "SetFlag") ||
                ci_eq(nm, "SetDialogEvent") || ci_eq(nm, "SetAndRememberDialogEvent")) {
         bool dialog_event = ci_eq(nm, "SetDialogEvent") || ci_eq(nm, "SetAndRememberDialogEvent");
@@ -1669,7 +1863,14 @@ static bool dispatch_rete_action_impl(div_story_runtime_t *rt, const div_osi_rt_
             }
         }
     } else if (ci_eq(nm, "Resurrect")) {
-        if (act->arg0[0] && cbs && cbs->on_resurrect) cbs->on_resurrect(user, act->arg0);
+        if (act->arg0[0] && cbs) {
+            if (plan) {
+                apply_planned_effect_step(rt, cbs, user, step_idx, plan);
+                if (plan->failed) return false;
+            } else if (cbs->on_collect_effect_targets && cbs->on_apply_loaded_effect) {
+                if (!story_dispatch_effect(rt, cbs, user, DIV_STORY_EFFECT_RESURRECT, act->arg0, 0)) return false;
+            } else if (cbs->on_resurrect) cbs->on_resurrect(user, act->arg0);
+        }
     }
     if (cbs && cbs->on_rete_action) cbs->on_rete_action(user, nm);
     return true;
@@ -1678,7 +1879,7 @@ static bool dispatch_rete_action_impl(div_story_runtime_t *rt, const div_osi_rt_
 void div_story_runtime_dispatch_rete_action(div_story_runtime_t *rt, const div_osi_rt_action_t *act,
                                             const div_story_callbacks_t *cbs, void *user)
 {
-    (void)dispatch_rete_action_impl(rt, act, cbs, user);
+    (void)dispatch_rete_action_impl(rt, act, cbs, user, 0u, NULL);
 }
 
 typedef struct {
@@ -1738,12 +1939,22 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
     }
     uint32_t fired = 0u;
     (void)div_ada_osiris_assert_fact(2000u + (uint32_t)ev, (uint32_t)arg0, (uint32_t)arg1);
+    bool paired_effects = (cbs && cbs->on_collect_effect_targets && cbs->on_apply_loaded_effect);
     if (run_rete) {
         rete_action_vec_t vec = {0};
         uint32_t rete_fired = div_osiris_rt_fire_event_cb(&rt->osiris_rt, &rt->story_db, ev_name, subject, arg0,
                                                          collect_rete_action_cb, &vec);
         bool ok = (rete_fired != DIV_OSI_RT_FIRE_OOM && !vec.oom);
-        uint32_t start_action_count = 0u;
+        planned_effect_step_t *planned_steps = NULL;
+        uint32_t planned_step_count = 0u, planned_step_cap = 0u;
+        uint32_t *planned_loaded = NULL;
+        uint32_t planned_loaded_count = 0u, planned_loaded_cap = 0u;
+        planned_unloaded_t *planned_unloaded = NULL;
+        uint32_t planned_unloaded_count = 0u, planned_unloaded_cap = 0u;
+        div_story_effect_target_t *tmp_unloaded = NULL;
+        uint32_t unique_need = 0u, start_action_count = 0u;
+        active_effect_key_t *plan_keys = NULL;
+        uint32_t plan_key_count = 0u, plan_key_cap = 0u;
         if (ok) {
             for (uint32_t i = 0u; i < vec.count; ++i) {
                 const div_osi_rt_action_t *act = &vec.items[i];
@@ -1763,6 +1974,84 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
                 }
             }
         }
+        if (ok && paired_effects) {
+            uint32_t unbacked = active_plans_unbacked_count(rt);
+            if (rt->pending_effect_count > DIV_STORY_MAX_PENDING_EFFECTS ||
+                unbacked > DIV_STORY_MAX_PENDING_EFFECTS - rt->pending_effect_count) ok = false;
+            uint32_t used_base = ok ? rt->pending_effect_count + unbacked : 0u;
+            for (uint32_t i = 0u; i <= vec.count && ok; ++i) {
+                const char *target = NULL;
+                uint8_t kind = 0u;
+                if (i < vec.count) {
+                    const div_osi_rt_action_t *act = &vec.items[i];
+                    if (act->arg0[0] && ci_eq(act->action_name, "Open")) {
+                        kind = DIV_STORY_EFFECT_OPEN_DOOR; target = act->arg0;
+                    } else if (act->arg0[0] && ci_eq(act->action_name, "Resurrect")) {
+                        kind = DIV_STORY_EFFECT_RESURRECT; target = act->arg0;
+                    }
+                } else if (ev == DIV_OSI_EV_OBJECT_USED && subject && subject[0] && !cbs->on_open_loaded_door) {
+                    kind = DIV_STORY_EFFECT_OPEN_DOOR; target = subject;
+                }
+                if (!target) continue;
+                if (!tmp_unloaded) tmp_unloaded = malloc((size_t)DIV_STORY_MAX_PENDING_EFFECTS * sizeof *tmp_unloaded);
+                if (!tmp_unloaded) { ok = false; break; }
+                uint32_t tmp_loaded[DIV_STORY_MAX_LOADED_EFFECT_TARGETS], loaded_n = 0u;
+                uint32_t total = cbs->on_collect_effect_targets(user, kind, target, tmp_loaded,
+                    DIV_STORY_MAX_LOADED_EFFECT_TARGETS, &loaded_n, tmp_unloaded, DIV_STORY_MAX_PENDING_EFFECTS);
+                if (loaded_n > DIV_STORY_MAX_LOADED_EFFECT_TARGETS || total > DIV_STORY_MAX_PENDING_EFFECTS) { ok = false; break; }
+                planned_effect_step_t st = {kind, i, planned_loaded_count, loaded_n, planned_unloaded_count, 0u};
+                void *storage_planned_loaded = planned_loaded;
+                if (loaded_n > UINT32_MAX - planned_loaded_count ||
+                    !grow_array(&storage_planned_loaded, &planned_loaded_cap, planned_loaded_count + loaded_n, sizeof *planned_loaded)) { ok = false; break; }
+                planned_loaded = storage_planned_loaded;
+                if (loaded_n > 0u) memcpy(planned_loaded + st.loaded_off, tmp_loaded, (size_t)loaded_n * sizeof *tmp_loaded);
+                planned_loaded_count += loaded_n;
+                for (uint32_t k = 0u; k < total; ++k) {
+                    div_story_effect_target_t *t = &tmp_unloaded[k];
+                    if (!effect_target_valid(rt, t)) continue;
+                    bool duplicate = false;
+                    for (uint32_t j = st.unloaded_off; j < planned_unloaded_count; ++j) {
+                        const active_effect_key_t *pk = &plan_keys[planned_unloaded[j].key_idx];
+                        if (pk->map_id == t->map_id && pk->wid == t->world_instance_id) { duplicate = true; break; }
+                    }
+                    if (duplicate) continue;
+                    uint32_t idx = 0u;
+                    while (idx < plan_key_count && !(plan_keys[idx].kind == kind &&
+                           plan_keys[idx].map_id == t->map_id && plan_keys[idx].wid == t->world_instance_id)) ++idx;
+                    if (idx < plan_key_count) {
+                        if (plan_keys[idx].pending_uses == UINT32_MAX) { ok = false; break; }
+                        ++plan_keys[idx].pending_uses;
+                    } else {
+                        bool backed = pending_effect_exists(rt, t->map_id, kind, t->world_instance_id) ||
+                            active_plans_contain_key(rt, t->map_id, kind, t->world_instance_id);
+                        if (!backed) {
+                            if (unique_need >= DIV_STORY_MAX_PENDING_EFFECTS - used_base) { ok = false; break; }
+                            ++unique_need;
+                        }
+                        void *storage_plan_keys = plan_keys;
+                        if (plan_key_count == UINT32_MAX ||
+                            !grow_array(&storage_plan_keys, &plan_key_cap, plan_key_count + 1u, sizeof *plan_keys)) { ok = false; break; }
+                        plan_keys = storage_plan_keys;
+                        idx = plan_key_count++;
+                        plan_keys[idx] = (active_effect_key_t){kind, t->map_id, t->world_instance_id, 1u};
+                    }
+                    void *storage_planned_unloaded = planned_unloaded;
+                    if (planned_unloaded_count == UINT32_MAX ||
+                        !grow_array(&storage_planned_unloaded, &planned_unloaded_cap, planned_unloaded_count + 1u, sizeof *planned_unloaded)) { ok = false; break; }
+                    planned_unloaded = storage_planned_unloaded;
+                    planned_unloaded[planned_unloaded_count++] = (planned_unloaded_t){idx};
+                    ++st.unloaded_count;
+
+                }
+                if (!ok) break;
+                void *storage_planned_steps = planned_steps;
+                if (planned_step_count == UINT32_MAX ||
+                    !grow_array(&storage_planned_steps, &planned_step_cap, planned_step_count + 1u, sizeof *planned_steps)) { ok = false; break; }
+                planned_steps = storage_planned_steps;
+                planned_steps[planned_step_count++] = st;
+            }
+        }
+        free(tmp_unloaded);
         if (ok && start_action_count > 0u) {
             uint32_t room = rt->pending_dialog_count < DIV_STORY_MAX_PENDING_DIALOGS
                 ? DIV_STORY_MAX_PENDING_DIALOGS - rt->pending_dialog_count : 0u;
@@ -1770,7 +2059,9 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
             if (grow > 0u && !div_story_runtime_reserve_pending_dialogs(rt, grow))
                 ok = false;
         }
+        if (ok && plan_key_count > 0u && !div_story_runtime_reserve_pending_effects(rt, unique_need)) ok = false;
         if (!ok) {
+            free(plan_keys); free(planned_steps); free(planned_loaded); free(planned_unloaded);
             rt->osiris_rt = *prev_osiris;
             (void)div_ada_restore_snapshot(ada_snap, ada_snap_len);
             free(vec.items);
@@ -1779,35 +2070,44 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
             fprintf(stderr, "osiris rete: out of memory firing event %s\n", ev_name);
             return DIV_OSI_RT_FIRE_OOM;
         }
+        free(prev_osiris); prev_osiris = NULL;
+        free(ada_snap); ada_snap = NULL;
+        active_effect_plan_t active_plan = {plan_keys, plan_key_count, rt->active_effect_plans};
+        if (plan_key_count > 0u) rt->active_effect_plans = &active_plan;
+        planned_effect_exec_t plan = {planned_steps, planned_step_count, 0u, planned_loaded, planned_unloaded, plan_keys, plan_key_count, false};
         for (uint32_t i = 0u; i < vec.count; ++i)
-            (void)dispatch_rete_action_impl(rt, &vec.items[i], cbs, user);
+            (void)dispatch_rete_action_impl(rt, &vec.items[i], cbs, user, i, paired_effects ? &plan : NULL);
         fired += rete_fired;
-        free(vec.items);
+        if (subject && subject[0]) {
+            if (ev == DIV_OSI_EV_DIALOG_STARTED || ev == DIV_OSI_EV_DIALOG_ENDED) {
+                for (uint32_t i = 0; i < rt->story_db.quest_event_count; ++i) {
+                    const div_osiris_quest_event_bind_t *q = &rt->story_db.quest_events[i];
+                    if (ci_eq(q->dialog_name, subject) || ci_eq(q->event_name, subject)) {
+                        if (cbs && cbs->on_quest_update) cbs->on_quest_update(user, q->quest_name, q->status);
+                        ++fired;
+                    }
+                }
+            } else if (ev == DIV_OSI_EV_GLOBAL_FLAG_SET) {
+                if (cbs && cbs->on_set_flag) cbs->on_set_flag(user, subject, arg0);
+                ++fired;
+            } else if (ev == DIV_OSI_EV_TELEPORT) {
+                if (cbs && cbs->on_teleport) cbs->on_teleport(user, subject);
+                ++fired;
+            } else if (ev == DIV_OSI_EV_OBJECT_USED) {
+                if (cbs && cbs->on_open_loaded_door) cbs->on_open_loaded_door(user, subject);
+                else if (paired_effects) apply_planned_effect_step(rt, cbs, user, vec.count, &plan);
+                else if (cbs && cbs->on_open_door) cbs->on_open_door(user, subject);
+                ++fired;
+            } else if (ev == DIV_OSI_EV_CHAR_DIED && cbs && (paired_effects || cbs->on_set_enemy)) {
+                ++fired;
+            }
+        }
+        if (plan_key_count > 0u) rt->active_effect_plans = active_plan.next;
+        free(plan_keys); free(planned_steps); free(planned_loaded); free(planned_unloaded); free(vec.items);
+        if (plan.failed) return DIV_OSI_RT_FIRE_OOM;
     }
     free(prev_osiris);
     free(ada_snap);
-    if (rt->has_story_db && subject && subject[0]) {
-        if (ev == DIV_OSI_EV_DIALOG_STARTED || ev == DIV_OSI_EV_DIALOG_ENDED) {
-            for (uint32_t i = 0; i < rt->story_db.quest_event_count; ++i) {
-                const div_osiris_quest_event_bind_t *q = &rt->story_db.quest_events[i];
-                if (ci_eq(q->dialog_name, subject) || ci_eq(q->event_name, subject)) {
-                    if (cbs && cbs->on_quest_update) cbs->on_quest_update(user, q->quest_name, q->status);
-                    ++fired;
-                }
-            }
-        } else if (ev == DIV_OSI_EV_GLOBAL_FLAG_SET) {
-            if (cbs && cbs->on_set_flag) cbs->on_set_flag(user, subject, arg0);
-            ++fired;
-        } else if (ev == DIV_OSI_EV_TELEPORT) {
-            if (cbs && cbs->on_teleport) cbs->on_teleport(user, subject);
-            ++fired;
-        } else if (ev == DIV_OSI_EV_OBJECT_USED) {
-            if (cbs && cbs->on_open_door) cbs->on_open_door(user, subject);
-            ++fired;
-        } else if (ev == DIV_OSI_EV_CHAR_DIED && cbs && cbs->on_set_enemy) {
-            ++fired;
-        }
-    }
     step(rt);
     rt->events_dispatched += fired + 1u;
     return fired;
@@ -1942,7 +2242,67 @@ void div_story_runtime_free(div_story_runtime_t *rt)
         div_dd1_dialog_txt_free(&rt->dd1_txt); div_dd1_dialogs_div_free(&rt->dd1_div);
         for (uint32_t i = 0; i < rt->all_bd_dialog_count; ++i)
             free_bd_dialog(&rt->all_bd_dialogs[i]);
-        free(rt->all_quests); free(rt->all_bd_dialogs); free(rt->aliases); free(rt->pending_dialogs);
+        free(rt->all_quests); free(rt->all_bd_dialogs); free(rt->aliases); free(rt->pending_dialogs); free(rt->pending_effects);
         memset(rt, 0, sizeof(*rt));
     }
+}
+
+bool div_story_runtime_reserve_pending_effects(div_story_runtime_t *rt, uint32_t additional_count)
+{
+    if (!rt || rt->pending_effect_count > DIV_STORY_MAX_PENDING_EFFECTS) return false;
+    uint32_t unbacked = active_plans_unbacked_count(rt);
+    if (unbacked > DIV_STORY_MAX_PENDING_EFFECTS - rt->pending_effect_count) return false;
+    uint32_t used = rt->pending_effect_count + unbacked;
+    uint32_t room = DIV_STORY_MAX_PENDING_EFFECTS - used;
+    if (additional_count > room) return false;
+    uint32_t needed = used + additional_count;
+    if (needed > rt->pending_effect_cap) {
+        uint32_t next = rt->pending_effect_cap ? rt->pending_effect_cap : 8u;
+        while (next < needed) next = next <= DIV_STORY_MAX_PENDING_EFFECTS / 2u ? next * 2u : DIV_STORY_MAX_PENDING_EFFECTS;
+        size_t bytes = 0u;
+        if (!size_mul_ok(next, sizeof *rt->pending_effects, &bytes)) return false;
+        div_story_pending_effect_t *p = realloc(rt->pending_effects, bytes);
+        if (!p) return false;
+        rt->pending_effects = p; rt->pending_effect_cap = next;
+    }
+    return true;
+}
+
+void div_story_runtime_remove_pending_effect(div_story_runtime_t *rt, uint32_t map_id, uint8_t kind, uint64_t world_instance_id)
+{
+    if (!rt || !world_instance_id || map_id > DIV_STORY_EFFECT_ANY_MAP ||
+        (map_id == DIV_STORY_EFFECT_ANY_MAP && rt->is_bd) ||
+        kind < DIV_STORY_EFFECT_SET_HP || kind > DIV_STORY_EFFECT_RESURRECT) return;
+    for (uint32_t i = 0u; i < rt->pending_effect_count; ++i) {
+        if (rt->pending_effects[i].map_id == map_id && rt->pending_effects[i].kind == kind &&
+            rt->pending_effects[i].world_instance_id == world_instance_id) {
+            --rt->pending_effect_count;
+            memmove(&rt->pending_effects[i], &rt->pending_effects[i + 1u],
+                    (size_t)(rt->pending_effect_count - i) * sizeof *rt->pending_effects);
+            return;
+        }
+    }
+}
+
+bool div_story_runtime_push_pending_effect(div_story_runtime_t *rt, uint32_t map_id, uint8_t kind, uint64_t world_instance_id, int32_t value)
+{
+    if (!rt || map_id > DIV_STORY_EFFECT_ANY_MAP ||
+        (map_id == DIV_STORY_EFFECT_ANY_MAP && rt->is_bd) || !world_instance_id ||
+        kind < DIV_STORY_EFFECT_SET_HP || kind > DIV_STORY_EFFECT_RESURRECT ||
+        (kind == DIV_STORY_EFFECT_SET_HP && value <= 0)) return false;
+    div_story_pending_effect_t effect = {kind, map_id, world_instance_id, kind == DIV_STORY_EFFECT_SET_HP ? value : 0};
+    if (pending_effect_exists(rt, map_id, kind, world_instance_id)) div_story_runtime_remove_pending_effect(rt, map_id, kind, world_instance_id);
+    else if (active_plans_contain_key(rt, map_id, kind, world_instance_id)) {
+        if (rt->pending_effect_count >= DIV_STORY_MAX_PENDING_EFFECTS) return false;
+        if (rt->pending_effect_count >= rt->pending_effect_cap &&
+            (!div_story_runtime_reserve_pending_effects(rt, 0u) || rt->pending_effect_count >= rt->pending_effect_cap)) return false;
+    } else if (rt->pending_effect_count >= DIV_STORY_MAX_PENDING_EFFECTS ||
+               !div_story_runtime_reserve_pending_effects(rt, 1u)) return false;
+    rt->pending_effects[rt->pending_effect_count++] = effect;
+    return true;
+}
+
+void div_story_runtime_clear_pending_effects(div_story_runtime_t *rt)
+{
+    if (rt) rt->pending_effect_count = 0u;
 }

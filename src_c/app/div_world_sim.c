@@ -1292,7 +1292,7 @@ size_t div_world_sim_payload_size(uint32_t version)
     case 3u: return sizeof(save_payload_v3_t);
     case 4u: return sizeof(save_payload_v4_t);
     case 5u: return sizeof(save_payload_v5_t);
-    case 6u: case 7u: case 8u: case 9u: case 10u: case 11u: return sizeof(save_payload_t);
+    case 6u: case 7u: case 8u: case 9u: case 10u: case 11u: case 12u: return sizeof(save_payload_t);
     default: return 0u;
     }
 }
@@ -1313,6 +1313,9 @@ size_t div_world_sim_payload_size(uint32_t version)
 #define DIV_SIM_AUTOMAP_BITS_BYTES (DIV_SIM_AUTOMAP_SHROUD_BYTES / 8u)
 #define DIV_SIM_MAX_V11_EXTRA_BYTES \
     (DIV_SIM_MAX_V9_EXTRA_BYTES + 8u + 1u + (uint64_t)DIV_SIM_AUTOMAP_BITS_BYTES + 4u + (uint64_t)DIV_SIM_SCENE_SHROUD_BYTES)
+#define DIV_SIM_PENDING_EFF_MAGIC "DVPE1\0\0\0"
+#define DIV_SIM_PENDING_EFF_REC_BYTES (1u + 4u + 8u + 4u)
+#define DIV_SIM_MAX_V12_EXTRA_BYTES (DIV_SIM_MAX_V11_EXTRA_BYTES + 8u + 4u + (uint64_t)DIV_STORY_MAX_PENDING_EFFECTS * DIV_SIM_PENDING_EFF_REC_BYTES)
 #define DIV_SIM_DD1_FLAGS_BYTES (32u * 8u)
 static void put32(uint8_t *p,uint32_t n){p[0]=(uint8_t)n;p[1]=(uint8_t)(n>>8);p[2]=(uint8_t)(n>>16);p[3]=(uint8_t)(n>>24);}
 static uint32_t get32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -1330,6 +1333,42 @@ static bool ascii_ci_eq(const char *p, const char *q)
     }
     return *p == *q;
 }
+
+static int32_t wire_i32(uint32_t v)
+{
+    return v <= INT32_MAX ? (int32_t)v : (int32_t)((int64_t)v - INT64_C(4294967296));
+}
+
+static div_status_t validate_pending_effects(const div_story_pending_effect_t *items, uint32_t count, bool is_bd)
+{
+    uint32_t *slots = calloc(8192u, sizeof *slots);
+    if (!slots) return DIV_ERR_INTERNAL;
+    div_status_t result = DIV_OK;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const div_story_pending_effect_t *e = &items[i];
+        if (e->map_id > DIV_STORY_EFFECT_ANY_MAP ||
+            (e->map_id == DIV_STORY_EFFECT_ANY_MAP && is_bd) ||
+            e->kind < DIV_STORY_EFFECT_SET_HP || e->kind > DIV_STORY_EFFECT_RESURRECT ||
+            (e->kind == DIV_STORY_EFFECT_SET_HP ? e->value <= 0 : e->value != 0) ||
+            e->world_instance_id == 0u) { result = DIV_ERR_INVALID; break; }
+        uint32_t h = 2166136261u ^ e->kind;
+        h = (h ^ e->map_id) * 16777619u;
+        h = (h ^ (uint32_t)e->world_instance_id) * 16777619u;
+        h = (h ^ (uint32_t)(e->world_instance_id >> 32)) * 16777619u;
+        uint32_t pos = h & 8191u;
+        while (slots[pos]) {
+            const div_story_pending_effect_t *other = &items[slots[pos] - 1u];
+            if (other->map_id == e->map_id && other->kind == e->kind && other->world_instance_id == e->world_instance_id) { result = DIV_ERR_INVALID; break; }
+            pos = (pos + 1u) & 8191u;
+        }
+        if (result != DIV_OK) break;
+        slots[pos] = i + 1u;
+    }
+    free(slots);
+    return result;
+}
+
+
 
 static bool pending_dialog_dup(const div_story_pending_dialog_t *a, const div_story_pending_dialog_t *b)
 {
@@ -1467,10 +1506,16 @@ div_status_t div_world_sim_save_file_ex(const div_world_sim_t *s, const div_stor
         for (size_t i = 0u; i < automap_len; ++i) if (automap_shroud[i] > 1u) return DIV_ERR_INVALID;
     }
     bool has_shroud_block = automap_shroud != NULL || scene_shroud != NULL;
+    bool has_eff_block = story && story->pending_effect_count > 0u;
+    bool write_shroud_block = has_shroud_block || has_eff_block;
     if (has_shroud_block && !story) return DIV_ERR_INVALID;
     if ((thumb_rgb && thumb_len != DIV_SIM_THUMB_BYTES) || (!thumb_rgb && thumb_len != 0u)) return DIV_ERR_INVALID;
     if (!s || !path || (story && story->quest_count > DIV_STORY_MAX_QUESTS)) return DIV_ERR_INVALID;
     if (story) {
+        if (story->pending_effect_count > DIV_STORY_MAX_PENDING_EFFECTS ||
+            (story->pending_effect_count && !story->pending_effects)) return DIV_ERR_INVALID;
+        div_status_t eff_st = validate_pending_effects(story->pending_effects, story->pending_effect_count, s->is_bd);
+        if (eff_st != DIV_OK) return eff_st;
         if (story->alias_count > DIV_STORY_MAX_ALIASES || (story->alias_count && !story->aliases)) return DIV_ERR_INVALID;
         for (uint32_t i = 0u; i < story->alias_count; ++i) {
             const div_story_alias_t *a = &story->aliases[i];
@@ -1542,11 +1587,12 @@ div_status_t div_world_sim_save_file_ex(const div_world_sim_t *s, const div_stor
     uint64_t alias_extra = story ? 8u + 4u + (uint64_t)story->alias_count * DIV_SIM_ALIAS_REC_BYTES : 0u;
     uint64_t pending_extra = story ? 8u + 4u + (uint64_t)story->pending_dialog_count * DIV_SIM_PENDING_DLG_REC_BYTES : 0u;
     uint64_t extra_size = 4u + (uint64_t)len + 24u + cleared_total * 8u;
-    uint64_t shroud_extra = has_shroud_block ? 8u + 1u + (automap_shroud ? (uint64_t)DIV_SIM_AUTOMAP_BITS_BYTES : 0u) + 4u + (uint64_t)scene_shroud_len : 0u;
-    const uint64_t extra_parts[] = {thumb_extra, osi_extra, alias_extra, pending_extra, shroud_extra};
+    uint64_t shroud_extra = write_shroud_block ? 8u + 1u + (automap_shroud ? (uint64_t)DIV_SIM_AUTOMAP_BITS_BYTES : 0u) + 4u + (uint64_t)scene_shroud_len : 0u;
+    uint64_t eff_extra = has_eff_block ? 12u + (uint64_t)story->pending_effect_count * DIV_SIM_PENDING_EFF_REC_BYTES : 0u;
+    const uint64_t extra_parts[] = {thumb_extra, osi_extra, alias_extra, pending_extra, shroud_extra, eff_extra};
     for (size_t i = 0u; i < sizeof(extra_parts) / sizeof(extra_parts[0]); ++i) {
-        if (extra_size > DIV_SIM_MAX_V11_EXTRA_BYTES ||
-            extra_parts[i] > DIV_SIM_MAX_V11_EXTRA_BYTES - extra_size) { free(ada); return DIV_ERR_BOUNDS; }
+        if (extra_size > DIV_SIM_MAX_V12_EXTRA_BYTES ||
+            extra_parts[i] > DIV_SIM_MAX_V12_EXTRA_BYTES - extra_size) { free(ada); return DIV_ERR_BOUNDS; }
         extra_size += extra_parts[i];
     }
     if (extra_size > UINT32_MAX || extra_size > SIZE_MAX) { free(ada); return DIV_ERR_BOUNDS; }
@@ -1601,7 +1647,7 @@ div_status_t div_world_sim_save_file_ex(const div_world_sim_t *s, const div_stor
             memcpy(extra + offset, d->dialog_name, strlen(d->dialog_name)); offset += 64u;
         }
     }
-    if (has_shroud_block) {
+    if (write_shroud_block) {
         memcpy(extra + offset, DIV_SIM_SHROUD_MAGIC, 8u); offset += 8u;
         extra[offset++] = automap_shroud ? 1u : 0u;
         if (automap_shroud) {
@@ -1614,9 +1660,19 @@ div_status_t div_world_sim_save_file_ex(const div_world_sim_t *s, const div_stor
         put32(extra + offset, (uint32_t)scene_shroud_len); offset += 4u;
         if (scene_shroud) { memcpy(extra + offset, scene_shroud, scene_shroud_len); offset += scene_shroud_len; }
     }
+    if (has_eff_block) {
+        memcpy(extra + offset, DIV_SIM_PENDING_EFF_MAGIC, 8u); offset += 8u;
+        put32(extra + offset, story->pending_effect_count); offset += 4u;
+        for (uint32_t i = 0u; i < story->pending_effect_count; ++i) {
+            const div_story_pending_effect_t *e = &story->pending_effects[i];
+            extra[offset++] = e->kind; put32(extra + offset, e->map_id); offset += 4u;
+            put64(extra + offset, e->world_instance_id); offset += 8u;
+            put32(extra + offset, (uint32_t)e->value); offset += 4u;
+        }
+    }
     uint8_t header[52] = {0};
     memcpy(header, "DIVS1\0\0\0", 8);
-    put32(header + 8, story ? (has_shroud_block ? 11u : 10u) : (thumb_rgb ? 7u : 6u));
+    put32(header + 8, story ? (has_eff_block ? 12u : (has_shroud_block ? 11u : 10u)) : (thumb_rgb ? 7u : 6u));
     put32(header + 12, (uint32_t)sizeof p);
     put32(header + 16, (uint32_t)extra_len);
     div_sha256_ctx_t ctx;
@@ -1739,6 +1795,8 @@ static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *
     div_osiris_runtime_t *new_osi = NULL;
     div_story_alias_t *new_aliases = NULL;
     uint32_t new_alias_count = 0u;
+    div_story_pending_effect_t *new_effects = NULL;
+    uint32_t new_effect_count = 0u;
     div_story_pending_dialog_t *new_pending = NULL;
     uint32_t new_pending_count = 0u;
     uint32_t new_pending_cap = 0u;
@@ -1758,7 +1816,7 @@ static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *
     div_status_t status = DIV_ERR_INVALID;
     if (fread(h, 1, sizeof h, f) != sizeof h || memcmp(h, "DIVS1\0\0\0", 8)) goto done;
     uint32_t version = get32(h + 8);
-    if (version < 1u || version > 11u || get32(h + 12) != div_world_sim_payload_size(version) ||
+    if (version < 1u || version > 12u || get32(h + 12) != div_world_sim_payload_size(version) ||
         (version == 1u && get32(h + 16) > ADA_MAX) ||
         (version >= 2u && version <= 6u && (get32(h + 16) < 28u ||
          get32(h + 16) > ADA_MAX + 28u + 1048576u * 8u)) ||
@@ -1769,7 +1827,9 @@ static div_status_t load_save_internal(div_world_sim_t *s, div_story_runtime_t *
         ((version == 9u || version == 10u) && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + 8u + 4u + 8u + 4u ||
          (uint64_t)get32(h + 16) > DIV_SIM_MAX_V9_EXTRA_BYTES)) ||
         (version == 11u && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + 8u + 4u + 8u + 4u + 8u + 1u + 4u ||
-         (uint64_t)get32(h + 16) > DIV_SIM_MAX_V11_EXTRA_BYTES))) goto done;
+         (uint64_t)get32(h + 16) > DIV_SIM_MAX_V11_EXTRA_BYTES)) ||
+        (version == 12u && (get32(h + 16) < 28u + 1u + 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u + 8u + 4u + 8u + 4u + 8u + 1u + 4u + 12u ||
+         (uint64_t)get32(h + 16) > DIV_SIM_MAX_V12_EXTRA_BYTES))) goto done;
     uint32_t extra_len = get32(h + 16);
     uint64_t body_len = (uint64_t)get32(h + 12) + (uint64_t)extra_len;
     if (file_size < 52u || body_len != file_size - 52u) goto done;
@@ -2028,7 +2088,7 @@ if (version >= 3u && version <= 5u) {
     for (uint32_t i = 0; i < p.sim.item_count && i < DIV_SIM_MAX_ITEMS; ++i)
         if (p.sim.items[i].charm_bonus > 20u) p.sim.items[i].charm_bonus = 20u;
 }
-if (version >= 6u && version <= 11u) {
+if (version >= 6u && version <= 12u) {
     if (!valid_v6_inventory(&p.sim)) goto done;
 }
     if (!isfinite(p.sim.day_phase) || p.sim.day_phase < 0.0f || p.sim.day_phase > 1.0f ||
@@ -2077,7 +2137,7 @@ if (version >= 6u && version <= 11u) {
         if ((version <= 6u && extra_len != base_extra) ||
             (version == 7u && (extra_len != base_extra + 8u + DIV_SIM_THUMB_BYTES ||
              memcmp(extra + base_extra, DIV_SIM_THUMB_MAGIC, 8u) != 0))) goto done;
-        if (version >= 8u && version <= 11u) {
+        if (version >= 8u && version <= 12u) {
             if (!story_ro || base_extra + 1u > extra_len) goto done;
             uint8_t ht = extra[base_extra];
             if (ht > 1u) goto done;
@@ -2134,7 +2194,7 @@ if (version >= 6u && version <= 11u) {
                 uint32_t pc = get32(extra + cur + 8u); cur += 12u;
                 if (pc > DIV_STORY_MAX_PENDING_DIALOGS ||
                     pc > (extra_len - cur) / DIV_SIM_PENDING_DLG_REC_BYTES ||
-                    (version != 11u && extra_len - cur != (uint64_t)pc * DIV_SIM_PENDING_DLG_REC_BYTES)) goto done;
+                    (version < 11u && extra_len - cur != (uint64_t)pc * DIV_SIM_PENDING_DLG_REC_BYTES)) goto done;
                 if (pc) {
                     new_pending = calloc(pc, sizeof *new_pending);
                     if (!new_pending) { status = DIV_ERR_INTERNAL; goto done; }
@@ -2154,7 +2214,7 @@ if (version >= 6u && version <= 11u) {
                     memcpy(d->npc_name, npc_name, 512u);
                     memcpy(d->dialog_name, dialog_name, 64u);
                 }
-                if (version == 11u) {
+                if (version >= 11u) {
                     if (extra_len - cur < 8u + 1u + 4u || memcmp(extra + cur, DIV_SIM_SHROUD_MAGIC, 8u) != 0) goto done;
                     cur += 8u;
                     uint8_t has_am = extra[cur++];
@@ -2172,7 +2232,7 @@ if (version >= 6u && version <= 11u) {
                     }
                     if (extra_len - cur < 4u) goto done;
                     uint32_t slen = get32(extra + cur); cur += 4u;
-                    if ((slen != 0u && slen != DIV_SIM_SCENE_SHROUD_BYTES) || extra_len - cur != slen) goto done;
+                    if ((slen != 0u && slen != DIV_SIM_SCENE_SHROUD_BYTES) || extra_len - cur < slen || (version == 11u && extra_len - cur != slen)) goto done;
                     if (slen) {
                         if (extra[cur] != 1u) goto done;
                         if (!probe_only && out_shroud) {
@@ -2181,6 +2241,24 @@ if (version >= 6u && version <= 11u) {
                             memcpy(new_scene_shroud, extra + cur, slen);
                             new_scene_shroud_len = slen;
                         }
+                    }
+                    cur += slen;
+                    if (version == 12u) {
+                        if (extra_len - cur < 12u || memcmp(extra + cur, DIV_SIM_PENDING_EFF_MAGIC, 8u) != 0) goto done;
+                        uint32_t ec = get32(extra + cur + 8u); cur += 12u;
+                        if (!ec || ec > DIV_STORY_MAX_PENDING_EFFECTS ||
+                            extra_len - cur != (uint64_t)ec * DIV_SIM_PENDING_EFF_REC_BYTES) goto done;
+                        new_effects = calloc(ec, sizeof *new_effects);
+                        if (!new_effects) { status = DIV_ERR_INTERNAL; goto done; }
+                        new_effect_count = ec;
+                        for (uint32_t i = 0u; i < ec; ++i) {
+                            new_effects[i].kind = extra[cur++];
+                            new_effects[i].map_id = get32(extra + cur); cur += 4u;
+                            new_effects[i].world_instance_id = get64(extra + cur); cur += 8u;
+                            new_effects[i].value = wire_i32(get32(extra + cur)); cur += 4u;
+                        }
+                        div_status_t eff_st = validate_pending_effects(new_effects, ec, p.sim.is_bd);
+                        if (eff_st != DIV_OK) { status = eff_st; goto done; }
                     }
                 }
                 div_status_t pd_st = validate_pending_dialogs(new_pending, pc);
@@ -2291,6 +2369,13 @@ if (version >= 6u && version <= 11u) {
     *s = p.sim;
     for (uint32_t m=0; m<6u; ++m) { s->cleared_instances[m]=new_cleared[m]; s->cleared_instance_cap[m]=counts[m]; new_cleared[m]=NULL; }
     if (story_mut) {
+        if (version >= 12u) {
+            free(story_mut->pending_effects);
+            story_mut->pending_effects = new_effects;
+            story_mut->pending_effect_count = new_effect_count;
+            story_mut->pending_effect_cap = new_effect_count;
+            new_effects = NULL;
+        } else div_story_runtime_clear_pending_effects(story_mut);
         if (version >= 8u) {
             story_mut->osiris_rt = *new_osi;
             memcpy(story_mut->dd1_flags, new_dd1_flags, sizeof(story_mut->dd1_flags));
@@ -2350,6 +2435,7 @@ done:
     free(new_osi);
     free(new_aliases);
     free(new_pending);
+    free(new_effects);
     free(extra);
     fclose(f);
     return status;

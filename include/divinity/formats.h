@@ -269,6 +269,9 @@ div_status_t div_world_scene_open(div_world_scene_t *scene, const char *data_dir
                                    bool is_beyond_divinity, const char *save_dir);
 div_status_t div_world_scene_open_map(div_world_scene_t *scene, const char *data_dir,
                                       bool is_bd, uint32_t map_or_act, const char *save_dir);
+/* Load a bitset of DIV_OBJ_CLASS_DOOR instance IDs for map_or_act (caller frees *out_bits). */
+bool div_world_scene_load_door_bitset(const char *data_dir, bool is_bd, uint32_t map_or_act,
+                                      const char *save_dir, uint8_t **out_bits, uint32_t *out_count);
 void div_world_scene_close(div_world_scene_t *scene);
 uint32_t div_world_scene_current_map(const div_world_scene_t *scene);
 size_t div_world_scene_object_count(const div_world_scene_t *scene);
