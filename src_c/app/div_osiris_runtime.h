@@ -18,6 +18,7 @@ extern "C" {
 #define DIV_OSI_RT_MAX_DEF_DLGS 1024u
 #define DIV_OSI_RT_MAX_STEPS 4096u
 #define DIV_OSI_RT_MAX_ACTIONS 64u
+#define DIV_OSI_RT_MAX_ACTION_ARGS 32u
 #define DIV_OSI_RT_MAX_SERIAL_BYTES (2u * 1024u * 1024u)
 #define DIV_OSI_RT_FIRE_OOM UINT32_MAX
 
@@ -50,6 +51,9 @@ typedef struct {
     uint8_t reserved[3];
 } div_osi_rt_defdlg_t;
 
+typedef enum { DIV_OSI_Q_FALSE = 0, DIV_OSI_Q_TRUE = 1, DIV_OSI_Q_UNKNOWN = 2 } div_osi_query_res_t;
+typedef struct { uint8_t kind; uint8_t pad[3]; int32_t i32; float f32; char str[512]; } div_osi_rt_val_t;
+
 typedef struct {
     char action_name[48];
     uint32_t rule_node_id;
@@ -57,13 +61,15 @@ typedef struct {
     char arg1[512];
     int32_t iarg;
     int32_t iarg1;
+    float farg;
     uint8_t has_iarg;
     uint8_t has_iarg1;
-    uint8_t reserved[2];
+    uint8_t has_farg;
+    uint8_t extra_arg_count;
+    div_osi_rt_val_t args[DIV_OSI_RT_MAX_ACTION_ARGS];
+    uint8_t arg_count;
 } div_osi_rt_action_t;
 
-typedef enum { DIV_OSI_Q_FALSE = 0, DIV_OSI_Q_TRUE = 1, DIV_OSI_Q_UNKNOWN = 2 } div_osi_query_res_t;
-typedef struct { uint8_t kind; uint8_t pad[3]; int32_t i32; float f32; char str[512]; } div_osi_rt_val_t;
 typedef div_osi_query_res_t (*div_osi_rt_builtin_query_fn)(
     void *user, const char *name, const div_osi_rt_val_t *args, uint8_t argc,
     div_osi_rt_val_t *out_args, uint8_t *out_argc);

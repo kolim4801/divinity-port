@@ -3367,6 +3367,7 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
                 n->action_count <= db->rete_action_count - n->action_offset) {
                 for (uint32_t a = 0u; a < n->action_count; ++a) {
                     const div_osiris_rete_action_t *src = &db->rete_actions[n->action_offset + a];
+                    if (src->arg_count > DIV_OSI_RT_MAX_ACTION_ARGS) continue;
                     div_osi_rt_action_t act = {0};
                     osi_copy(act.action_name, sizeof(act.action_name), story_action_str(db, src->name_off));
                     if (!act.action_name[0]) continue;
@@ -3377,6 +3378,8 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
                         src->arg_count <= db->rete_action_arg_count - src->arg_offset) {
                         act.arg0[0] = '\0'; act.arg1[0] = '\0'; act.iarg = 0; act.has_iarg = 0u;
                         act.iarg1 = 0; act.has_iarg1 = 0u;
+                        act.farg = 0.0f; act.has_farg = 0u;
+                        act.arg_count = 0u; act.extra_arg_count = 0u;
                         bool action_ok = true; uint32_t string_slot = 0u;
                         for (uint32_t j = 0u; j < src->arg_count; ++j) {
                             const div_osiris_rete_action_arg_t *arg = &db->rete_action_args[src->arg_offset + j];
@@ -3385,17 +3388,30 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
                                 if (arg->var_slot >= DIV_OSI_BAG_MAX_COLS || !(bag.rows[r].present_mask & (UINT32_C(1) << arg->var_slot))) { action_ok = false; break; }
                                 v = bag.rows[r].cols[arg->var_slot];
                             }
-                            if (j == 0u && osi_ci_eq(act.action_name, "TeleportToLocation") && v.kind == DIV_OSI_VAL_STR && osi_ci_eq(v.str, "ENGINE_GAME")) continue;
+                            div_osi_rt_val_t *dst = &act.args[act.arg_count++];
+                            dst->kind = v.kind;
                             if (v.kind == DIV_OSI_VAL_STR) {
                                 const char *sv = v.str ? v.str : "";
-                                if (strlen(sv) >= sizeof(act.arg0) || string_slot >= 2u) { action_ok = false; break; }
-                                if (string_slot == 0u) osi_copy(act.arg0, sizeof(act.arg0), sv);
-                                else osi_copy(act.arg1, sizeof(act.arg1), sv);
+                                if (strlen(sv) >= sizeof(dst->str)) { action_ok = false; break; }
+                                osi_copy(dst->str, sizeof(dst->str), sv);
+                                if (j == 0u && osi_ci_eq(act.action_name, "TeleportToLocation") &&
+                                    osi_ci_eq(sv, "ENGINE_GAME")) continue;
+                                if (string_slot < 2u) {
+                                    if (string_slot == 0u) osi_copy(act.arg0, sizeof(act.arg0), sv);
+                                    else osi_copy(act.arg1, sizeof(act.arg1), sv);
+                                } else if (act.extra_arg_count < UINT8_MAX) {
+                                    ++act.extra_arg_count;
+                                }
                                 ++string_slot;
                             } else if (v.kind == DIV_OSI_VAL_INT) {
+                                dst->i32 = v.i32;
                                 if (!act.has_iarg) { act.iarg = v.i32; act.has_iarg = 1u; }
                                 else if (!act.has_iarg1) { act.iarg1 = v.i32; act.has_iarg1 = 1u; }
-                                else { action_ok = false; break; }
+                                else if (act.extra_arg_count < UINT8_MAX) { ++act.extra_arg_count; }
+                            } else if (v.kind == DIV_OSI_VAL_FLOAT) {
+                                dst->f32 = v.f32;
+                                if (!act.has_farg) { act.farg = v.f32; act.has_farg = 1u; }
+                                else if (act.extra_arg_count < UINT8_MAX) { ++act.extra_arg_count; }
                             } else {
                                 action_ok = false; break;
                             }

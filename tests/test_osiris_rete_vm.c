@@ -2080,15 +2080,27 @@ static void test_relational_queries(void)
         };
         char strings[] = "\0Action";
         div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 1u };
-        div_osiris_rete_action_arg_t arg = { .val = { .kind = DIV_OSI_VAL_FLOAT, .f32 = 1.5f } };
+        div_osiris_rete_action_arg_t args[] = {
+            { .val = { .kind = DIV_OSI_VAL_FLOAT, .f32 = 1.5f } },
+            { .val = { .kind = DIV_OSI_VAL_FLOAT, .f32 = 2.5f } }
+        };
         div_osiris_adapter_t adapter = { .id = 1u };
         div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 2u,
             .adapters = &adapter, .adapter_count = 1u,
-            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = &arg,
-            .rete_action_arg_count = 1u, .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = args,
+            .rete_action_arg_count = 2u, .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
         div_osi_rt_action_t acts[1];
         memset(&rt, 0, sizeof(rt));
-        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 0u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(acts[0].has_farg == 1u && acts[0].farg == 1.5f && acts[0].extra_arg_count == 0u);
+        CHECK(acts[0].arg_count == 1u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_FLOAT && acts[0].args[0].f32 == 1.5f);
+        action.arg_count = 2u;
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(acts[0].has_farg == 1u && acts[0].farg == 1.5f && acts[0].extra_arg_count == 1u);
+        CHECK(acts[0].arg_count == 2u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_FLOAT && acts[0].args[0].f32 == 1.5f);
+        CHECK(acts[0].args[1].kind == DIV_OSI_VAL_FLOAT && acts[0].args[1].f32 == 2.5f);
     }
     {
         div_osiris_rete_node_t n[] = {
@@ -2153,9 +2165,13 @@ static void test_relational_queries(void)
             { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
             { .id = 2u, .node_type = 7u, .left_id = 1u, .action_count = 1u }
         };
-        char strings[] = "\0Action";
+        char strings[] = "\0Action\0A\0B\0C\0ENGINE_GAME\0TeleportToLocation";
         div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 3u };
-        div_osiris_rete_action_arg_t args[3] = {0};
+        div_osiris_rete_action_arg_t args[] = {
+            { .val = { .kind = DIV_OSI_VAL_STR, .str_off = 8u } },
+            { .val = { .kind = DIV_OSI_VAL_STR, .str_off = 10u } },
+            { .val = { .kind = DIV_OSI_VAL_STR, .str_off = 12u } }
+        };
         div_osiris_adapter_t adapter = { .id = 1u };
         div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 2u,
             .adapters = &adapter, .adapter_count = 1u, .rete_actions = &action, .rete_action_count = 1u,
@@ -2163,14 +2179,40 @@ static void test_relational_queries(void)
             .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
         div_osi_rt_action_t acts[1];
         memset(&rt, 0, sizeof(rt));
-        for (uint32_t i = 0u; i < 3u; ++i) args[i].val.kind = DIV_OSI_VAL_STR;
-        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 0u);
-        for (uint32_t i = 0u; i < 3u; ++i) args[i].val.kind = DIV_OSI_VAL_INT;
-        args[0].val.i32 = 7; args[1].val.i32 = 14;
-        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 0u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(strcmp(acts[0].arg0, "A") == 0 && strcmp(acts[0].arg1, "B") == 0 &&
+              acts[0].extra_arg_count == 1u);
+        CHECK(acts[0].arg_count == 3u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_STR && strcmp(acts[0].args[0].str, "A") == 0);
+        CHECK(acts[0].args[1].kind == DIV_OSI_VAL_STR && strcmp(acts[0].args[1].str, "B") == 0);
+        CHECK(acts[0].args[2].kind == DIV_OSI_VAL_STR && strcmp(acts[0].args[2].str, "C") == 0);
+        action.name_off = 26u;
+        args[0].val.str_off = 14u;
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(acts[0].arg_count == 3u && acts[0].extra_arg_count == 0u);
+        CHECK(strcmp(acts[0].args[0].str, "ENGINE_GAME") == 0 &&
+              strcmp(acts[0].args[1].str, "B") == 0 && strcmp(acts[0].args[2].str, "C") == 0);
+        CHECK(strcmp(acts[0].arg0, "B") == 0 && strcmp(acts[0].arg1, "C") == 0);
+        action.name_off = 1u;
+        args[0].val = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 7 };
+        args[1].val = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 14 };
+        args[2].val = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 21 };
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(acts[0].has_iarg && acts[0].iarg == 7 && acts[0].has_iarg1 && acts[0].iarg1 == 14 &&
+              acts[0].extra_arg_count == 1u);
+        CHECK(acts[0].arg_count == 3u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_INT && acts[0].args[0].i32 == 7);
+        CHECK(acts[0].args[1].kind == DIV_OSI_VAL_INT && acts[0].args[1].i32 == 14);
+        CHECK(acts[0].args[2].kind == DIV_OSI_VAL_INT && acts[0].args[2].i32 == 21);
         action.arg_count = 2u;
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
-        CHECK(acts[0].has_iarg && acts[0].iarg == 7 && acts[0].has_iarg1 && acts[0].iarg1 == 14);
+        CHECK(acts[0].has_iarg && acts[0].iarg == 7 && acts[0].has_iarg1 && acts[0].iarg1 == 14 &&
+              acts[0].extra_arg_count == 0u);
+        CHECK(acts[0].arg_count == 2u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_INT && acts[0].args[0].i32 == 7 &&
+              acts[0].args[0].str[0] == '\0' && acts[0].args[0].f32 == 0.0f);
+        CHECK(acts[0].args[1].kind == DIV_OSI_VAL_INT && acts[0].args[1].i32 == 14);
+        CHECK(acts[0].args[2].kind == 0u && acts[0].args[2].i32 == 0);
     }
     {
         div_osiris_rete_node_t n[] = {
