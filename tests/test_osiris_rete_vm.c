@@ -1121,7 +1121,7 @@ int main(void)
     {
         div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "Go" },
-            { .id = 2u, .node_type = 2u, .target_id = 3u, .name = "Other" },
+            { .id = 2u, .node_type = 2u, .is_proc = 1u, .target_id = 3u, .name = "Other" },
             { .id = 3u, .node_type = 3u },
             { .id = 4u, .node_type = 5u, .left_id = 1u, .right_id = 3u, .target_id = 5u },
             { .id = 5u, .node_type = 7u, .action_name = "Blocked" }
@@ -1857,6 +1857,21 @@ int main(void)
         CHECK(div_osiris_rt_assert_fact(&ort, "DB_Gate", NULL, 0));
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "EvBack", NULL, 0, acts, 1u) == 1u);
         CHECK(strcmp(acts[0].action_name, "BehindGate") == 0);
+    }
+
+    {
+        /* Unfired non-proc event node must not pass incoming activation to downstream proc/rule. */
+        div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .name = "EvGo", .target_id = 2u },
+            { .id = 2u, .node_type = 2u, .name = "EvNever", .target_id = 3u },
+            { .id = 3u, .node_type = 2u, .is_proc = 1u, .name = "DownProc", .target_id = 5u },
+            { .id = 4u, .node_type = 2u, .name = "EvGo", .target_id = 5u },
+            { .id = 5u, .node_type = 4u, .left_id = 4u, .right_id = 3u, .target_id = 6u },
+            { .id = 6u, .node_type = 7u, .action_name = "ShouldNotFire" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 6u };
+        static div_osiris_runtime_t ort; memset(&ort, 0, sizeof(ort));
+        CHECK(div_osiris_rt_fire_event(&ort, &graph, "EvGo", NULL, 0, NULL, 0) == 0u);
     }
 
     {

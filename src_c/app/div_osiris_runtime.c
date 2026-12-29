@@ -630,7 +630,7 @@ enum {
 typedef enum { TRI_FALSE = 0, TRI_TRUE = 1, TRI_UNKNOWN = 2 } tri_t;
 typedef struct {
     uint32_t idx, scan_i, frame_id;
-    uint8_t stage, in_neg, has_in, via_target, lval;
+    uint8_t stage, in_neg, has_in, lval;
     uint16_t min_cycle, max_cycle, neg_count;
 } eval_frame_t;
 typedef struct { uint32_t call_id, xc_id; uint16_t mc, xc; uint8_t val, pad[3]; } eval_prov_t;
@@ -730,9 +730,9 @@ static rete_scratch_t *alloc_scratch(const div_osiris_story_db_t *db)
     sc->flags = calloc(n, sizeof(uint8_t));
     sc->target_q = malloc((size_t)n * sizeof(uint32_t));
     sc->join_q = malloc((size_t)n * sizeof(uint32_t));
-    sc->memo_tag = calloc((size_t)n * 2u, sizeof(uint32_t));
-    sc->memo_val = calloc((size_t)n * 2u, sizeof(uint8_t));
-    sc->prov = calloc((size_t)n * 4u, sizeof(eval_prov_t));
+    sc->memo_tag = calloc((size_t)n, sizeof(uint32_t));
+    sc->memo_val = calloc((size_t)n, sizeof(uint8_t));
+    sc->prov = calloc((size_t)n * 2u, sizeof(eval_prov_t));
     if (!sc->id_keys || !sc->id_vals || !sc->in_head || !sc->in_next ||
         !sc->pos_head || !sc->pos_dst || !sc->pos_next || !sc->flags ||
         !sc->target_q || !sc->join_q ||
@@ -772,7 +772,7 @@ static rete_scratch_t *alloc_scratch(const div_osiris_story_db_t *db)
 static void invalidate_memo(rete_scratch_t *sc)
 {
     if (++sc->memo_epoch == 0u) {
-        memset(sc->memo_tag, 0, (size_t)sc->node_count * 2u * sizeof(uint32_t));
+        memset(sc->memo_tag, 0, (size_t)sc->node_count * sizeof(uint32_t));
         sc->memo_epoch = 1u;
     }
 }
@@ -798,12 +798,12 @@ static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_stor
 {
     eval_frame_t *stack = sc->phase.eval.stack;
     if (++sc->eval_call_id == 0u) {
-        memset(sc->prov, 0, (size_t)sc->node_count * 4u * sizeof(eval_prov_t));
+        memset(sc->prov, 0, (size_t)sc->node_count * 2u * sizeof(eval_prov_t));
         sc->eval_call_id = 1u;
     }
     uint32_t call_id = sc->eval_call_id, frame_seq = 1u;
     stack[0] = (eval_frame_t){ .idx = root, .min_cycle = UINT16_MAX, .max_cycle = 0u, .neg_count = 0u, .frame_id = 1u };
-    uint32_t root_key = root << 1u;
+    uint32_t root_key = root;
     uint8_t root_state = sc->memo_tag[root_key] == sc->memo_epoch ? sc->memo_val[root_key] : 0u;
     if (root_state >= 1u && root_state <= 3u) return (tri_t)(root_state - 1u);
     uint32_t eval_ops = 1u, sp = 1u;
@@ -813,7 +813,7 @@ static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_stor
         eval_frame_t *f = &stack[sp - 1u];
         const div_osiris_rete_node_t *n = &db->rete_graph[f->idx];
         uint32_t child = 0u;
-        uint8_t child_neg = 0u, child_via = 0u;
+        uint8_t child_neg = 0u;
         uint32_t idx = UINT32_MAX;
         if (f->stage == 0u) {
             if (n->node_type == 1u || n->node_type == 2u) {
@@ -825,7 +825,7 @@ static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_stor
                               (sc->flags[f->idx] & F_MARK) != 0u ||
                               (n->node_type == 1u && n->name[0] && fact_active_for_node(rt, db, n, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, arg));
                 if (active) { result = TRI_TRUE; goto pop_frame; }
-                if (n->node_type == 2u && (f->via_target || n->is_proc != 0u)) {
+                if (n->node_type == 2u && n->is_proc != 0u) {
                     f->stage = 4u;
                     uint32_t canon_idx = find_rete_index_fast(sc, n->id);
                     f->scan_i = canon_idx != UINT32_MAX ? sc->in_head[canon_idx] : UINT32_MAX;
@@ -902,7 +902,6 @@ scan_incoming:
                     f->has_in = 1u;
                     idx = candidate;
                     child_neg = 0u;
-                    child_via = 1u;
                     goto push_child;
                 }
             }
@@ -920,8 +919,7 @@ eval_right:
         idx = find_rete_index_fast(sc, child);
 push_child:
         if (idx == UINT32_MAX) { result = TRI_UNKNOWN; continue; }
-        bool is_source = db->rete_graph[idx].node_type == 1u || db->rete_graph[idx].node_type == 2u;
-        uint32_t mkey = (idx << 1u) | (uint32_t)(child_via && is_source);
+        uint32_t mkey = idx;
         uint8_t state = sc->memo_tag[mkey] == sc->memo_epoch ? sc->memo_val[mkey] : 0u;
         if (state >= 1u && state <= 3u) { result = (tri_t)(state - 1u); continue; }
         if (state != 4u) {
@@ -940,7 +938,7 @@ push_child:
         }
         if (state == 4u) {
             bool cycle = false;
-            for (uint32_t j = 0u; j < sp; ++j) if (stack[j].idx == idx && (!is_source || stack[j].via_target == child_via)) {
+            for (uint32_t j = 0u; j < sp; ++j) if (stack[j].idx == idx) {
                 if ((uint16_t)j < f->min_cycle) f->min_cycle = (uint16_t)j;
                 if ((uint16_t)j > f->max_cycle) f->max_cycle = (uint16_t)j;
                 bool negative = child_neg != 0u || (f->neg_count > stack[j].neg_count);
@@ -953,15 +951,14 @@ push_child:
             sc->eval_overflow = true;
             invalidate_memo(sc); return TRI_UNKNOWN;
         }
-        stack[sp++] = (eval_frame_t){ .idx = idx, .in_neg = child_neg, .via_target = child_via, .min_cycle = UINT16_MAX, .max_cycle = 0u, .neg_count = (uint16_t)(f->neg_count + child_neg), .frame_id = ++frame_seq };
+        stack[sp++] = (eval_frame_t){ .idx = idx, .in_neg = child_neg, .min_cycle = UINT16_MAX, .max_cycle = 0u, .neg_count = (uint16_t)(f->neg_count + child_neg), .frame_id = ++frame_seq };
         sc->memo_tag[mkey] = sc->memo_epoch; sc->memo_val[mkey] = 4u;
         continue;
 pop_frame:;
         uint16_t depth = (uint16_t)(sp - 1u), mc = f->min_cycle, xc = f->max_cycle;
         const div_osiris_rete_node_t *fn = &db->rete_graph[f->idx];
         if (is_opaque_predicate(fn) && result != TRI_FALSE) result = TRI_UNKNOWN;
-        bool is_source_frame = fn->node_type == 1u || fn->node_type == 2u;
-        uint32_t frame_key = (f->idx << 1u) | (uint32_t)(f->via_target && is_source_frame);
+        uint32_t frame_key = f->idx;
         if (mc < depth) {
             sc->memo_tag[frame_key] = 0u;
             uint16_t c = (xc < depth) ? xc : (uint16_t)(depth - 1u);
