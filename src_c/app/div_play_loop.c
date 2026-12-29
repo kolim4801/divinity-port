@@ -2493,11 +2493,14 @@ static bool start_new_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
         ok = next_story != NULL;
     }
     if (ok) {
-        div_ada_rules_reset(0);
-        div_ada_osiris_reset();
-        div_ada_quest_reset();
-        div_ada_campaign_reset(cfg->campaign);
-        ok = div_story_runtime_init(next_story, cfg->data_dir, bd) == DIV_OK;
+        ok = div_ada_init(cfg->campaign, cfg->rules, UINT64_C(0xD171417400000001)) == DIV_OK;
+        if (ok) {
+            div_ada_rules_reset(0);
+            div_ada_osiris_reset();
+            div_ada_quest_reset();
+            div_ada_campaign_reset(cfg->campaign);
+            ok = div_story_runtime_init(next_story, cfg->data_dir, bd) == DIV_OK;
+        }
     }
     uint32_t start_map = div_world_scene_current_map(&next_scene);
     if (ok && bd && start_map >= 1u && start_map <= 5u) {
@@ -2549,11 +2552,17 @@ static bool start_new_game(play_t *p, div_world_sim_t *sim, div_world_scene_t *s
                                               (uint32_t)sim->hero.max_hp);
     memset(p->shroud, 0, sizeof p->shroud);
     p->day_phase = sim->day_phase;
-    p->modal = 0; p->active_dialog_open = false; p->active_dialog_request_name[0] = '\0';
+    p->modal = 0; div_ui_window_init(&p->windows);
+    p->active_dialog_open = false; p->active_dialog_request_name[0] = '\0';
+    p->active_dialog_npc_name[0] = '\0'; p->active_dialog_name[0] = '\0';
+    p->active_dialog_speaker[0] = '\0'; p->dlg_history_count = 0u;
     p->active_dialog_map_id = 0u; p->active_dialog_entity_id = 0u;
     p->active_dialog_world_instance_id = 0u; p->active_dialog_npc_index = 0u;
     p->journal_sel = 0u; p->journal_scroll = 0u; p->book_scroll = 0u;
     p->book_cached_idx = UINT32_MAX; p->active_merchant[0] = '\0';
+    p->book_cached_limit = 0; p->book_total_lines = 0u;
+    p->book_cached_scroll = 0u; p->book_scroll_offset = 0u;
+    p->need_refresh_saves = true;
     sync_paused(p, sim);
     stream_and_apply_story_effects(p, scene, sim, story, true);
     seed_retail_campaign_state(p, sim, story, false);
