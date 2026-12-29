@@ -149,6 +149,11 @@ typedef struct {
 } div_bd_mesh_t;
 
 typedef struct {
+    char *material_name;
+    char *texture_from_file;
+} div_bd_mesh_material_t;
+
+typedef struct {
     char name[64];
     int32_t parent_index;
     float pos[3], ori[4], scale_shear[9];
@@ -288,15 +293,41 @@ div_status_t div_bd_gr2_extract_mesh_deterministic(const div_bd_gr2_file_t *file
                                                   div_bd_mesh_t *out_mesh);
 void div_bd_gr2_free_mesh(div_bd_mesh_t *mesh);
 void div_bd_texture_free(div_bd_texture_t *tex);
+void div_bd_mesh_material_free(div_bd_mesh_material_t *mat);
 /* Load and decode one Granny2 v6 texture into owned RGBA8 pixels. */
 div_status_t div_bd_gr2_load_texture_file(const char *path, uint32_t texture_index,
                                           div_bd_texture_t *out_tex);
+div_status_t div_bd_gr2_load_texture_by_name_file(const char *path, const char *texture_name,
+                                                 div_bd_texture_t *out_tex);
+div_status_t div_bd_gr2_load_texture_by_name_ex_file(const char *path, const char *texture_name,
+                                                    bool exact_only, div_bd_texture_t *out_tex);
+typedef struct div_bd_gr2_tex_pack div_bd_gr2_tex_pack_t;
+div_status_t div_bd_gr2_tex_pack_open(const char *path, div_bd_gr2_tex_pack_t **out_pack);
+void div_bd_gr2_tex_pack_close(div_bd_gr2_tex_pack_t *pack);
+/* Output-only out_tex: zeroed on entry, owned on DIV_OK (release with div_bd_texture_free). */
+div_status_t div_bd_gr2_tex_pack_load_index(div_bd_gr2_tex_pack_t *pack,
+                                            uint32_t texture_index, div_bd_texture_t *out_tex);
+/* Same output ownership as load_index. Rank is name_idx*2 for an exact match
+   or name_idx*2+1 for a basename match, and must be strictly below max_rank.
+   Sets *out_rank on DIV_OK. */
+div_status_t div_bd_gr2_tex_pack_match(div_bd_gr2_tex_pack_t *pack,
+                                       const char *const *names, uint32_t name_count,
+                                       uint32_t max_rank, uint32_t *out_rank,
+                                       div_bd_texture_t *out_tex);
+div_status_t div_bd_gr2_load_texture_match_file(const char *path,
+                                               const char *const *names, uint32_t name_count,
+                                               uint32_t max_rank, uint32_t *out_rank,
+                                               div_bd_texture_t *out_tex);
 /* Load a named mesh, or the first mesh when mesh_name is NULL, in Z-up coordinates.
    Release its owned arrays with div_bd_gr2_free_mesh(). */
 div_status_t div_bd_gr2_load_mesh_file(const char *path, const char *mesh_name,
                                        div_bd_mesh_t *out_mesh);
 
 div_status_t div_bd_gr2_load_mesh_index_file(const char *path, uint32_t mesh_index, div_bd_mesh_t *out_mesh);
+div_status_t div_bd_gr2_load_mesh_materials_file(const char *path, const uint32_t *mesh_ordinals,
+                                                uint32_t count, div_bd_mesh_material_t *out_mats);
+div_status_t div_bd_gr2_load_mesh_material_file(const char *path, uint32_t mesh_index,
+                                              div_bd_mesh_material_t *out_mat);
 
 div_status_t div_bd_gr2_load_mesh_batch_file(const char *path, div_bd_mesh_t *out_meshes,
     uint32_t *out_ordinals, uint32_t max_meshes, uint32_t *out_count, bool multi_bone_only, bool skip_variants);

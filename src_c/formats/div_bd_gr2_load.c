@@ -16,16 +16,17 @@ typedef struct { uint32_t sec; uint64_t off; } ref_t;
 typedef struct { const uint8_t *data; uint32_t size; } section_t;
 typedef struct { uint64_t key; ref_t target; } fix_t;
 typedef struct {
-    uint8_t *bytes; section_t sections[DIV_BD_GR2_MAX_SECTIONS];
-    uint32_t count; fix_t *fix; size_t nfix; jmp_buf error;
+    uint8_t *bytes; char *texture_names; section_t sections[DIV_BD_GR2_MAX_SECTIONS];
+    uint32_t count; fix_t *fix; size_t nfix; jmp_buf *error;
     div_status_t status; div_bd_mesh_t mesh; div_bd_texture_t texture;
     div_bd_gr2_skeleton_t skeleton; div_bd_gr2_anim_t anim;
 } reader_t;
 typedef struct { ref_t type, data; } object_t;
 typedef struct { const char *name; uint32_t kind, width; uint64_t unit; ref_t type, data; } field_t;
 typedef struct { uint32_t kind, count; ref_t type, data; } array_t;
+struct div_bd_gr2_tex_pack { reader_t r; array_t textures; };
 static const ref_t nil = {UINT32_MAX, 0};
-static void fail(reader_t *r, div_status_t status) { r->status = status; longjmp(r->error, 1); }
+static void fail(reader_t *r, div_status_t status) { r->status = status; longjmp(*r->error, 1); }
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24; }
 static ref_t add(ref_t r, uint64_t n) { r.off += n; return r; }
 static bool present(ref_t r) { return r.sec != UINT32_MAX; }
@@ -186,21 +187,64 @@ static float real(reader_t *r, ref_t p)
     if (!isfinite(v)) fail(r,DIV_ERR_INVALID);
     return v;
 }
+static unsigned char ascii_lower(unsigned char c)
+{
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
 static bool same_name(const char *a, const char *b)
 {
-    while (*a && *b) { unsigned char x=(unsigned char)*a++, y=(unsigned char)*b++; if(x>='A'&&x<='Z') x+=32; if(y>='A'&&y<='Z') y+=32; if(x!=y) return false; }
+    while (*a && *b)
+        if (ascii_lower((unsigned char)*a++) != ascii_lower((unsigned char)*b++)) return false;
     return *a==*b;
 }
-static void cleanup(reader_t *r) { free(r->fix); free(r->bytes); }
-void div_bd_texture_free(div_bd_texture_t *tex) { if (tex) { free(tex->rgba); memset(tex,0,sizeof *tex); } }
-
-div_status_t div_bd_gr2_load_texture_file(const char *path, uint32_t texture_index, div_bd_texture_t *out_tex)
+static unsigned char norm_tex_char(unsigned char c)
 {
-    if (!path || !out_tex) return DIV_ERR_INVALID;
-    memset(out_tex,0,sizeof *out_tex);
-    reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
-    if (setjmp(r->error)) { div_status_t s=r->status; div_bd_texture_free(&r->texture); cleanup(r); free(r); return s; }
-    object_t root=load(r,path), t=item(r,array(r,root,"Textures"),texture_index);
+    return c == '\\' ? '/' : ascii_lower(c);
+}
+static bool same_tex_path(const char *a, const char *b)
+{
+    while (*a && *b)
+        if (norm_tex_char((unsigned char)*a++) != norm_tex_char((unsigned char)*b++)) return false;
+    return *a == *b;
+}
+static bool ascii_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+static bool normalize_tex_basename(const char *s, char *out, size_t cap)
+{
+    const char *base = s, *dot = NULL;
+    for (; *s; ++s) {
+        if (*s == '/' || *s == '\\') { base = s + 1; dot = NULL; }
+        else if (*s == '.') dot = s;
+    }
+    while (base < s && ascii_space(*base)) ++base;
+    while (s > base && ascii_space(s[-1])) --s;
+    if (!dot) dot = s;
+    const char *stem_end = dot;
+    while (stem_end > base && ascii_space(stem_end[-1])) --stem_end;
+    size_t len = (size_t)(stem_end - base) + (size_t)(s - dot);
+    if (!len || len >= cap) return false;
+    while (base < stem_end) *out++ = (char)ascii_lower((unsigned char)*base++);
+    while (dot < s) *out++ = (char)ascii_lower((unsigned char)*dot++);
+    *out = '\0';
+    return true;
+}
+static const char *string_field(reader_t *r, object_t o, const char *key)
+{
+    field_t f=field(r,o,key);
+    return f.kind==STRING ? str(r,pointer(r,f.data)) : NULL;
+}
+static void cleanup(reader_t *r) { free(r->texture_names); free(r->fix); free(r->bytes); }
+void div_bd_texture_free(div_bd_texture_t *tex) { if (tex) { free(tex->rgba); memset(tex,0,sizeof *tex); } }
+void div_bd_mesh_material_free(div_bd_mesh_material_t *mat)
+{
+    if (mat) {
+        free(mat->material_name);
+        free(mat->texture_from_file);
+        memset(mat, 0, sizeof *mat);
+    }
+}
+
+static void decode_texture_obj(reader_t *r, object_t t)
+{
     object_t image=item(r,array(r,t,"Images"),0), mip=item(r,array(r,image,"MIPLevels"),0);
     object_t layout=target(r,t,"Layout");
     uint32_t w=number(r,field(r,t,"Width"),0), h=number(r,field(r,t,"Height"),0);
@@ -226,7 +270,314 @@ div_status_t div_bd_gr2_load_texture_file(const char *path, uint32_t texture_ind
             r->texture.rgba[4*i+c]=(uint8_t)(b[c] ? (b[c]>=4 ? ((v << (8-b[c])) | (v >> (2*b[c]-8))) : (v*255u/((1u<<b[c])-1u))) : (c==3 ? 255 : 0));
         }
     }
-    *out_tex=r->texture; cleanup(r); free(r); return DIV_OK;
+}
+
+static bool try_get_tex_entry_isolated(reader_t *r, array_t textures, uint32_t i,
+                                       object_t *out_obj, const char **out_from)
+{
+    jmp_buf *saved = r->error, inner;
+    r->error = &inner;
+    if (setjmp(inner)) {
+        r->error = saved;
+        return false;
+    }
+    *out_obj = item(r, textures, i);
+    *out_from = string_field(r, *out_obj, "FromFileName");
+    r->error = saved;
+    return true;
+}
+
+static bool try_decode_texture_isolated(reader_t *r, object_t tex_obj)
+{
+    jmp_buf *saved = r->error;
+    jmp_buf inner;
+    r->error = &inner;
+    if (setjmp(inner)) {
+        div_bd_texture_free(&r->texture);
+        r->error = saved;
+        return false;
+    }
+    decode_texture_obj(r, tex_obj);
+    r->error = saved;
+    return true;
+}
+
+static bool match_texture(reader_t *r, array_t textures, const char *const *names,
+                          uint32_t name_count, uint32_t max_rank, uint32_t *out_rank)
+{
+    for (uint32_t ni = 0; ni < name_count; ++ni) {
+        if (!names[ni] || !*names[ni]) continue;
+        uint32_t rank = ni * 2u;
+        if (rank >= max_rank) break;
+        for (uint32_t i = 0; i < textures.count; ++i) {
+            object_t obj;
+            const char *from;
+            if (!try_get_tex_entry_isolated(r, textures, i, &obj, &from)) continue;
+            if (from && same_tex_path(from, names[ni]) &&
+                try_decode_texture_isolated(r, obj)) {
+                *out_rank = rank; return true;
+            }
+        }
+        ++rank;
+        if (rank >= max_rank) continue;
+        size_t len = strlen(names[ni]);
+        if (len >= SIZE_MAX / 2) fail(r, DIV_ERR_BOUNDS);
+        size_t cap = len + 1;
+        free(r->texture_names);
+        r->texture_names = malloc(2 * cap);
+        if (!r->texture_names) fail(r, DIV_ERR_INTERNAL);
+        char *query = r->texture_names, *candidate = query + cap;
+        if (normalize_tex_basename(names[ni], query, cap)) {
+            for (uint32_t i = 0; i < textures.count; ++i) {
+                object_t obj;
+                const char *from;
+                if (!try_get_tex_entry_isolated(r, textures, i, &obj, &from)) continue;
+                if (from && normalize_tex_basename(from, candidate, cap) &&
+                    !strcmp(candidate, query) && try_decode_texture_isolated(r, obj)) {
+                    *out_rank = rank; return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+div_status_t div_bd_gr2_tex_pack_open(const char *path, div_bd_gr2_tex_pack_t **out_pack)
+{
+    if (out_pack) *out_pack = NULL;
+    if (!path || !out_pack) return DIV_ERR_INVALID;
+    div_bd_gr2_tex_pack_t *pack = calloc(1, sizeof *pack);
+    if (!pack) return DIV_ERR_INTERNAL;
+    jmp_buf err;
+    pack->r.error = &err;
+    if (setjmp(err)) {
+        div_status_t status = pack->r.status;
+        pack->r.error = NULL;
+        div_bd_gr2_tex_pack_close(pack);
+        return status;
+    }
+    object_t root = load(&pack->r, path);
+    pack->textures = array(&pack->r, root, "Textures");
+    pack->r.error = NULL;
+    *out_pack = pack;
+    return DIV_OK;
+}
+
+void div_bd_gr2_tex_pack_close(div_bd_gr2_tex_pack_t *pack)
+{
+    if (!pack) return;
+    div_bd_texture_free(&pack->r.texture);
+    cleanup(&pack->r);
+    free(pack);
+}
+
+div_status_t div_bd_gr2_tex_pack_load_index(div_bd_gr2_tex_pack_t *pack,
+                                            uint32_t texture_index, div_bd_texture_t *out_tex)
+{
+    if (out_tex) *out_tex = (div_bd_texture_t){0};
+    if (!pack || !out_tex) return DIV_ERR_INVALID;
+    jmp_buf err;
+    pack->r.error = &err;
+    if (setjmp(err)) {
+        pack->r.error = NULL;
+        div_bd_texture_free(&pack->r.texture);
+        return pack->r.status;
+    }
+    decode_texture_obj(&pack->r, item(&pack->r, pack->textures, texture_index));
+    *out_tex = pack->r.texture;
+    pack->r.texture = (div_bd_texture_t){0};
+    pack->r.error = NULL;
+    return DIV_OK;
+}
+
+div_status_t div_bd_gr2_tex_pack_match(div_bd_gr2_tex_pack_t *pack,
+                                       const char *const *names, uint32_t name_count,
+                                       uint32_t max_rank, uint32_t *out_rank,
+                                       div_bd_texture_t *out_tex)
+{
+    if (out_tex) *out_tex = (div_bd_texture_t){0};
+    if (!pack || (!names && name_count) || !out_rank || !out_tex) return DIV_ERR_INVALID;
+    if (name_count > UINT32_MAX / 2u) return DIV_ERR_BOUNDS;
+    jmp_buf err;
+    pack->r.error = &err;
+    if (setjmp(err)) {
+        pack->r.error = NULL;
+        div_bd_texture_free(&pack->r.texture);
+        return pack->r.status;
+    }
+    bool matched = match_texture(&pack->r, pack->textures, names, name_count, max_rank, out_rank);
+    pack->r.error = NULL;
+    if (!matched) return DIV_ERR_INVALID;
+    *out_tex = pack->r.texture;
+    pack->r.texture = (div_bd_texture_t){0};
+    return DIV_OK;
+}
+
+static div_status_t load_texture_file(const char *path, uint32_t texture_index,
+                                      const char *texture_name, bool exact_only,
+                                      div_bd_texture_t *out_tex)
+{
+    *out_tex = (div_bd_texture_t){0};
+    div_bd_gr2_tex_pack_t *pack;
+    div_status_t status = div_bd_gr2_tex_pack_open(path, &pack);
+    if (status != DIV_OK) return status;
+    if (texture_name) {
+        uint32_t rank;
+        status = div_bd_gr2_tex_pack_match(pack, &texture_name, 1u, exact_only ? 1u : 2u, &rank, out_tex);
+    } else {
+        status = div_bd_gr2_tex_pack_load_index(pack, texture_index, out_tex);
+    }
+    div_bd_gr2_tex_pack_close(pack);
+    return status;
+}
+
+div_status_t div_bd_gr2_load_texture_file(const char *path, uint32_t texture_index, div_bd_texture_t *out_tex)
+{
+    if (!path || !out_tex) return DIV_ERR_INVALID;
+    return load_texture_file(path, texture_index, NULL, false, out_tex);
+}
+
+div_status_t div_bd_gr2_load_texture_by_name_file(const char *path, const char *texture_name,
+                                                 div_bd_texture_t *out_tex)
+{
+    return div_bd_gr2_load_texture_by_name_ex_file(path, texture_name, false, out_tex);
+}
+
+div_status_t div_bd_gr2_load_texture_by_name_ex_file(const char *path, const char *texture_name,
+                                                    bool exact_only, div_bd_texture_t *out_tex)
+{
+    if (!path || !texture_name || !*texture_name || !out_tex) return DIV_ERR_INVALID;
+    return load_texture_file(path, 0, texture_name, exact_only, out_tex);
+}
+
+div_status_t div_bd_gr2_load_texture_match_file(const char *path, const char *const *names,
+                                               uint32_t name_count, uint32_t max_rank,
+                                               uint32_t *out_rank, div_bd_texture_t *out_tex)
+{
+    if (out_tex) *out_tex = (div_bd_texture_t){0};
+    if (!path || (!names && name_count) || !out_rank || !out_tex) return DIV_ERR_INVALID;
+    if (name_count > UINT32_MAX / 2u) return DIV_ERR_BOUNDS;
+    div_bd_gr2_tex_pack_t *pack;
+    div_status_t status = div_bd_gr2_tex_pack_open(path, &pack);
+    if (status != DIV_OK) return status;
+    status = div_bd_gr2_tex_pack_match(pack, names, name_count, max_rank, out_rank, out_tex);
+    div_bd_gr2_tex_pack_close(pack);
+    return status;
+}
+
+
+static bool optional_reference(reader_t *r, object_t o, const char *key, object_t *out)
+{
+    field_t f = field(r, o, key);
+    if (f.kind != REFERENCE && f.kind != VARIANT_REFERENCE) return false;
+    bool variant = f.kind == VARIANT_REFERENCE;
+    *out = (object_t){variant ? pointer(r, f.data) : f.type,
+                      pointer(r, add(f.data, variant ? 4 : 0))};
+    return present(out->type) && present(out->data);
+}
+
+static const char *material_texture_name(reader_t *r, object_t material)
+{
+    object_t texture;
+    return optional_reference(r, material, "Texture", &texture) ?
+        string_field(r, texture, "FromFileName") : NULL;
+}
+
+static char *dup_string(const char *src)
+{
+    if (!src) return NULL;
+    size_t len = strlen(src) + 1;
+    char *copy = malloc(len);
+    if (copy) memcpy(copy, src, len);
+    return copy;
+}
+
+static void extract_material(reader_t *r, object_t mesh, div_bd_mesh_material_t *mat)
+{
+    array_t bindings = array(r, mesh, "MaterialBindings");
+    const char *best_tex = NULL, *best_mat = NULL, *first_mat = NULL;
+    unsigned best_rank = 0;
+    for (uint32_t i = 0; i < bindings.count; ++i) {
+        object_t material;
+        if (!optional_reference(r, item(r, bindings, i), "Material", &material)) continue;
+        const char *name = string_field(r, material, "Name");
+        if (!first_mat && name && *name) first_mat = name;
+        array_t maps = array(r, material, "Maps");
+        for (uint32_t j = 0; j < maps.count && best_rank < 3; ++j) {
+            object_t map = item(r, maps, j), mapped_material;
+            const char *usage = string_field(r, map, "Usage");
+            unsigned rank = usage && same_name(usage, "Diffuse Color") ? 3 :
+                            (!usage || !*usage) ? 1 : 0;
+            if (rank <= best_rank || !optional_reference(r, map, "Material", &mapped_material)) continue;
+            const char *tex = material_texture_name(r, mapped_material);
+            if (tex && *tex) { best_tex = tex; best_mat = name; best_rank = rank; }
+        }
+        if (best_rank < 2) {
+            const char *tex = material_texture_name(r, material);
+            if (tex && *tex) { best_tex = tex; best_mat = name; best_rank = 2; }
+        }
+        if (best_rank == 3) break;
+    }
+    const char *chosen_mat = best_tex ? best_mat : first_mat;
+    mat->material_name = dup_string(chosen_mat);
+    mat->texture_from_file = dup_string(best_tex);
+    if ((chosen_mat && !mat->material_name) || (best_tex && !mat->texture_from_file)) {
+        div_bd_mesh_material_free(mat);
+        fail(r, DIV_ERR_INTERNAL);
+    }
+}
+
+static bool try_extract_material_isolated(reader_t *r, array_t meshes, uint32_t ordinal,
+                                          div_bd_mesh_material_t *out_mat)
+{
+    jmp_buf *saved = r->error, inner;
+    r->error = &inner;
+    if (setjmp(inner)) {
+        div_bd_mesh_material_free(out_mat);
+        r->error = saved;
+        return false;
+    }
+    extract_material(r, item(r, meshes, ordinal), out_mat);
+    r->error = saved;
+    return true;
+}
+
+div_status_t div_bd_gr2_load_mesh_materials_file(const char *path, const uint32_t *mesh_ordinals,
+                                                uint32_t count, div_bd_mesh_material_t *out_mats)
+{
+    if (!path || (count && (!mesh_ordinals || !out_mats))) return DIV_ERR_INVALID;
+    for (uint32_t k = 0; k < count; ++k) out_mats[k] = (div_bd_mesh_material_t){0};
+    if (!count) return DIV_OK;
+    reader_t *r = calloc(1, sizeof *r);
+    if (!r) return DIV_ERR_INTERNAL;
+    jmp_buf err; r->error = &err;
+    if (setjmp(err)) {
+        div_status_t status = r->status;
+        for (uint32_t j = 0; j < count; ++j) div_bd_mesh_material_free(&out_mats[j]);
+        cleanup(r); free(r); return status;
+    }
+    object_t root = load(r, path);
+    array_t meshes = array(r, root, "Meshes");
+    bool any_ok = false, any_err = false;
+    div_status_t first_err = DIV_ERR_INVALID;
+    for (uint32_t k = 0; k < count; ++k) {
+        r->status = DIV_OK;
+        if (try_extract_material_isolated(r, meshes, mesh_ordinals[k], &out_mats[k])) {
+            any_ok = true;
+        } else if (r->status == DIV_ERR_INTERNAL) {
+            fail(r, DIV_ERR_INTERNAL);
+        } else if (!any_err) {
+            any_err = true;
+            first_err = r->status != DIV_OK ? r->status : DIV_ERR_INVALID;
+        }
+    }
+    cleanup(r); free(r); return (!count || any_ok) ? DIV_OK : first_err;
+}
+
+div_status_t div_bd_gr2_load_mesh_material_file(const char *path, uint32_t mesh_index,
+                                              div_bd_mesh_material_t *out_mat)
+{
+    return div_bd_gr2_load_mesh_materials_file(path, &mesh_index, 1u, out_mat);
 }
 
 static void extract_mesh(reader_t *r, object_t mesh, const char *name)
@@ -301,7 +652,8 @@ static div_status_t load_mesh_file(const char *path, const char *mesh_name, uint
     if (!path || !out_mesh) return DIV_ERR_INVALID;
     memset(out_mesh,0,sizeof *out_mesh);
     reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
-    if (setjmp(r->error)) { div_status_t s=r->status; div_bd_gr2_free_mesh(&r->mesh); cleanup(r); free(r); return s; }
+    jmp_buf err; r->error = &err;
+    if (setjmp(err)) { div_status_t s=r->status; div_bd_gr2_free_mesh(&r->mesh); cleanup(r); free(r); return s; }
     object_t root=load(r,path); array_t meshes=array(r,root,"Meshes"); object_t mesh={nil,nil};
     const char *name=NULL;
     if (by_index && mesh_index >= meshes.count) fail(r,DIV_ERR_BOUNDS);
@@ -351,14 +703,15 @@ static bool is_skeleton_helper_name(const char *name)
 
 static bool try_extract_mesh_isolated(reader_t *r, object_t mesh_obj, const char *name, div_bd_mesh_t *out_mesh)
 {
-    jmp_buf saved; memcpy(&saved, &r->error, sizeof saved);
-    if (setjmp(r->error)) {
+    jmp_buf *saved = r->error, inner;
+    r->error = &inner;
+    if (setjmp(inner)) {
         div_bd_gr2_free_mesh(&r->mesh); memset(&r->mesh, 0, sizeof r->mesh);
-        memcpy(&r->error, &saved, sizeof saved);
+        r->error = saved;
         return false;
     }
     extract_mesh(r, mesh_obj, name);
-    memcpy(&r->error, &saved, sizeof saved);
+    r->error = saved;
     *out_mesh = r->mesh; memset(&r->mesh, 0, sizeof r->mesh);
     return true;
 }
@@ -366,8 +719,9 @@ static bool try_extract_mesh_isolated(reader_t *r, object_t mesh_obj, const char
 static bool try_batch_mesh(reader_t *r, array_t meshes, uint32_t i, bool multi_bone_only,
     bool skip_variants, div_bd_mesh_t *out_mesh)
 {
-    jmp_buf saved; memcpy(&saved, &r->error, sizeof saved);
-    if (setjmp(r->error)) { memcpy(&r->error, &saved, sizeof saved); return false; }
+    jmp_buf *saved = r->error, inner;
+    r->error = &inner;
+    if (setjmp(inner)) { r->error = saved; return false; }
     object_t mesh=item(r,meshes,i); field_t nf=field(r,mesh,"Name");
     const char *name=nf.kind==STRING ? str(r,pointer(r,nf.data)) : NULL;
     bool single_bone=array(r,mesh,"BoneBindings").count<=1;
@@ -376,13 +730,13 @@ static bool try_batch_mesh(reader_t *r, array_t meshes, uint32_t i, bool multi_b
         (strlen(name)>=5 && (tolower((unsigned char)name[0])=='i') &&
          (tolower((unsigned char)name[1])=='m') && (tolower((unsigned char)name[2])=='p') &&
          (tolower((unsigned char)name[3])=='r' || tolower((unsigned char)name[3])=='s') && name[4]=='_'))) {
-        memcpy(&r->error, &saved, sizeof saved); return false;
+        r->error = saved; return false;
     }
     if (multi_bone_only && single_bone) {
-        memcpy(&r->error, &saved, sizeof saved); return false;
+        r->error = saved; return false;
     }
     bool ok=try_extract_mesh_isolated(r,mesh,name,out_mesh);
-    memcpy(&r->error, &saved, sizeof saved);
+    r->error = saved;
     return ok;
 }
 
@@ -393,7 +747,8 @@ div_status_t div_bd_gr2_load_mesh_batch_file(const char *path, div_bd_mesh_t *ou
     *out_count=0;
     if (!path || (max_meshes && (!out_meshes || !out_ordinals))) return DIV_ERR_INVALID;
     reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
-    if (setjmp(r->error)) {
+    jmp_buf err; r->error = &err;
+    if (setjmp(err)) {
         div_status_t s=r->status;
         div_bd_gr2_free_mesh(&r->mesh);
         for (uint32_t i=0;i<*out_count;i++) div_bd_gr2_free_mesh(&out_meshes[i]);
@@ -443,7 +798,8 @@ div_status_t div_bd_gr2_load_skeleton_file(const char *path, div_bd_gr2_skeleton
     if (!path || !out_skel) return DIV_ERR_INVALID;
     *out_skel=(div_bd_gr2_skeleton_t){0};
     reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
-    if (setjmp(r->error)) { div_status_t s=r->status; div_bd_gr2_free_skeleton(&r->skeleton); cleanup(r); free(r); return s; }
+    jmp_buf err; r->error = &err;
+    if (setjmp(err)) { div_status_t s=r->status; div_bd_gr2_free_skeleton(&r->skeleton); cleanup(r); free(r); return s; }
     object_t root=load(r,path), skeleton=item(r,array(r,root,"Skeletons"),0);
     array_t bones=array(r,skeleton,"Bones");
     if (!bones.count || (uint64_t)bones.count*sizeof *r->skeleton.bones>SIZE_MAX) fail(r,DIV_ERR_INVALID);
@@ -495,7 +851,8 @@ div_status_t div_bd_gr2_load_anim_file(const char *path, div_bd_gr2_anim_t *out_
     if (!path || !out_anim) return DIV_ERR_INVALID;
     *out_anim=(div_bd_gr2_anim_t){0};
     reader_t *r=calloc(1,sizeof *r); if (!r) return DIV_ERR_INTERNAL;
-    if (setjmp(r->error)) { div_status_t s=r->status; div_bd_gr2_free_anim(&r->anim); cleanup(r); free(r); return s; }
+    jmp_buf err; r->error = &err;
+    if (setjmp(err)) { div_status_t s=r->status; div_bd_gr2_free_anim(&r->anim); cleanup(r); free(r); return s; }
     object_t root=load(r,path), a=item(r,array(r,root,"Animations"),0);
     field_t duration=field(r,a,"Duration"), step=field(r,a,"TimeStep");
     if (duration.kind!=REAL32 || step.kind!=REAL32) fail(r,DIV_ERR_INVALID);

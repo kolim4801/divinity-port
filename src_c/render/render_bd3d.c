@@ -1744,12 +1744,267 @@ static bool bd_join(char out[BD_PATH_CAP], const char *dir, const char *name)
     int n = snprintf(out, BD_PATH_CAP, "%s/%s", dir, name);
     return n >= 0 && n < BD_PATH_CAP;
 }
-static void bd_load_mesh_texture(const bd_files_t *files, const char *mesh_path,
-                                 const char *mesh_name, uint32_t mesh_slot,
-                                 uint32_t idx, div_bd_texture_t *dst)
+
+enum { BD_DAT_SIZE_CAP = 2 * 1024 * 1024 };
+typedef struct {
+    char mesh_name[64], group_name[64];
+} bd_dat_mesh_map_t;
+typedef struct {
+    char group_name[64], tex_name[128], file_path[BD_PATH_CAP];
+} bd_dat_tex_map_t;
+typedef struct {
+    size_t raw_j;
+    char path[BD_PATH_CAP];
+} bd_dat_path_t;
+
+static uint32_t bd_fnv1a(const char *s)
 {
-    if (mesh_name && *mesh_name) {
-        for (unsigned pass = 0; pass < 2 && !dst->rgba; ++pass) {
+    uint32_t hash = UINT32_C(2166136261);
+    while (*s) { hash ^= (unsigned char)*s++; hash *= UINT32_C(16777619); }
+    return hash;
+}
+
+enum { BD_PACK_CACHE_MAX_OPEN = 32 };
+typedef struct {
+    char *path;
+    div_bd_gr2_tex_pack_t *pack;
+    bool failed;
+    uint64_t last_use;
+} bd_pack_cache_entry_t;
+typedef struct {
+    bd_pack_cache_entry_t *entries;
+    size_t count, cap, open_count;
+    uint64_t clock;
+} bd_pack_cache_t;
+
+static bd_pack_cache_entry_t *bd_pack_cache_slot(bd_pack_cache_entry_t *entries,
+                                                size_t cap, const char *path)
+{
+    size_t slot = (size_t)bd_fnv1a(path) & (cap - 1u);
+    while (entries[slot].path && strcmp(entries[slot].path, path))
+        slot = (slot + 1u) & (cap - 1u);
+    return &entries[slot];
+}
+
+static bool bd_pack_cache_grow(bd_pack_cache_t *cache)
+{
+    if (cache->cap > SIZE_MAX / 2u) return false;
+    size_t cap = cache->cap ? cache->cap * 2u : 8u;
+    if (cap > SIZE_MAX / sizeof *cache->entries) return false;
+    bd_pack_cache_entry_t *entries = calloc(cap, sizeof *entries);
+    if (!entries) return false;
+    for (size_t i = 0; i < cache->cap; ++i) {
+        bd_pack_cache_entry_t *entry = &cache->entries[i];
+        if (entry->path) *bd_pack_cache_slot(entries, cap, entry->path) = *entry;
+    }
+    free(cache->entries);
+    cache->entries = entries;
+    cache->cap = cap;
+    return true;
+}
+
+static div_bd_gr2_tex_pack_t *bd_pack_cache_get(bd_pack_cache_t *cache, const char *path)
+{
+    if (!cache->cap && !bd_pack_cache_grow(cache)) return NULL;
+    bd_pack_cache_entry_t *entry = bd_pack_cache_slot(cache->entries, cache->cap, path);
+    if (!entry->path) {
+        if (cache->count == cache->cap / 2u) {
+            if (!bd_pack_cache_grow(cache)) return NULL;
+            entry = bd_pack_cache_slot(cache->entries, cache->cap, path);
+        }
+        size_t len = strlen(path) + 1u;
+        entry->path = malloc(len);
+        if (!entry->path) return NULL;
+        memcpy(entry->path, path, len);
+        ++cache->count;
+    }
+    if (entry->failed) return NULL;
+    if (!entry->pack) {
+        if (cache->open_count == BD_PACK_CACHE_MAX_OPEN) {
+            bd_pack_cache_entry_t *oldest = NULL;
+            for (size_t i = 0; i < cache->cap; ++i) {
+                bd_pack_cache_entry_t *live = &cache->entries[i];
+                if (live->pack && (!oldest || live->last_use < oldest->last_use))
+                    oldest = live;
+            }
+            if (oldest) {
+                div_bd_gr2_tex_pack_close(oldest->pack);
+                oldest->pack = NULL;
+                --cache->open_count;
+            }
+        }
+        div_status_t st = div_bd_gr2_tex_pack_open(path, &entry->pack);
+        if (st != DIV_OK) {
+            entry->pack = NULL;
+            entry->failed = (st != DIV_ERR_INTERNAL);
+            return NULL;
+        }
+        ++cache->open_count;
+    }
+    entry->last_use = ++cache->clock;
+    return entry->pack;
+}
+
+static void bd_pack_cache_free(bd_pack_cache_t *cache)
+{
+    for (size_t i = 0; i < cache->cap; ++i) {
+        div_bd_gr2_tex_pack_close(cache->entries[i].pack);
+        free(cache->entries[i].path);
+    }
+    free(cache->entries);
+    *cache = (bd_pack_cache_t){0};
+}
+
+typedef struct {
+    bd_dat_mesh_map_t *meshes;
+    bd_dat_tex_map_t *textures;
+    size_t mesh_count, mesh_cap, tex_count, tex_cap;
+} bd_dat_manifest_t;
+typedef struct {
+    enum { BD_DAT_NO_LIST, BD_DAT_MESH_LIST, BD_DAT_TEX_LIST } list;
+    char group_name[64], tex_name[128];
+} bd_dat_state_t;
+
+static void bd_dat_free(bd_dat_manifest_t *m)
+{
+    if (!m) return;
+    free(m->meshes); free(m->textures); free(m);
+}
+
+static void *bd_dat_grow(void *items, size_t *cap, size_t item_size)
+{
+    size_t next = *cap ? *cap : 8u;
+    if (*cap) {
+        if (*cap > SIZE_MAX / 2u) return NULL;
+        next = *cap * 2u;
+    }
+    if (next > SIZE_MAX / item_size) return NULL;
+    void *grown = realloc(items, next * item_size);
+    if (!grown) return NULL;
+    *cap = next; return grown;
+}
+
+
+static char *bd_dat_word(char **rest)
+{
+    char *word = *rest;
+    while (isspace((unsigned char)*word)) ++word;
+    char *end = word;
+    while (*end && !isspace((unsigned char)*end)) ++end;
+    if (*end) *end++ = '\0';
+    *rest = end;
+    return word;
+}
+
+static bool bd_dat_parse_line(bd_dat_manifest_t *manifest, bd_dat_state_t *state, char *line)
+{
+    const char *keyword = bd_dat_word(&line);
+    bool begin = bd_equal(keyword, "Begin");
+    if (begin || bd_equal(keyword, "End")) {
+        const char *scope = bd_dat_word(&line);
+        if (bd_equal(scope, "MeshGroupList")) {
+            *state = (bd_dat_state_t){.list = begin ? BD_DAT_MESH_LIST : BD_DAT_NO_LIST};
+        } else if (bd_equal(scope, "TextureGroupList")) {
+            *state = (bd_dat_state_t){.list = begin ? BD_DAT_TEX_LIST : BD_DAT_NO_LIST};
+        } else if ((state->list == BD_DAT_MESH_LIST && bd_equal(scope, "MeshGroup")) ||
+                   (state->list == BD_DAT_TEX_LIST && bd_equal(scope, "TextureGroup"))) {
+            state->group_name[0] = state->tex_name[0] = '\0';
+            if (begin) (void)bd_quoted(line, "", state->group_name, sizeof state->group_name);
+        }
+        return true;
+    }
+
+    if (!state->group_name[0]) return true;
+    if (state->list == BD_DAT_MESH_LIST && bd_equal(keyword, "MeshName")) {
+        if (manifest->mesh_count == manifest->mesh_cap) {
+            void *grown = bd_dat_grow(manifest->meshes, &manifest->mesh_cap, sizeof *manifest->meshes);
+            if (!grown) return false;
+            manifest->meshes = grown;
+        }
+        bd_dat_mesh_map_t *entry = &manifest->meshes[manifest->mesh_count];
+        if (bd_quoted(line, "", entry->mesh_name, sizeof entry->mesh_name) && entry->mesh_name[0]) {
+            strcpy(entry->group_name, state->group_name);
+            ++manifest->mesh_count;
+        }
+    } else if (state->list == BD_DAT_TEX_LIST) {
+        if (bd_equal(keyword, "TextureName")) {
+            state->tex_name[0] = '\0';
+            (void)bd_quoted(line, "", state->tex_name, sizeof state->tex_name);
+        } else if (bd_equal(keyword, "FilePath") && state->tex_name[0]) {
+            if (manifest->tex_count == manifest->tex_cap) {
+                void *grown = bd_dat_grow(manifest->textures, &manifest->tex_cap, sizeof *manifest->textures);
+                if (!grown) return false;
+                manifest->textures = grown;
+            }
+            bd_dat_tex_map_t *entry = &manifest->textures[manifest->tex_count];
+            if (bd_quoted(line, "", entry->file_path, sizeof entry->file_path) && entry->file_path[0]) {
+                for (char *p = entry->file_path; *p; ++p)
+                    if (*p == '\\') *p = '/';
+                strcpy(entry->group_name, state->group_name);
+                strcpy(entry->tex_name, state->tex_name);
+                ++manifest->tex_count;
+            }
+            state->tex_name[0] = '\0';
+        }
+    }
+    return true;
+}
+
+static bd_dat_manifest_t *bd_dat_load(const char *data_dir, const char *creature_dir)
+{
+    char rel[BD_PATH_CAP], path[BD_PATH_CAP];
+    int n = snprintf(rel, sizeof rel, "Artwork/%s.dat", creature_dir);
+    if (n < 0 || (size_t)n >= sizeof rel || !bd_real_path(path, data_dir, rel)) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    bd_dat_manifest_t *manifest = calloc(1, sizeof *manifest);
+    if (!manifest) { fclose(f); return NULL; }
+    bd_dat_state_t state = {0};
+    char line[BD_PATH_CAP + 64];
+    size_t total = 0, len = 0;
+    bool skip = false;
+    int ch;
+    while ((ch = fgetc(f)) != EOF && ++total <= BD_DAT_SIZE_CAP) {
+        if (ch == '\r' || ch == '\n') {
+            if (len && !skip) {
+                line[len] = '\0';
+                if (!bd_dat_parse_line(manifest, &state, line)) { fclose(f); bd_dat_free(manifest); return NULL; }
+            }
+            if (skip) state.tex_name[0] = '\0';
+            len = 0;
+            skip = false;
+        } else if (!skip) {
+            if (!ch || len == sizeof line - 1) skip = true;
+            else line[len++] = (char)ch;
+        }
+    }
+    bool ok = total <= BD_DAT_SIZE_CAP && !ferror(f);
+    fclose(f);
+    if (!ok) { bd_dat_free(manifest); return NULL; }
+    if (skip) state.tex_name[0] = '\0';
+    if (len && !skip) {
+        line[len] = '\0';
+        if (!bd_dat_parse_line(manifest, &state, line)) { bd_dat_free(manifest); return NULL; }
+    }
+    return manifest;
+}
+
+static const char *bd_dat_find_group(const bd_dat_manifest_t *manifest, const char *mesh_name)
+{
+    if (!manifest || !*mesh_name) return NULL;
+    for (size_t i = 0; i < manifest->mesh_count; ++i)
+        if (bd_equal(manifest->meshes[i].mesh_name, mesh_name))
+            return manifest->meshes[i].group_name;
+    return NULL;
+}
+
+static void bd_load_mesh_texture_fallback(bd_pack_cache_t *cache, const bd_files_t *files,
+                                          const char *mesh_path,
+                                          const div_bd_mesh_t *mesh, uint32_t mesh_slot,
+                                          uint32_t idx, div_bd_texture_t *dst)
+{
+    const char *mesh_name = mesh->name;
+    for (unsigned pass = 0; *mesh_name && pass < 2 && !dst->rgba; ++pass) {
         for (size_t i = 0; i < files->tex_count && !dst->rgba; ++i) {
             const char *base = files->tex_paths[i];
             for (const char *p = base; *p; ++p)
@@ -1763,32 +2018,150 @@ static void bd_load_mesh_texture(const bd_files_t *files, const char *mesh_path,
                 stem[len - 1] == '2') stem[len - 4] = '\0';
             if (*stem && (pass == 0 ? bd_equal(stem, mesh_name) :
                 (bd_contains(mesh_name, stem) || bd_contains(stem, mesh_name)))) {
-                (void)div_bd_gr2_load_texture_file(files->tex_paths[i], idx, dst);
-                if (!dst->rgba) (void)div_bd_gr2_load_texture_file(files->tex_paths[i], 0, dst);
+                div_bd_gr2_tex_pack_t *pack = bd_pack_cache_get(cache, files->tex_paths[i]);
+                if (!pack) continue;
+                (void)div_bd_gr2_tex_pack_load_index(pack, idx, dst);
+                if (!dst->rgba && idx) (void)div_bd_gr2_tex_pack_load_index(pack, 0, dst);
             }
-        }
         }
     }
     if (!dst->rgba && mesh_path && *mesh_path)
-        (void)div_bd_gr2_load_texture_file(mesh_path, idx, dst);
-    for (size_t i = 0; i < files->tex_count && !dst->rgba; ++i) {
-        (void)div_bd_gr2_load_texture_file(files->tex_paths[i], idx, dst);
-    }
+        (void)div_bd_gr2_tex_pack_load_index(bd_pack_cache_get(cache, mesh_path), idx, dst);
+    for (size_t i = 0; i < files->tex_count && !dst->rgba; ++i)
+        (void)div_bd_gr2_tex_pack_load_index(bd_pack_cache_get(cache, files->tex_paths[i]), idx, dst);
     if (!dst->rgba && files->tex_count > 1 && mesh_slot < files->tex_count)
-        (void)div_bd_gr2_load_texture_file(files->tex_paths[mesh_slot], 0, dst);
+        (void)div_bd_gr2_tex_pack_load_index(bd_pack_cache_get(cache, files->tex_paths[mesh_slot]), 0, dst);
     if (!dst->rgba) {
         for (size_t i = 0; i < files->tex_count && !dst->rgba; ++i)
-            (void)div_bd_gr2_load_texture_file(files->tex_paths[i], 0, dst);
+            (void)div_bd_gr2_tex_pack_load_index(bd_pack_cache_get(cache, files->tex_paths[i]), 0, dst);
         if (!dst->rgba && mesh_path && *mesh_path)
-            (void)div_bd_gr2_load_texture_file(mesh_path, 0, dst);
+            (void)div_bd_gr2_tex_pack_load_index(bd_pack_cache_get(cache, mesh_path), 0, dst);
     }
 }
+static void bd_match_material_textures(bd_pack_cache_t *cache, bd_creature_cache_t *c,
+                                       const bd_files_t *candidates, const char *path,
+                                       const div_bd_mesh_material_t *mats, bool explicit_file)
+{
+    size_t i = 0;
+    while (i < candidates->tex_count && strcmp(candidates->tex_paths[i], path)) ++i;
+    size_t path_count = candidates->tex_count + (i == candidates->tex_count);
+    for (uint32_t k = 0; k < c->count; ++k) {
+        const char *name = explicit_file ? mats[k].texture_from_file : mats[k].material_name;
+        if (!name || !*name) continue;
+        if (!explicit_file && (c->textures[k].rgba ||
+            (mats[k].texture_from_file && bd_equal(name, mats[k].texture_from_file)))) continue;
+        uint32_t best_rank = UINT32_MAX;
+        for (size_t i = 0; i < path_count && best_rank; ++i) {
+            const char *candidate = i < candidates->tex_count ? candidates->tex_paths[i] : path;
+            div_bd_gr2_tex_pack_t *pack = bd_pack_cache_get(cache, candidate);
+            if (!pack) continue;
+            div_bd_texture_t cand;
+            uint32_t rank;
+            if (div_bd_gr2_tex_pack_match(pack, &name, 1u, best_rank, &rank, &cand) == DIV_OK) {
+                div_bd_texture_free(&c->textures[k]);
+                c->textures[k] = cand;
+                best_rank = rank;
+            }
+        }
+    }
+}
+
+static void bd_match_dat_textures(bd_pack_cache_t *cache, bd_creature_cache_t *c,
+                                  const bd_dat_manifest_t *manifest, const char *data_dir)
+{
+    /* Groups contain multiple skin variants; unresolved meshes (e.g. "grey")
+       receive the first exact match, or basename match, in manifest order. */
+    if (!manifest || !manifest->tex_count || !c->count) return;
+    const char *groups[8] = {0};
+    uint32_t dat_best_base[8] = {2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u};
+    uint32_t remaining = 0;
+    for (uint32_t k = 0; k < c->count; ++k) {
+        if (c->textures[k].rgba) {
+            dat_best_base[k] = 0u;
+        } else {
+            groups[k] = bd_dat_find_group(manifest, c->meshes[k].name);
+            ++remaining;
+        }
+    }
+    if (!remaining) return;
+
+    size_t tex_count = manifest->tex_count, rel_count = 0;
+    if (tex_count > SIZE_MAX / sizeof(size_t)) return;
+    size_t *rel = malloc(tex_count * sizeof *rel);
+    if (!rel) return;
+    for (size_t j = 0; j < tex_count; ++j) {
+        for (uint32_t k = 0; k < c->count; ++k) {
+            if (groups[k] && bd_equal(groups[k], manifest->textures[j].group_name)) {
+                rel[rel_count++] = j;
+                break;
+            }
+        }
+    }
+
+    size_t cap = 1;
+    if (!rel_count || rel_count > SIZE_MAX / 2u || rel_count > SIZE_MAX / sizeof(bd_dat_path_t)) {
+        free(rel);
+        return;
+    }
+    size_t needed = rel_count * 2u;
+    while (cap < needed && cap <= SIZE_MAX / 2u) cap *= 2u;
+    if (cap < needed || cap > SIZE_MAX / sizeof(size_t)) {
+        free(rel);
+        return;
+    }
+    size_t *raw_slots = malloc(cap * sizeof *raw_slots);
+    bd_dat_path_t *paths = malloc(rel_count * sizeof *paths);
+    if (raw_slots && paths) {
+        size_t raw_count = 0;
+        for (size_t i = 0; i < cap; ++i) raw_slots[i] = SIZE_MAX;
+        for (size_t i = 0; i < rel_count && remaining; ++i) {
+            size_t j = rel[i];
+            const bd_dat_tex_map_t *entry = &manifest->textures[j];
+            const char *raw = entry->file_path;
+            size_t slot = (size_t)bd_fnv1a(raw) & (cap - 1u);
+            while (raw_slots[slot] != SIZE_MAX &&
+                   strcmp(raw, manifest->textures[paths[raw_slots[slot]].raw_j].file_path))
+                slot = (slot + 1u) & (cap - 1u);
+            if (raw_slots[slot] == SIZE_MAX) {
+                raw_slots[slot] = raw_count;
+                paths[raw_count].raw_j = j;
+                if (!*raw || !bd_real_path(paths[raw_count].path, data_dir, raw))
+                    paths[raw_count].path[0] = '\0';
+                ++raw_count;
+            }
+            const char *resolved = paths[raw_slots[slot]].path;
+            if (!resolved[0]) continue;
+
+            div_bd_gr2_tex_pack_t *pack = NULL;
+            for (uint32_t k = 0; k < c->count; ++k) {
+                if (!dat_best_base[k] || !groups[k] || !bd_equal(groups[k], entry->group_name)) continue;
+                if (!pack) pack = bd_pack_cache_get(cache, resolved);
+                if (!pack) break;
+                const char *tn = entry->tex_name;
+                uint32_t rank;
+                div_bd_texture_t cand;
+                if (div_bd_gr2_tex_pack_match(pack, &tn, 1u, dat_best_base[k] == 1u ? 1u : 2u,
+                                              &rank, &cand) == DIV_OK) {
+                    div_bd_texture_free(&c->textures[k]);
+                    c->textures[k] = cand;
+                    dat_best_base[k] = rank & 1u;
+                    if (!dat_best_base[k]) --remaining;
+                }
+            }
+        }
+    }
+    free(paths);
+    free(raw_slots);
+    free(rel);
+}
+
 static div_status_t bd_creature_load(bd_creature_cache_t *c, const char *data_dir, const char *creature_dir)
 {
     char rel[BD_PATH_CAP], folder[BD_PATH_CAP], path[BD_PATH_CAP], texdir[BD_PATH_CAP];
     int n = snprintf(rel, sizeof rel, "Artwork/%s", creature_dir);
     bd_files_t files = {0}; bool have_folder = n >= 0 && (size_t)n < sizeof rel && bd_real_path(folder, data_dir, rel);
     if (have_folder) {
+        bd_dat_manifest_t *manifest = bd_dat_load(data_dir, creature_dir);
         bd_scan(folder, &files, false, bd_contains(creature_dir, "woman"));
         bd_files_t textures = {0};
         n = snprintf(rel, sizeof rel, "Artwork/%s/Textures", creature_dir);
@@ -1830,8 +2203,19 @@ static div_status_t bd_creature_load(bd_creature_cache_t *c, const char *data_di
                         }
                     }
                 }
-                for (uint32_t k = 0; k < c->count; ++k)
-                    bd_load_mesh_texture(&candidates, path, c->meshes[k].name, k, ordinals[k], &c->textures[k]);
+                div_bd_mesh_material_t mats[8] = {0};
+                (void)div_bd_gr2_load_mesh_materials_file(path, ordinals, c->count, mats);
+                bd_pack_cache_t cache = {0};
+                bd_match_material_textures(&cache, c, &candidates, path, mats, true);
+                bd_match_material_textures(&cache, c, &candidates, path, mats, false);
+                bd_match_dat_textures(&cache, c, manifest, data_dir);
+                for (uint32_t k = 0; k < c->count; ++k) {
+                    if (!c->textures[k].rgba)
+                        bd_load_mesh_texture_fallback(&cache, &candidates, path, &c->meshes[k],
+                                                      k, ordinals[k], &c->textures[k]);
+                    div_bd_mesh_material_free(&mats[k]);
+                }
+                bd_pack_cache_free(&cache);
                 (void)div_bd_gr2_load_skeleton_file(path, &c->skel);
                 if (!c->count) div_bd_gr2_free_skeleton(&c->skel);
             }
@@ -1843,6 +2227,7 @@ static div_status_t bd_creature_load(bd_creature_cache_t *c, const char *data_di
                         div_bd_gr2_load_anim_file(path, &c->anims[i]) == DIV_OK) break;
         }
         free(candidates.tex_paths);
+        bd_dat_free(manifest);
     }
     free(files.meshes);
     free(files.mesh_ranks);

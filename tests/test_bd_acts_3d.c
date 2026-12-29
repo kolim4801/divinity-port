@@ -291,6 +291,230 @@ static void test_gr2_batch_helper_filter(void)
     for (uint32_t i = 0; i < count; ++i) div_bd_gr2_free_mesh(&meshes[i]);
 }
 
+static char material_dir[512], material_path[544];
+
+static void remove_material_fixture(void)
+{
+    if (material_path[0]) (void)remove(material_path);
+    if (material_dir[0]) {
+#ifdef _WIN32
+        (void)_rmdir(material_dir);
+#else
+        (void)rmdir(material_dir);
+#endif
+    }
+}
+
+static void test_gr2_material_texture_names(void)
+{
+    enum { SECTION_SIZE = 4096, FIX_CAPACITY = 128,
+           ROOT = 1504, MAPS = 1632, TEXTURES = 1648,
+           IMAGES = 1696, MIPS = 1712, LAYOUT = 1728,
+           PIXELS = 1764, VD = 1780, VERTICES = 1788,
+           TOPOLOGY = 1824, INDICES = 1832, MESHES = 1844,
+           BINDINGS = 1904, MATERIALS = 1920 };
+    uint8_t bytes[GR2_PAYLOAD + SECTION_SIZE + FIX_CAPACITY * 12] = {0};
+    uint8_t *section = bytes + GR2_PAYLOAD, *fixes = section + SECTION_SIZE;
+    uint32_t fix_count = 0, end = MATERIALS + 5 * 16;
+    const uint8_t magic[] = {0xb8,0x67,0xb0,0xca,0xf8,0x6d,0xb1,0x0f,
+                             0x84,0x72,0x8c,0x7e,0x5e,0x19,0x00,0x1e};
+    memcpy(bytes, magic, sizeof magic);
+    write_le32(bytes + 16, GR2_PAYLOAD);
+    write_le32(bytes + 32, 6);
+    write_le32(bytes + 44, GR2_SECTIONS_OFFSET);
+    write_le32(bytes + 48, 1);
+    write_le32(bytes + 64, ROOT);
+    write_le32(bytes + GR2_TABLE + 4, GR2_PAYLOAD);
+    write_le32(bytes + GR2_TABLE + 8, SECTION_SIZE);
+    write_le32(bytes + GR2_TABLE + 12, SECTION_SIZE);
+    write_le32(bytes + GR2_TABLE + 28, GR2_PAYLOAD + SECTION_SIZE);
+
+    /* Descriptors are 32-byte members followed by a zero member. */
+    batch_field(section, fixes, &fix_count, &end, 0, 3, "Meshes", 96, 0);
+    batch_field(section, fixes, &fix_count, &end, 32, 3, "Textures", 800, 0);
+    batch_field(section, fixes, &fix_count, &end, 96, 8, "Name", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 128, 3, "MaterialBindings", 256, 0);
+    batch_field(section, fixes, &fix_count, &end, 160, 2, "PrimaryVertexData", 384, 0);
+    batch_field(section, fixes, &fix_count, &end, 192, 2, "PrimaryTopology", 512, 0);
+    batch_field(section, fixes, &fix_count, &end, 256, 2, "Material", 608, 0);
+    batch_field(section, fixes, &fix_count, &end, 384, 3, "Vertices", 448, 0);
+    batch_field(section, fixes, &fix_count, &end, 448, 10, "Position", 0, 3);
+    batch_field(section, fixes, &fix_count, &end, 512, 3, "Indices", 320, 0);
+    batch_field(section, fixes, &fix_count, &end, 320, 20, "Index", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 608, 8, "Name", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 640, 2, "Texture", 800, 0);
+    batch_field(section, fixes, &fix_count, &end, 672, 3, "Maps", 992, 0);
+    batch_field(section, fixes, &fix_count, &end, 992, 8, "Usage", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 1024, 2, "Material", 608, 0);
+    batch_field(section, fixes, &fix_count, &end, 800, 8, "FromFileName", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 832, 20, "Width", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 864, 20, "Height", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 896, 2, "Layout", 1088, 0);
+    batch_field(section, fixes, &fix_count, &end, 928, 3, "Images", 1248, 0);
+    batch_field(section, fixes, &fix_count, &end, 1088, 20, "BytesPerPixel", 0, 0);
+    batch_field(section, fixes, &fix_count, &end, 1120, 20, "BitsForComponent", 0, 4);
+    batch_field(section, fixes, &fix_count, &end, 1152, 20, "ShiftForComponent", 0, 4);
+    batch_field(section, fixes, &fix_count, &end, 1248, 3, "MIPLevels", 1312, 0);
+    batch_field(section, fixes, &fix_count, &end, 1312, 3, "PixelBytes", 1376, 0);
+    batch_field(section, fixes, &fix_count, &end, 1376, 12, "Byte", 0, 0);
+
+    write_le32(section + ROOT, 3);
+    batch_fix(fixes, &fix_count, ROOT + 4, MESHES);
+    write_le32(section + ROOT + 8, 2);
+    batch_fix(fixes, &fix_count, ROOT + 12, TEXTURES);
+    const char *mesh_names[] = {"crit_wing", "crit_head", "crit_claw"};
+    char head_path[160 + sizeof "/head.tga"], wing_path[520 + sizeof "\\wing .tga"];
+    memset(head_path, 'A', 160);
+    memcpy(head_path + 160, "/head.tga", sizeof "/head.tga");
+    memset(wing_path, 'b', 520);
+    memcpy(wing_path + 520, "\\wing .tga", sizeof "\\wing .tga");
+    const char *texture_names[] = {head_path, wing_path};
+    for (uint32_t i = 0; i < 3; ++i) {
+        uint32_t mesh = MESHES + 20 * i;
+        batch_fix(fixes, &fix_count, mesh, batch_string(section, &end, mesh_names[i]));
+        write_le32(section + mesh + 4, i == 0 ? 2 : 1);
+        batch_fix(fixes, &fix_count, mesh + 8, BINDINGS + 4 * (i ? i + 1 : 0));
+        batch_fix(fixes, &fix_count, mesh + 12, VD);
+        batch_fix(fixes, &fix_count, mesh + 16, TOPOLOGY);
+        batch_fix(fixes, &fix_count, BINDINGS + 4 * (i + 1), MATERIALS + 16 * i);
+    }
+    batch_fix(fixes, &fix_count, BINDINGS, MATERIALS + 32);
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint32_t texture = TEXTURES + 24 * i;
+        batch_fix(fixes, &fix_count, texture, batch_string(section, &end, texture_names[i]));
+        write_le32(section + texture + 4, 2);
+        write_le32(section + texture + 8, 2);
+        batch_fix(fixes, &fix_count, texture + 12, LAYOUT);
+        write_le32(section + texture + 16, 1);
+        batch_fix(fixes, &fix_count, texture + 20, IMAGES + 8 * i);
+        write_le32(section + IMAGES + 8 * i, 1);
+        batch_fix(fixes, &fix_count, IMAGES + 8 * i + 4, MIPS + 8 * i);
+        write_le32(section + MIPS + 8 * i, 8);
+        batch_fix(fixes, &fix_count, MIPS + 8 * i + 4, PIXELS + 8 * i);
+        for (uint32_t p = 0; p < 4; ++p) {
+            section[PIXELS + 8 * i + 2 * p] = i ? 0x1f : 0;
+            section[PIXELS + 8 * i + 2 * p + 1] = i ? 0 : 0xf8;
+        }
+    }
+    batch_fix(fixes, &fix_count, MATERIALS, batch_string(section, &end, "mat_wing"));
+    batch_fix(fixes, &fix_count, MATERIALS + 4, TEXTURES);
+    write_le32(section + MATERIALS + 8, 2);
+    batch_fix(fixes, &fix_count, MATERIALS + 12, MAPS);
+    batch_fix(fixes, &fix_count, MATERIALS + 16, batch_string(section, &end, "mat_head"));
+    batch_fix(fixes, &fix_count, MATERIALS + 20, TEXTURES);
+    write_le32(section + MATERIALS + 24, 1);
+    batch_fix(fixes, &fix_count, MATERIALS + 28, MAPS);
+    batch_fix(fixes, &fix_count, MATERIALS + 32, batch_string(section, &end, "mat_claw"));
+    write_le32(section + MATERIALS + 40, 1);
+    batch_fix(fixes, &fix_count, MATERIALS + 44, MAPS);
+    batch_fix(fixes, &fix_count, MAPS, batch_string(section, &end, "Specular"));
+    batch_fix(fixes, &fix_count, MAPS + 4, MATERIALS + 48);
+    batch_fix(fixes, &fix_count, MAPS + 8, batch_string(section, &end, "diffuse COLOR"));
+    batch_fix(fixes, &fix_count, MAPS + 12, MATERIALS + 64);
+    /* A third texture object supplies the specular map's filename. */
+    batch_fix(fixes, &fix_count, MATERIALS + 52, 1440);
+    batch_fix(fixes, &fix_count, 1440, batch_string(section, &end, "spec.tga"));
+    batch_fix(fixes, &fix_count, MATERIALS + 68, TEXTURES + 24);
+    write_le32(section + LAYOUT, 2);
+    write_le32(section + LAYOUT + 4, 5);
+    write_le32(section + LAYOUT + 8, 6);
+    write_le32(section + LAYOUT + 12, 5);
+    write_le32(section + LAYOUT + 20, 11);
+    write_le32(section + LAYOUT + 24, 5);
+    write_le32(section + VD, 3);
+    batch_fix(fixes, &fix_count, VD + 4, VERTICES);
+    write_le32(section + VERTICES + 12, 0x3f800000u);
+    write_le32(section + VERTICES + 28, 0x3f800000u);
+    write_le32(section + TOPOLOGY, 3);
+    batch_fix(fixes, &fix_count, TOPOLOGY + 4, INDICES);
+    write_le32(section + INDICES + 4, 1);
+    write_le32(section + INDICES + 8, 2);
+    CHECK(end <= SECTION_SIZE && fix_count <= FIX_CAPACITY);
+    uint32_t size = GR2_PAYLOAD + SECTION_SIZE + fix_count * 12;
+    write_le32(bytes + 36, size);
+    write_le32(bytes + GR2_TABLE + 32, fix_count);
+
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = ".";
+#ifdef _WIN32
+    long pid = (long)_getpid();
+#else
+    long pid = (long)getpid();
+#endif
+    int n = snprintf(material_dir, sizeof material_dir, "%s/bd_material_%ld", tmp, pid);
+    CHECK(n > 0 && (size_t)n < sizeof material_dir);
+#ifdef _WIN32
+    CHECK(_mkdir(material_dir) == 0);
+#else
+    CHECK(mkdir(material_dir, 0700) == 0);
+#endif
+    CHECK(atexit(remove_material_fixture) == 0);
+    n = snprintf(material_path, sizeof material_path, "%s/fixture.gr2", material_dir);
+    CHECK(n > 0 && (size_t)n < sizeof material_path);
+    FILE *file = fopen(material_path, "wbx");
+    CHECK(file != NULL);
+    CHECK(fwrite(bytes, 1, size, file) == size);
+    CHECK(fclose(file) == 0);
+    div_bd_mesh_material_t materials[3] = {0};
+    const uint32_t ordinals[3] = {0, 1, 2};
+    OK(div_bd_gr2_load_mesh_materials_file(material_path, ordinals, 3, materials));
+    CHECK(materials[0].material_name && strcmp(materials[0].material_name, "mat_wing") == 0);
+    CHECK(materials[0].texture_from_file && strcmp(materials[0].texture_from_file, wing_path) == 0);
+    CHECK(materials[1].material_name && strcmp(materials[1].material_name, "mat_head") == 0);
+    CHECK(materials[1].texture_from_file && strcmp(materials[1].texture_from_file, head_path) == 0);
+    CHECK(materials[2].material_name && strcmp(materials[2].material_name, "mat_claw") == 0);
+    CHECK(!materials[2].texture_from_file || !materials[2].texture_from_file[0]);
+    for (uint32_t i = 0; i < 3; ++i) div_bd_mesh_material_free(&materials[i]);
+    const char *red_names[] = {head_path};
+    const char *blue_names[] = {"missing.tga", "wing.tga"};
+    div_bd_gr2_tex_pack_t *pack = NULL;
+    div_bd_texture_t pack_tex = {0};
+    uint32_t pack_rank = UINT32_MAX;
+    OK(div_bd_gr2_tex_pack_open(material_path, &pack));
+    CHECK(pack != NULL);
+    OK(div_bd_gr2_tex_pack_match(pack, red_names, 1u, UINT32_MAX, &pack_rank, &pack_tex));
+    CHECK(pack_rank == 0u && pack_tex.rgba && pack_tex.rgba[0] == 255 && pack_tex.rgba[2] == 0);
+    div_bd_texture_free(&pack_tex);
+    OK(div_bd_gr2_tex_pack_match(pack, blue_names, 2u, UINT32_MAX, &pack_rank, &pack_tex));
+    CHECK(pack_rank == 3u && pack_tex.rgba && pack_tex.rgba[0] == 0 && pack_tex.rgba[2] == 255);
+    div_bd_texture_free(&pack_tex);
+    OK(div_bd_gr2_tex_pack_load_index(pack, 0u, &pack_tex));
+    CHECK(pack_tex.rgba && pack_tex.rgba[0] == 255 && pack_tex.rgba[2] == 0);
+    div_bd_texture_free(&pack_tex);
+    div_bd_gr2_tex_pack_close(pack);
+    div_bd_texture_t texture = {0};
+    head_path[0] = 'a';
+    OK(div_bd_gr2_load_texture_by_name_ex_file(material_path, head_path, true, &texture));
+    CHECK(texture.rgba[0] == 255 && texture.rgba[2] == 0);
+    div_bd_texture_free(&texture);
+    char backslash_head_path[sizeof head_path];
+    memcpy(backslash_head_path, head_path, sizeof head_path);
+    for (char *p = backslash_head_path; *p; ++p)
+        if (*p == '/') *p = '\\';
+    OK(div_bd_gr2_load_texture_by_name_ex_file(material_path, backslash_head_path, true, &texture));
+    CHECK(texture.rgba[0] == 255 && texture.rgba[2] == 0);
+    div_bd_texture_free(&texture);
+    CHECK(div_bd_gr2_load_texture_by_name_ex_file(material_path, "head.tga", true, &texture) == DIV_ERR_INVALID);
+    OK(div_bd_gr2_load_texture_by_name_file(material_path, "wing.tga", &texture));
+    CHECK(texture.rgba[2] == 255 && texture.rgba[0] == 0);
+    div_bd_texture_free(&texture);
+    const char *match_names[] = {"missing.tga", "wing.tga"};
+    uint32_t rank = 0;
+    OK(div_bd_gr2_load_texture_match_file(material_path, match_names, 2u, UINT32_MAX, &rank, &texture));
+    CHECK(rank == 3u && texture.rgba[2] == 255 && texture.rgba[0] == 0);
+    div_bd_texture_free(&texture);
+    CHECK(div_bd_gr2_load_texture_by_name_file(material_path, "missing.tga", &texture) == DIV_ERR_INVALID);
+    div_bd_texture_free(&texture);
+    CHECK(remove(material_path) == 0);
+    material_path[0] = '\0';
+#ifdef _WIN32
+    CHECK(_rmdir(material_dir) == 0);
+#else
+    CHECK(rmdir(material_dir) == 0);
+#endif
+    material_dir[0] = '\0';
+}
+
 static void test_joint_palette(void)
 {
     enum { BONE_COUNT = 36 };
@@ -628,6 +852,7 @@ int main(void)
     test_textured_mesh_and_ring();
     test_gr2();
     test_gr2_batch_helper_filter();
+    test_gr2_material_texture_names();
     test_joint_palette();
     test_act_staging();
     test_render_and_png();
