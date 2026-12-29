@@ -2342,16 +2342,13 @@ static void reload_map_retail_assets(play_t *p, div_world_scene_t *scene,
 static void seed_retail_campaign_state(const play_t *p, div_world_sim_t *sim,
                                        div_story_runtime_t *story, bool import_retail_items)
 {
-    /* When importing a retail save, also pull named items into free inventory slots. */
+    /* When importing a retail save, merge stackable items and add imported gear into free slots. */
     if (import_retail_items && p->retail_pop.item_count > 0u) {
-        for (uint32_t k = 0; k < p->retail_pop.item_count && div_world_sim_total_items(sim) < DIV_SIM_TOTAL_ITEMS; ++k) {
+        for (uint32_t k = 0; k < p->retail_pop.item_count; ++k) {
             const div_retail_item_rec_t *ri = &p->retail_pop.items[k];
-            bool exists = false;
-            for (uint32_t j = 0; j < div_world_sim_total_items(sim); ++j) {
-                const div_sim_item_t *item = div_world_sim_item_at_const(sim, j);
-                if (item && strcmp(item->name, ri->name) == 0) { exists = true; break; }
-            }
-            if (!exists) div_world_sim_add_item(sim, ri->kind ? ri->kind : DIV_ITEM_MISC, ri->name, ri->qty > 0 ? ri->qty : 1, ri->value);
+            if (!ri->name[0]) continue;
+            div_world_sim_add_item(sim, ri->kind ? ri->kind : DIV_ITEM_MISC,
+                                   ri->name, ri->qty > 0 ? ri->qty : 1, ri->value);
         }
     }
     if (p->retail_data.itemgen.count > 0u && sim->merchant_item_count < DIV_SIM_MAX_MERCHANT_ITEMS) {
