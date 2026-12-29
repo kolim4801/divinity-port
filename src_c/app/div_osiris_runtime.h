@@ -52,6 +52,11 @@ typedef struct {
 } div_osi_rt_defdlg_t;
 
 typedef enum { DIV_OSI_Q_FALSE = 0, DIV_OSI_Q_TRUE = 1, DIV_OSI_Q_UNKNOWN = 2 } div_osi_query_res_t;
+/* Represents string arguments known only by digest (legacy DVOS1/DVOS2 saves
+ * or digest-only asserted facts) or bound strings emitted by relational actions
+ * that are at least sizeof(val.str) bytes (512 or more). Carries the case-folded
+ * SHA-256 digest and exact byte length (digest_len), preserving argument slot
+ * alignment without truncating identifiers. */
 #define DIV_OSI_RT_VAL_DIGEST 250u
 typedef struct {
     uint8_t kind;
@@ -134,8 +139,11 @@ const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, con
  * present or fact storage is full. Non-empty strings shorter than
  * DIV_OSI_RT_FACT_STR_CAP always use their dedicated fact_sarg0[slot] buffer
  * without pool contention. Strings at least that long use the runtime's inline
- * DIV_OSI_RT_FACT_LONG_POOL_BYTES (512 KiB) POD pool. Init, deserialize, rollback,
- * and freeing the runtime reclaim pool space automatically. */
+ * DIV_OSI_RT_FACT_LONG_POOL_BYTES (512 KiB) POD pool and fall back to digest-only
+ * storage (sarg0_off = 0) if the pool lacks space. Relational DB assertions
+ * through div_osiris_rt_fire_event variants still return DIV_OSI_RT_FIRE_OOM
+ * when the pool lacks space. Init, deserialize, rollback, and freeing the
+ * runtime reclaim pool space automatically. */
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0);
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
 /* Propositional 3-valued Kleene RETE evaluation treats RelOp and named external

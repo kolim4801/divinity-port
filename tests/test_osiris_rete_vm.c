@@ -1067,16 +1067,23 @@ static void test_fact_pool_boundary(div_osiris_runtime_t *rt, div_osiris_runtime
     memset(text, 'x', capacity);
     text[capacity] = '\0';
     div_osiris_rt_init(rt);
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_TooLarge", text, 0));
+    CHECK(rt->fact_count == 1u && rt->facts[0].sarg0_off == 0u);
+    CHECK(rt->facts[0].sarg0_len == capacity && rt->fact_sarg0_long_used == 0u);
     CHECK(!div_osiris_rt_assert_fact(rt, "DB_TooLarge", text, 0));
-    CHECK(rt->fact_count == 0u && rt->fact_sarg0_long_used == 0u);
+    size_t written = 0u;
+    CHECK(div_osiris_rt_serialize(rt, buf, limit, &written) == DIV_OK);
+    CHECK(div_osiris_rt_deserialize(dst, buf, written) == DIV_OK);
+    CHECK(dst->fact_count == 1u && dst->facts[0].sarg0_off == 0u);
+    CHECK(dst->facts[0].sarg0_len == capacity && dst->fact_sarg0_long_used == 0u);
+
+    div_osiris_rt_init(rt);
     text[capacity - 1u] = '\0';
     CHECK(div_osiris_rt_assert_fact(rt, "DB_Full", text, 0));
     CHECK(rt->fact_sarg0_long_used == capacity);
     CHECK(rt->facts[0].sarg0_off == 16u);
     CHECK(strcmp(checked_fact_string(rt, 0u), text) == 0);
     memcpy(dst, rt, sizeof(*rt));
-    CHECK(!div_osiris_rt_assert_fact(rt, "DB_Extra", long_arg, 0));
-    CHECK(memcmp(rt, dst, sizeof(*rt)) == 0);
     div_osiris_rete_node_t node = { .id = 1u, .node_type = 1u, .node_arity = 1u, .name = "DB_Extra" };
     div_osiris_story_db_t db = { .rete_graph = &node, .parsed_rete_count = 1u };
     div_osiris_adapter_t adapter = { .id = 1u };
@@ -1085,23 +1092,29 @@ static void test_fact_pool_boundary(div_osiris_runtime_t *rt, div_osiris_runtime
     CHECK(div_osiris_rt_fire_event(rt, &rel_db, "DB_Extra", long_arg, 0, NULL, 0u) == DIV_OSI_RT_FIRE_OOM);
     CHECK(memcmp(rt, dst, sizeof(*rt)) == 0);
 
-    CHECK(div_osiris_rt_assert_fact(rt, "DB_Extra", "x", 0));
-    CHECK(rt->fact_count == 2u && rt->facts[1].sarg0_off == 1u);
-    CHECK(strcmp(checked_fact_string(rt, 1u), "x") == 0);
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_ExtraLong", long_arg, 0));
+    CHECK(rt->fact_count == 2u && rt->facts[1].sarg0_off == 0u);
+    CHECK(rt->facts[1].sarg0_len == DIV_OSI_RT_FACT_STR_CAP);
     CHECK(rt->fact_sarg0_long_used == capacity);
     CHECK(memcmp(rt->fact_sarg0_long, text, capacity) == 0);
+    CHECK(!div_osiris_rt_assert_fact(rt, "DB_ExtraLong", long_arg, 0));
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Extra", "x", 0));
+    CHECK(rt->fact_count == 3u && rt->facts[2].sarg0_off == 1u);
+    CHECK(strcmp(checked_fact_string(rt, 2u), "x") == 0);
     CHECK(div_osiris_rt_assert_fact(rt, "DB_Empty", "", 0));
     CHECK(div_osiris_rt_assert_fact(rt, "DB_Integer", NULL, 1));
     CHECK(div_osiris_rt_set_flag(rt, "ExtraFlag", 1));
     CHECK(div_osiris_rt_set_default_dialog(rt, "ExtraNpc", "ExtraDialog"));
     CHECK(rt->fact_sarg0_long_used == capacity);
-    size_t written = 0u;
     CHECK(div_osiris_rt_serialize(rt, buf, limit, &written) == DIV_OK && written <= limit);
     CHECK(div_osiris_rt_deserialize(NULL, buf, written) == DIV_OK);
     CHECK(div_osiris_rt_deserialize_v3(dst, buf, written) == DIV_OK);
-    CHECK(dst->fact_sarg0_long_used == capacity);
+    CHECK(dst->fact_count == 5u && dst->fact_sarg0_long_used == capacity);
+    CHECK(dst->facts[0].sarg0_off == 16u);
     CHECK(strcmp(checked_fact_string(dst, 0u), text) == 0);
-    CHECK(strcmp(checked_fact_string(dst, 1u), "x") == 0);
+    CHECK(dst->facts[1].sarg0_off == 0u && dst->facts[1].sarg0_len == DIV_OSI_RT_FACT_STR_CAP);
+    CHECK(dst->facts[2].sarg0_off == 1u);
+    CHECK(strcmp(checked_fact_string(dst, 2u), "x") == 0);
 
     div_osiris_rt_init(rt);
     CHECK(rt->fact_sarg0_long_used == 0u);
@@ -1757,6 +1770,57 @@ static void test_relational_queries(void)
     test_pooled_serialization(&rt, &copy, over_str);
     test_empty_tuple_serialization(&rt, &copy);
     test_fact_pool_boundary(&rt, &copy);
+    {
+        char strings[] = "\0Action\0ConstArg1";
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 2u, .node_type = 1u, .node_arity = 1u, .name = "DB_BoundString" },
+            { .id = 3u, .node_type = 4u, .left_id = 2u, .right_id = 1u },
+            { .id = 4u, .node_type = 7u, .left_id = 3u, .action_count = 1u }
+        };
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 3u };
+        div_osiris_rete_action_arg_t args[] = {
+            { .is_var = 1u, .var_slot = 0u },
+            { .val = { .kind = DIV_OSI_VAL_STR, .str_off = 8u } },
+            { .is_var = 1u, .var_slot = 0u }
+        };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 4u,
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = args,
+            .rete_action_arg_count = 3u, .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
+        div_osi_rt_action_t acts[1];
+        char s511[512];
+        memset(s511, 'Z', sizeof(s511) - 1u);
+        s511[sizeof(s511) - 1u] = '\0';
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_BoundString", s511, 0));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(acts[0].arg_count == 3u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_STR && strcmp(acts[0].args[0].str, s511) == 0);
+        CHECK(strcmp(acts[0].arg0, s511) == 0);
+        CHECK(acts[0].args[1].kind == DIV_OSI_VAL_STR && strcmp(acts[0].args[1].str, "ConstArg1") == 0);
+        CHECK(strcmp(acts[0].arg1, "ConstArg1") == 0);
+        CHECK(acts[0].args[2].kind == DIV_OSI_VAL_STR && strcmp(acts[0].args[2].str, s511) == 0);
+        CHECK(acts[0].extra_arg_count == 1u);
+
+        char s512[513];
+        memcpy(s512, s511, sizeof(s511) - 1u);
+        s512[511] = 'z';
+        s512[512] = '\0';
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_BoundString", s512, 0));
+        CHECK(rt.facts[0].sarg0_off == 16u && strcmp(rt.fact_sarg0_long, s512) == 0);
+        const uint8_t *fact_digest = rt.facts[0].sarg0_sha256;
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(acts[0].arg_count == 3u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_RT_VAL_DIGEST && acts[0].args[0].digest_len == strlen(s512));
+        CHECK(memcmp(acts[0].args[0].digest, fact_digest, 32u) == 0);
+        CHECK(acts[0].args[0].str[0] == '\0' && acts[0].arg0[0] == '\0');
+        CHECK(acts[0].args[1].kind == DIV_OSI_VAL_STR && strcmp(acts[0].args[1].str, "ConstArg1") == 0);
+        CHECK(strcmp(acts[0].arg1, "ConstArg1") == 0);
+        CHECK(acts[0].args[2].kind == DIV_OSI_RT_VAL_DIGEST && acts[0].args[2].digest_len == strlen(s512));
+        CHECK(memcmp(acts[0].args[2].digest, fact_digest, 32u) == 0);
+        CHECK(acts[0].extra_arg_count == 1u);
+    }
     {
         div_osiris_rete_node_t nodes[37] = {0};
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "DB_Rollback" };

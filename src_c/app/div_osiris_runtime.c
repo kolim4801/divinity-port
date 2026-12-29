@@ -947,7 +947,7 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0)
 {
     uint8_t kind = ((!sarg0 || !sarg0[0]) && iarg0 == 0) ? FACT_LEGACY : FACT_PARAM;
-    return assert_fact_slot(rt, pred, sarg0, iarg0, kind, false, true, false,
+    return assert_fact_slot(rt, pred, sarg0, iarg0, kind, false, true, true,
                             NULL, NULL, NULL, NULL, NULL, NULL, NULL) == 1;
 }
 
@@ -3509,17 +3509,26 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
                                     ++act.extra_arg_count;
                             } else if (v.kind == DIV_OSI_VAL_STR) {
                                 const char *sv = v.str ? v.str : "";
-                                if (strlen(sv) >= sizeof(dst->str)) { action_ok = false; break; }
-                                osi_copy(dst->str, sizeof(dst->str), sv);
-                                if (j == 0u && osi_ci_eq(act.action_name, "TeleportToLocation") &&
-                                    osi_ci_eq(sv, "ENGINE_GAME")) continue;
-                                if (string_slot < 2u) {
-                                    if (string_slot == 0u) osi_copy(act.arg0, sizeof(act.arg0), sv);
-                                    else osi_copy(act.arg1, sizeof(act.arg1), sv);
-                                } else if (act.extra_arg_count < UINT8_MAX) {
-                                    ++act.extra_arg_count;
+                                size_t slen = strlen(sv);
+                                if (slen >= sizeof(dst->str)) {
+                                    dst->kind = DIV_OSI_RT_VAL_DIGEST;
+                                    osi_ci_sha256(sv, slen, dst->digest);
+                                    dst->digest_len = (uint64_t)slen;
+                                    ++string_slot;
+                                    if (string_slot > 2u && act.extra_arg_count < UINT8_MAX)
+                                        ++act.extra_arg_count;
+                                } else {
+                                    osi_copy(dst->str, sizeof(dst->str), sv);
+                                    if (j == 0u && osi_ci_eq(act.action_name, "TeleportToLocation") &&
+                                        osi_ci_eq(sv, "ENGINE_GAME")) continue;
+                                    if (string_slot < 2u) {
+                                        if (string_slot == 0u) osi_copy(act.arg0, sizeof(act.arg0), sv);
+                                        else osi_copy(act.arg1, sizeof(act.arg1), sv);
+                                    } else if (act.extra_arg_count < UINT8_MAX) {
+                                        ++act.extra_arg_count;
+                                    }
+                                    ++string_slot;
                                 }
-                                ++string_slot;
                             } else if (v.kind == DIV_OSI_VAL_INT) {
                                 dst->i32 = v.i32;
                                 if (!act.has_iarg) { act.iarg = v.i32; act.has_iarg = 1u; }
