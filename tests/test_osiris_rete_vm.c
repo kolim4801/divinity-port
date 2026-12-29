@@ -1181,6 +1181,70 @@ static void test_fact_pool_boundary(div_osiris_runtime_t *rt, div_osiris_runtime
     free(text);
 }
 
+static void test_relational_hash_join(void)
+{
+    div_osiris_runtime_t *rt_big = calloc(1u, sizeof(*rt_big));
+    div_osi_rt_action_t *acts_big = calloc(512u, sizeof(*acts_big));
+    div_osiris_init_fact_t *facts = calloc(1024u, sizeof(*facts));
+    div_osiris_val_t *vals = calloc(1536u, sizeof(*vals));
+    CHECK(rt_big && acts_big && facts && vals);
+
+    div_osiris_rete_node_t nodes[] = {
+        { .id = 1u, .node_type = 1u, .ref = 1u, .node_arity = 1u, .name = "DB_JoinL" },
+        { .id = 2u, .node_type = 1u, .ref = 2u, .node_arity = 2u, .name = "DB_JoinR" },
+        { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u },
+        { .id = 4u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+        { .id = 5u, .node_type = 4u, .left_id = 3u, .right_id = 4u },
+        { .id = 6u, .node_type = 7u, .left_id = 5u, .action_count = 1u }
+    };
+    div_osiris_init_db_t init[] = {
+        { .id = 1u, .arity = 1u, .fact_count = 512u },
+        { .id = 2u, .arity = 2u, .fact_offset = 512u, .fact_count = 512u }
+    };
+    char strings[] = "\0Joined";
+    div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 2u };
+    div_osiris_rete_action_arg_t args[] = {
+        { .is_var = 1u, .var_slot = 0u }, { .is_var = 1u, .var_slot = 1u }
+    };
+    div_osiris_story_db_t db = {
+        .rete_graph = nodes, .parsed_rete_count = 6u, .init_dbs = init, .init_db_count = 2u,
+        .init_facts = facts, .init_fact_count = 1024u, .init_fact_vals = vals, .init_fact_val_count = 1536u,
+        .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = args, .rete_action_arg_count = 2u,
+        .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings)
+    };
+    /* Reverse the right keys so matching by position would give the wrong payload. */
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        facts[i] = (div_osiris_init_fact_t){ .val_offset = i, .col_count = 1u };
+        vals[i] = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = (int32_t)i };
+        uint32_t offset = 512u + 2u * i;
+        facts[512u + i] = (div_osiris_init_fact_t){ .val_offset = offset, .col_count = 2u };
+        vals[offset] = (div_osiris_val_t){ .kind = DIV_OSI_VAL_FLOAT, .f32 = (float)(511u - i) };
+        vals[offset + 1u] = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = (int32_t)i };
+    }
+
+    uint32_t fired = div_osiris_rt_fire_event_q(rt_big, &db, "NewHour", NULL, 0, acts_big, 512u, NULL, NULL);
+    CHECK(fired == 512u);
+    for (uint32_t i = 0u; i < fired; ++i) {
+        const div_osi_rt_action_t *act = &acts_big[i];
+        CHECK(strcmp(act->action_name, "Joined") == 0 && act->arg_count == 2u);
+        CHECK(act->args[0].kind == DIV_OSI_VAL_INT && act->args[0].i32 == (int32_t)i);
+        CHECK(act->args[1].kind == DIV_OSI_VAL_INT && act->args[1].i32 == (int32_t)(511u - i));
+    }
+
+    /* Replace right key 511 with 512, leaving only left key 511 unmatched. */
+    nodes[2].node_type = 5u;
+    vals[512].f32 = 512.0f;
+    action.arg_count = 1u;
+    CHECK(div_osiris_rt_fire_event_q(rt_big, &db, "NewHour", NULL, 0, acts_big, 512u, NULL, NULL) == 1u);
+    CHECK(strcmp(acts_big[0].action_name, "Joined") == 0 && acts_big[0].arg_count == 1u);
+    CHECK(acts_big[0].args[0].kind == DIV_OSI_VAL_INT && acts_big[0].args[0].i32 == 511);
+
+    free(vals);
+    free(facts);
+    free(acts_big);
+    free(rt_big);
+}
+
 static void test_relational_queries(void)
 {
     buf_t story; build_v41_story(&story, 0u);
@@ -1638,7 +1702,11 @@ static void test_relational_queries(void)
         CHECK(pool_rt->fact_count == 134u);
         CHECK(strcmp(checked_fact_string(pool_rt, 133u), new_big_str) == 0);
         CHECK(div_osiris_rt_fire_event_q(pool_rt, &rel_db, "NewHour", NULL, 0, acts, 1u,
-                                         NULL, NULL) == 0u);
+                                         NULL, NULL) == 1u);
+        CHECK(acts[0].arg0[0] == '\0');
+        CHECK(acts[0].arg_count == 1u && acts[0].args[0].kind == DIV_OSI_RT_VAL_DIGEST);
+        CHECK(acts[0].args[0].digest_len == strlen(big_str));
+        CHECK(memcmp(acts[0].args[0].digest, pool_rt->facts[129].sarg0_sha256, 32u) == 0);
         n[2].left_adapter_id = 1u; adapter.const_count = 1u; adapter.o2i_len = 1u;
         CHECK(div_osiris_rt_fire_event_q(pool_rt, &rel_db, "NewHour", NULL, 0, acts, 1u,
                                          NULL, NULL) == 1u);
@@ -1657,6 +1725,34 @@ static void test_relational_queries(void)
         div_osiris_story_db_t legacy_db = { .rete_graph = legacy_nodes, .parsed_rete_count = 2u };
         CHECK(div_osiris_rt_fire_event(pool_rt, &legacy_db, "DB_OversizeLegacy", over_str, 2, acts, 1u) == 1u);
         free(pool_rt);
+    }
+    {
+        char strings[] = "\0Action\0ConstArg1";
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 2u, .node_type = 1u, .node_arity = 1u, .name = "DB_LegacyHero" },
+            { .id = 3u, .node_type = 4u, .left_id = 2u, .right_id = 1u },
+            { .id = 4u, .node_type = 7u, .left_id = 3u, .action_count = 1u }
+        };
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 2u };
+        div_osiris_rete_action_arg_t args[] = {
+            { .is_var = 1u, .var_slot = 0u },
+            { .val = { .kind = DIV_OSI_VAL_STR, .str_off = 8u } }
+        };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 4u,
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = args,
+            .rete_action_arg_count = 2u, .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
+        div_osi_rt_action_t acts[1];
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_LegacyHero", "DynamicLegacyHero", 0));
+        rt.facts[0].sarg0_off = 0u; /* DVOS1/DVOS2 retain only the digest and length. */
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+        CHECK(strcmp(acts[0].action_name, "Action") == 0 && acts[0].arg_count == 2u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_RT_VAL_DIGEST);
+        CHECK(acts[0].args[0].digest_len == strlen("DynamicLegacyHero"));
+        CHECK(memcmp(acts[0].args[0].digest, rt.facts[0].sarg0_sha256, 32u) == 0);
+        CHECK(acts[0].arg0[0] == '\0' && strcmp(acts[0].arg1, "ConstArg1") == 0);
+        CHECK(acts[0].args[1].kind == DIV_OSI_VAL_STR && strcmp(acts[0].args[1].str, "ConstArg1") == 0);
     }
     test_pooled_serialization(&rt, &copy, over_str);
     test_empty_tuple_serialization(&rt, &copy);
@@ -3025,7 +3121,7 @@ static void test_relational_queries(void)
             vals[2u * i + 1u] = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = (int32_t)(i % 600u) };
         }
         memset(&rt, 0, sizeof(rt));
-        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 0u);
         free(vals);
         free(facts);
     }
@@ -3160,7 +3256,7 @@ static void test_relational_queries(void)
         memset(&rt, 0, sizeof(rt));
         for (int32_t i = 1; i <= 600; ++i)
             CHECK(div_osiris_rt_assert_fact(&rt, "DB_NumRt", NULL, i));
-        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 0u);
         free(vals);
         free(facts);
     }
@@ -3879,6 +3975,7 @@ static void test_relational_queries(void)
 int main(void)
 {
     test_relational_queries();
+    test_relational_hash_join();
     {
         div_story_runtime_t rt = {0};
         CHECK(div_story_runtime_push_pending_effect(&rt, 0u, DIV_STORY_EFFECT_SET_HP, 1u, 50));

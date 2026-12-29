@@ -52,7 +52,16 @@ typedef struct {
 } div_osi_rt_defdlg_t;
 
 typedef enum { DIV_OSI_Q_FALSE = 0, DIV_OSI_Q_TRUE = 1, DIV_OSI_Q_UNKNOWN = 2 } div_osi_query_res_t;
-typedef struct { uint8_t kind; uint8_t pad[3]; int32_t i32; float f32; char str[512]; } div_osi_rt_val_t;
+#define DIV_OSI_RT_VAL_DIGEST 250u
+typedef struct {
+    uint8_t kind;
+    uint8_t pad[3];
+    int32_t i32;
+    float f32;
+    char str[512];
+    uint8_t digest[32];
+    uint64_t digest_len;
+} div_osi_rt_val_t;
 
 typedef struct {
     char action_name[48];

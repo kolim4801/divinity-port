@@ -1528,7 +1528,7 @@ static const char *story_action_str(const div_osiris_story_db_t *db, uint32_t of
 #define DIV_OSI_BAG_MAX_COLS 32u
 #define DIV_OSI_REL_MAX_DEPTH 32u
 #define DIV_OSI_REL_MAX_OPS 262144u
-#define DIV_OSI_VAL_DIGEST 250u
+#define DIV_OSI_VAL_DIGEST DIV_OSI_RT_VAL_DIGEST
 typedef struct { uint8_t kind; int32_t i32; float f32; const char *str; const uint8_t *digest; uint64_t digest_len; } osi_val_t;
 typedef struct { char **items; uint32_t count, cap; } osi_str_arena_t;
 typedef struct { uint32_t present_mask; osi_val_t cols[DIV_OSI_BAG_MAX_COLS]; } osi_row_t;
@@ -2100,6 +2100,58 @@ static div_osi_query_res_t rel_rows_match_q(const osi_row_t *a, const osi_row_t 
     }
     return saw_unk ? DIV_OSI_Q_UNKNOWN : DIV_OSI_Q_TRUE;
 }
+
+static uint32_t rel_key_hash_word(uint32_t h, uint32_t word)
+{
+    /* Feed each byte so upper bits also affect the bucket's low bits. */
+    for (uint32_t shift = 0u; shift < 32u; shift += 8u)
+        h = (h ^ ((word >> shift) & 0xFFu)) * 16777619u;
+    return h;
+}
+
+static bool rel_row_key_hash(const osi_row_t *row, uint32_t key_mask, uint32_t *out_hash)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t c = 0u; c < DIV_OSI_BAG_MAX_COLS; ++c) {
+        if (!(key_mask & (UINT32_C(1) << c))) continue;
+        const osi_val_t *v = &row->cols[c];
+        h = rel_key_hash_word(h, c);
+        if (v->kind == DIV_OSI_VAL_INT || v->kind == DIV_OSI_VAL_FLOAT) {
+            double d = v->kind == DIV_OSI_VAL_INT ? (double)v->i32 : (double)v->f32;
+            if (!isfinite(d)) return false;
+            if (d == 0.0) d = 0.0;
+            uint64_t bits;
+            memcpy(&bits, &d, sizeof(bits));
+            h = rel_key_hash_word(h, 1u);
+            h = rel_key_hash_word(h, (uint32_t)bits);
+            h = rel_key_hash_word(h, (uint32_t)(bits >> 32u));
+        } else if (v->kind == DIV_OSI_VAL_STR || v->kind == DIV_OSI_VAL_DIGEST) {
+            uint32_t dh;
+            uint64_t len;
+            if (v->kind == DIV_OSI_VAL_STR) {
+                const char *s = v->str ? v->str : "";
+                size_t slen = strlen(s);
+                uint8_t dg[32];
+                osi_ci_sha256(s, slen, dg);
+                dh = digest_hash32(dg);
+                len = (uint64_t)slen;
+            } else {
+                if (!v->digest) return false;
+                dh = digest_hash32(v->digest);
+                len = v->digest_len;
+            }
+            h = rel_key_hash_word(h, 2u);
+            h = rel_key_hash_word(h, dh);
+            h = rel_key_hash_word(h, (uint32_t)len);
+            h = rel_key_hash_word(h, (uint32_t)(len >> 32u));
+        } else {
+            return false;
+        }
+    }
+    *out_hash = h;
+    return true;
+}
+
 static void rel_compact_row_by_mask(osi_row_t *r, uint32_t schema_mask)
 {
     osi_row_t tmp = {0}; uint32_t k = 0u;
@@ -2729,6 +2781,7 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
 {
     const div_osiris_story_db_t *db = ctx->db;
     osi_bag_t raw = {0}, left = {0}, right = {0}, right_base = {0};
+    uint32_t *buckets = NULL, *next = NULL;
     div_osi_query_res_t status = DIV_OSI_Q_UNKNOWN;
     osi_row_t uncomp_hint = {0};
     if (hint && hint->present_mask) {
@@ -2800,6 +2853,7 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
     bool r_is_builtin = builtin;
     bool r_is_ev = right_is_ev;
     bool swapped = false;
+    bool r_db_materialized = false;
     bool left_can_hint = left_is_builtin || (!left_is_db && !left_is_ev);
     if (n->node_type == 4u && !left_is_ev && bag_has_unk(&left)) {
         if (right_is_db) {
@@ -2816,6 +2870,9 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
                 r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
                 r_mode = left_mode;
                 r_is_ev = left_is_ev; swapped = true;
+            } else if (left.count > 1u) {
+                r_db_materialized = true;
+                status = rstat;
             } else {
                 osi_bag_clear(&right);
                 right_mask = rel_bag_schema_mask(db, r_ad, &right, &right_has_mask);
@@ -2864,9 +2921,48 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
         left_mask = rel_bag_schema_mask(db, n->left_adapter_id, &left, &left_has_mask);
     }
 
+    if (r_is_db && left.count > 1u && !r_db_materialized) {
+        status = rel_eval_db_filtered(ctx, &db->rete_graph[r_id - 1u], r_ad, rhs_join_hint,
+                                      0u, 0u, r_mode, &right);
+        if ((ctx->overflow && *ctx->overflow) || (status == DIV_OSI_Q_FALSE && n->node_type == 4u)) goto done;
+        if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&right)) right.partial = true;
+        right_mask = rel_bag_schema_mask(db, r_ad, &right, &right_has_mask);
+        r_db_materialized = true;
+    }
+
+    uint32_t key_mask = 0u, nbuckets = 0u, nonfinite_head = UINT32_MAX;
+    if (!r_is_builtin && (!r_is_db || r_db_materialized) && !right_needs_hint &&
+        left.count > 1u && right.count > 1u) {
+        uint32_t left_all = UINT32_MAX, right_all = UINT32_MAX;
+        for (uint32_t i = 0u; i < left.count; ++i) left_all &= left.rows[i].present_mask;
+        for (uint32_t j = 0u; j < right.count; ++j) right_all &= right.rows[j].present_mask;
+        key_mask = left_all & right_all;
+    }
+    if (key_mask) {
+        nbuckets = 2u;
+        while (nbuckets < (1u << 20u) && nbuckets / 2u < right.count) nbuckets *= 2u;
+        buckets = malloc((size_t)nbuckets * sizeof(*buckets));
+        next = malloc((size_t)right.count * sizeof(*next));
+        if (!buckets || !next) {
+            free(buckets); free(next);
+            buckets = NULL; next = NULL; key_mask = 0u;
+        } else {
+            memset(buckets, 0xFF, (size_t)nbuckets * sizeof(*buckets));
+            /* Prepending in reverse keeps each chain in right-row order. */
+            for (uint32_t j = right.count; j > 0u; --j) {
+                uint32_t idx = j - 1u, hash;
+                uint32_t *head = &nonfinite_head;
+                if (rel_row_key_hash(&right.rows[idx], key_mask, &hash))
+                    head = &buckets[hash & (nbuckets - 1u)];
+                next[idx] = *head;
+                *head = idx;
+            }
+        }
+    }
+
     for (uint32_t i = 0u; i < left.count; ++i) {
         if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
-        if (r_is_builtin || r_is_db || right_needs_hint) {
+        if (r_is_builtin || (r_is_db && !r_db_materialized) || right_needs_hint) {
             osi_row_t row_hint;
             rel_merge_missing_hint(&row_hint, &left.rows[i], rhs_join_hint);
             osi_bag_clear(&right);
@@ -2890,8 +2986,22 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
         }
         bool matched = false;
         bool unk_match = (n->node_type == 5u && right.partial);
-        for (uint32_t j = 0u; j < right.count; ++j) {
-            if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
+        uint32_t lh = 0u;
+        bool hashed = buckets && rel_row_key_hash(&left.rows[i], key_mask, &lh);
+        uint32_t p = hashed ? buckets[lh & (nbuckets - 1u)] : UINT32_MAX;
+        uint32_t q = nonfinite_head;
+        for (uint32_t scan = 0u; ; ) {
+            uint32_t j;
+            if (hashed) {
+                j = p <= q ? p : q;
+                if (j == UINT32_MAX) break;
+                if (j == p) p = next[p];
+                else q = next[q];
+            } else {
+                if (scan == right.count) break;
+                j = scan++;
+            }
+            if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
             div_osi_query_res_t mr = rel_rows_match_q(&left.rows[i], &right.rows[j]);
             if (mr == DIV_OSI_Q_FALSE) continue;
             if (mr == DIV_OSI_Q_UNKNOWN) {
@@ -3077,6 +3187,7 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
     }
     status = bag_status(out); goto done;
 done:
+    free(buckets); free(next);
     osi_bag_free(&raw); osi_bag_free(&left); osi_bag_free(&right); osi_bag_free(&right_base);
     return status;
 }
@@ -3390,7 +3501,13 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
                             }
                             div_osi_rt_val_t *dst = &act.args[act.arg_count++];
                             dst->kind = v.kind;
-                            if (v.kind == DIV_OSI_VAL_STR) {
+                            if (v.kind == DIV_OSI_VAL_DIGEST) {
+                                if (v.digest) memcpy(dst->digest, v.digest, sizeof(dst->digest));
+                                dst->digest_len = v.digest_len;
+                                ++string_slot;
+                                if (string_slot > 2u && act.extra_arg_count < UINT8_MAX)
+                                    ++act.extra_arg_count;
+                            } else if (v.kind == DIV_OSI_VAL_STR) {
                                 const char *sv = v.str ? v.str : "";
                                 if (strlen(sv) >= sizeof(dst->str)) { action_ok = false; break; }
                                 osi_copy(dst->str, sizeof(dst->str), sv);
