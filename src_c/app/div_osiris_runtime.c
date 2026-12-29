@@ -1322,6 +1322,8 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const 
             free_scratch(sc);
             return DIV_OSI_RT_FIRE_OOM;
         }
+        if (af == 0 || (inserted_slot != UINT32_MAX && saved_fact.active != FACT_INACTIVE))
+            sc->ev_fk_mask = 0u;
     }
     uint32_t steps = 0u;
     size_t slen = sarg0 ? strlen(sarg0) : 0u;

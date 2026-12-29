@@ -2560,6 +2560,26 @@ int main(void)
 
     {
         div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 1u, .name = "DB_Xp", .arity_kind = 2u, .target_id = 2u },
+            { .id = 2u, .node_type = 7u, .action_name = "AwardXp" },
+            { .id = 3u, .node_type = 1u, .name = "DB_Once", .arity_kind = 1u, .target_id = 4u },
+            { .id = 4u, .node_type = 7u, .action_name = "AwardOnce" }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 4u };
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        div_osi_rt_action_t acts[1];
+        CHECK(ort != NULL);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Xp", "Hero", 1, acts, 1u) == 1u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Xp", "Hero", 1, acts, 1u) == 0u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Xp", "Hero", 2, acts, 1u) == 1u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Xp", "Hero", 2, acts, 1u) == 0u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Once", NULL, 0, acts, 1u) == 1u);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "DB_Once", NULL, 0, acts, 1u) == 0u);
+        free(ort);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .name = "ParamEv", .arity_kind = 2u, .target_id = 2u },
             { .id = 2u, .node_type = 7u, .action_name = "ParamRule" },
             { .id = 3u, .node_type = 2u, .name = "NullEv", .arity_kind = 1u, .target_id = 4u },

@@ -298,17 +298,11 @@ static char script_chargen_char(div_key_code_t k)
     }
 }
 
-static void script_push_key(input_script_t *sc, const play_t *p, const script_cmd_t *c)
+static void script_push_key(input_script_t *sc, const script_cmd_t *c)
 {
-    bool chargen = p->retail_ui.screen == DIV_UI_SCREEN_CHARGEN;
     if (c->kind != SCR_KEY_UP) {
         div_platform_event_t dn = { .kind = DIV_EVENT_KEY_DOWN, .key = c->key };
         script_push_ev(sc, &dn);
-        char ch = chargen ? script_chargen_char(c->key) : '\0';
-        if (ch) {
-            div_platform_event_t text = { .kind = DIV_EVENT_TEXT_INPUT, .key = c->key, .text = { ch, '\0' } };
-            script_push_ev(sc, &text);
-        }
     }
     if (c->kind != SCR_KEY_DOWN) {
         div_platform_event_t up = { .kind = DIV_EVENT_KEY_UP, .key = c->key };
@@ -334,7 +328,7 @@ static void script_step_frame(input_script_t *sc, play_t *p)
         case SCR_KEY:
         case SCR_KEY_DOWN:
         case SCR_KEY_UP:
-            script_push_key(sc, p, c);
+            script_push_key(sc, c);
             if (c->kind == SCR_KEY) return;
             break;
         case SCR_TEXT: {
@@ -1111,6 +1105,33 @@ static bool sim_has_cleared_instance(const div_world_sim_t *sim, uint32_t map_id
     return false;
 }
 
+static bool sim_remove_cleared_instance(div_world_sim_t *sim, uint32_t map_id, uint64_t key)
+{
+    if (!sim || map_id >= 6u) return false;
+    for (uint32_t i = 0u; i < sim->cleared_instance_count[map_id]; ++i) {
+        if (sim->cleared_instances[map_id][i] != key) continue;
+        --sim->cleared_instance_count[map_id];
+        memmove(&sim->cleared_instances[map_id][i], &sim->cleared_instances[map_id][i + 1u],
+                (size_t)(sim->cleared_instance_count[map_id] - i) * sizeof sim->cleared_instances[map_id][0]);
+        return true;
+    }
+    return false;
+}
+
+static bool unclear_pending_resurrections(div_world_sim_t *sim, const div_story_runtime_t *story)
+{
+    if (!sim || !story || sim->current_map_or_act >= 6u) return false;
+    bool removed = false;
+    for (uint32_t i = 0u; i < story->pending_effect_count; ++i) {
+        const div_story_pending_effect_t *e = &story->pending_effects[i];
+        if (e->kind != DIV_STORY_EFFECT_RESURRECT) continue;
+        if (e->map_id == sim->current_map_or_act || (!sim->is_bd && e->map_id == DIV_STORY_EFFECT_ANY_MAP))
+            if (sim_remove_cleared_instance(sim, sim->current_map_or_act, e->world_instance_id))
+                removed = true;
+    }
+    return removed;
+}
+
 static bool sim_has_cleared_instance_any_map(const div_world_sim_t *sim, uint64_t key)
 {
     for (uint32_t m = 0u; m < 6u; ++m)
@@ -1249,7 +1270,7 @@ static void collect_pop_named_targets(const story_cb_ctx_t *ctx, const div_retai
         uint64_t wid = (UINT64_C(0x52455400) << 32) | i;
         if (current && is_retail_actor_loaded(ctx->sim, wid)) continue;
         *tier1_any = true;
-        if (!effect_instance_cleared(ctx->sim, map_id, wid) &&
+        if ((kind == DIV_STORY_EFFECT_RESURRECT || !effect_instance_cleared(ctx->sim, map_id, wid)) &&
             (kind != DIV_STORY_EFFECT_SET_ENEMY || !ag->is_hostile))
             emit_effect_target(ctx->sim->is_bd, out, max_out, total, map_id, wid);
     }
@@ -1267,7 +1288,7 @@ static void collect_pop_display_matches(const story_cb_ctx_t *ctx, const div_ret
         bool bound_name = strlen(disp) >= 3u && !play_ci_eq(disp, "NPC") && play_ci_boundary_match(name, disp);
         if (!exact_name && !bound_name) continue;
         uint64_t wid = (UINT64_C(0x52455400) << 32) | i;
-        if ((current && is_retail_actor_loaded(ctx->sim, wid)) || effect_instance_cleared(ctx->sim, map_id, wid)) continue;
+        if ((current && is_retail_actor_loaded(ctx->sim, wid)) || (kind != DIV_STORY_EFFECT_RESURRECT && effect_instance_cleared(ctx->sim, map_id, wid))) continue;
         bool has_osiris = ag->unique_name[0] || agent_has_story_alias(ctx->story, ctx->sim->is_bd, map_id, wid);
         if (exact_name && !(is_qualified_osiris_id(name) && has_osiris)) {
             ++exact->count; exact->is_unloaded = true; exact->map_id = map_id; exact->wid = wid;
@@ -1319,7 +1340,7 @@ static uint32_t resolve_effect_targets(const story_cb_ctx_t *ctx, uint8_t kind, 
         uint32_t emap = !sim->is_bd && (a->world_instance_id >> 32) == UINT64_C(0x52455400)
             ? DIV_STORY_EFFECT_ANY_MAP : a->map_id;
         tier1_any = true;
-        if (!effect_instance_cleared(sim, emap, a->world_instance_id) && alias_matches_effect_kind(ctx, a, kind))
+        if ((kind == DIV_STORY_EFFECT_RESURRECT || !effect_instance_cleared(sim, emap, a->world_instance_id)) && alias_matches_effect_kind(ctx, a, kind))
             emit_effect_target(sim->is_bd, out_unloaded, max_unloaded, &total, emap, a->world_instance_id);
     }
     if (tier1_any) return total;
@@ -1388,7 +1409,7 @@ static void apply_effect_to_entity(div_sim_entity_t *e, uint8_t kind, int32_t va
         if (e->kind == DIV_ENT_NPC) { e->kind = DIV_ENT_ENEMY; if (e->atk <= 0) e->atk = 8; e->aggro = true; } break;
     case DIV_STORY_EFFECT_OPEN_DOOR: e->open = true; e->lock_level = 0u; break;
     case DIV_STORY_EFFECT_SET_TRADER: e->is_merchant = true; break;
-    case DIV_STORY_EFFECT_RESURRECT: if (!e->alive) { e->alive = true; e->hp = e->max_hp > 0 ? e->max_hp : 50; } break;
+    case DIV_STORY_EFFECT_RESURRECT: if (!e->alive) { e->alive = true; e->hp = e->max_hp > 0 ? e->max_hp : 50; e->anim_state = DIV_ANIM_IDLE; e->anim_timer = 0.0f; } break;
     default: break;
     }
 }
@@ -1416,6 +1437,8 @@ static void cb_story_apply_loaded_effect(void *user, uint8_t kind, const uint32_
             if (e->id != loaded_ids[i]) continue;
             apply_effect_to_entity(e, kind, value);
             if (e->world_instance_id) {
+                if (kind == DIV_STORY_EFFECT_RESURRECT)
+                    (void)sim_remove_cleared_instance(ctx->sim, ctx->sim->current_map_or_act, e->world_instance_id);
                 div_story_runtime_remove_pending_effect(ctx->story, ctx->sim->current_map_or_act, kind, e->world_instance_id);
                 if (!ctx->sim->is_bd)
                     div_story_runtime_remove_pending_effect(ctx->story, DIV_STORY_EFFECT_ANY_MAP, kind, e->world_instance_id);
@@ -1470,7 +1493,9 @@ static void apply_pending_story_effects(const play_t *p, div_world_sim_t *sim, d
                 }
             }
         }
-        if (!found && !effect_instance_cleared(sim, e->map_id, e->world_instance_id)) story->pending_effects[dst++] = *e;
+        if (found && e->kind == DIV_STORY_EFFECT_RESURRECT)
+            (void)sim_remove_cleared_instance(sim, sim->current_map_or_act, e->world_instance_id);
+        if (!found && (e->kind == DIV_STORY_EFFECT_RESURRECT || !effect_instance_cleared(sim, e->map_id, e->world_instance_id))) story->pending_effects[dst++] = *e;
     }
     story->pending_effect_count = dst;
 }
@@ -2246,6 +2271,7 @@ static void stream_and_apply_story_effects(play_t *p, div_world_scene_t *scene, 
                                            div_story_runtime_t *story, bool stream_dynamic)
 {
     if (stream_dynamic) (void)div_world_sim_stream_dynamic_entities(sim, scene, 1024.0);
+    (void)unclear_pending_resurrections(sim, story);
     (void)div_world_sim_stream_retail_population(sim, &p->retail_pop, 1536.0);
     resolve_streamed_portals(p, sim);
     apply_pending_story_effects(p, sim, story);
@@ -2946,7 +2972,6 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             if (p.platform.should_quit) break;
             bool chargen = p.retail_ui.screen == DIV_UI_SCREEN_CHARGEN;
             if (e.kind == DIV_EVENT_TEXT_INPUT) {
-                if (chargen && scripted && e.key == DIV_KEY_SPACE && !p.retail_ui.char_name[0]) continue;
                 if (chargen) div_ui_text_append(p.retail_ui.char_name, sizeof p.retail_ui.char_name,
                                                 e.text, &p.retail_ui.charsel);
                 continue;
@@ -2960,6 +2985,14 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         handle_retail_ui_action(&p,&sim,&scene,&story,cfg->data_dir,effective_save_dir,
                                                 save_path,bd,&stream_x,&stream_y,&cam_fx,&cam_fy,
                                                 DIV_UI_ACT_CONFIRM_CHARGEN,-1);
+                    else if (down && scripted) {
+                        char ch = script_chargen_char(e.key);
+                        if (ch && !(e.key == DIV_KEY_SPACE && !p.retail_ui.char_name[0])) {
+                            char text[2] = { ch, '\0' };
+                            div_ui_text_append(p.retail_ui.char_name, sizeof p.retail_ui.char_name,
+                                               text, &p.retail_ui.charsel);
+                        }
+                    }
                     continue;
                 }
                 if (down && p.retail_ui.screen==DIV_UI_SCREEN_GAMEPLAY && p.modal==2 &&
@@ -3192,6 +3225,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 stream_and_apply_story_effects(&p, &scene, &sim, &story, true);
                 stream_x=ax; stream_y=ay;
             }
+            else if (!sim.paused && story.pending_effect_count > 0u && unclear_pending_resurrections(&sim, &story))
+                stream_and_apply_story_effects(&p, &scene, &sim, &story, false);
             cam_fx+=(ax-p.game.width*0.5-cam_fx)*cam_alpha; cam_fy+=(ay-p.game.height*0.5-cam_fy)*cam_alpha;
             bool in_combat = (sim.hero_anim_state == DIV_ANIM_ATTACK);
             for (uint32_t ei=0; !in_combat && ei<sim.entity_count; ++ei) {
