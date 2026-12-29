@@ -124,7 +124,15 @@ case $actual in *[!0123456789abcdefABCDEF]*) printf 'installer: invalid SHA-256 
 if [ "$actual" != "$EXPECTED_SHA256" ]; then
     printf 'installer: payload SHA-256 mismatch\n' >&2; exit 1
 fi
-tar xzf "$WORK_DIR/payload.tar.gz" -C "$WORK_DIR"
+if command -v gzip >/dev/null 2>&1; then
+    { gzip -dc "$WORK_DIR/payload.tar.gz" && rc=0 || rc=$?; printf '%s\n' "$rc" > "$WORK_DIR/gzip.status"; } |
+        { tar xf - -C "$WORK_DIR" && tar_rc=0 || tar_rc=$?; cat >/dev/null || :; exit "$tar_rc"; }
+    gzip_rc=$(cat "$WORK_DIR/gzip.status" 2>/dev/null || printf '1')
+    rm -f -- "$WORK_DIR/gzip.status"
+    [ "$gzip_rc" -eq 0 ] || { printf 'installer: payload decompression failed\n' >&2; exit 1; }
+else
+    tar xzf "$WORK_DIR/payload.tar.gz" -C "$WORK_DIR"
+fi
 PKG_DIR=$WORK_DIR/$BASE
 if [ -f "$PKG_DIR/install" ]; then INSTALLER=$PKG_DIR/install
 elif [ -f "$PKG_DIR/install.sh" ]; then INSTALLER=$PKG_DIR/install.sh
