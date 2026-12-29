@@ -1084,8 +1084,14 @@ static void test_relational_queries(void)
         }
         init_db.fact_count = 260u; g.init_facts = many_facts; g.init_fact_count = 260u;
         g.init_fact_vals = many_vals; g.init_fact_val_count = 260u;
+        div_osi_rt_action_t *many_acts = calloc(260u, sizeof(*many_acts));
+        CHECK(many_acts != NULL);
         memset(&rt, 0, sizeof(rt));
-        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 2u, NULL, NULL) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, many_acts, 260u, NULL, NULL) == 260u);
+        CHECK(many_acts[0].has_iarg && many_acts[0].iarg == 0);
+        CHECK(many_acts[256].has_iarg && many_acts[256].iarg == 256);
+        CHECK(many_acts[259].has_iarg && many_acts[259].iarg == 259);
+        free(many_acts);
 
         init_db.fact_count = 2u; g.init_facts = facts; g.init_fact_count = 2u;
         g.init_fact_vals = vals; g.init_fact_val_count = 2u;
@@ -1170,6 +1176,46 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_fire_event_q(&copy, &random_db, "NewHour", NULL, 0, random_copy, 2u, NULL, NULL) == 2u);
         CHECK(random_copy[0].has_iarg && random_copy[1].has_iarg &&
               random_copy[0].iarg == acts[0].iarg && random_copy[1].iarg == acts[1].iarg);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 2u, .node_type = 1u, .ref = 1u, .node_arity = 1u, .name = "DB_Left" },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u },
+            { .id = 4u, .node_type = 1u, .ref = 2u, .node_arity = 1u, .name = "DB_Right" },
+            { .id = 5u, .node_type = 4u, .left_id = 3u, .right_id = 4u, .right_adapter_id = 1u },
+            { .id = 6u, .node_type = 7u, .left_id = 3u, .action_name = "Joined" },
+            { .id = 7u, .node_type = 7u, .left_id = 1u, .action_name = "Sibling" }
+        };
+        div_osiris_init_db_t init[] = {
+            { .id = 1u, .arity = 1u, .fact_count = 257u },
+            { .id = 2u, .arity = 1u, .fact_offset = 260u, .fact_count = 260u }
+        };
+        div_osiris_init_fact_t facts[520];
+        div_osiris_val_t vals[520];
+        for (uint32_t i = 0u; i < 520u; ++i) {
+            facts[i] = (div_osiris_init_fact_t){ .val_offset = i, .col_count = 1u };
+            vals[i] = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = (int32_t)i };
+        }
+        uint8_t map[] = { 1u };
+        div_osiris_adapter_t adapter = { .id = 1u, .o2i_len = 1u };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 7u,
+            .init_dbs = init, .init_db_count = 2u, .init_facts = facts, .init_fact_count = 520u,
+            .init_fact_vals = vals, .init_fact_val_count = 520u,
+            .adapters = &adapter, .adapter_count = 1u, .adapter_o2i = map, .adapter_o2i_count = 1u };
+        div_osi_rt_action_t *acts = calloc(258u, sizeof(*acts));
+        CHECK(acts != NULL);
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 258u, NULL, NULL) == 258u);
+        CHECK(strcmp(acts[256].action_name, "Joined") == 0);
+        CHECK(strcmp(acts[257].action_name, "Sibling") == 0);
+        free(acts);
+
+        /* Disjoint adapter columns make the two 260-row DBs a Cartesian join. */
+        init[0].fact_count = 260u;
+        n[5].left_id = 5u;
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, NULL, 0u, NULL, NULL) == DIV_OSI_RT_FIRE_OOM);
     }
     {
         char strings[] = "\0ENGINE_GAME\0";

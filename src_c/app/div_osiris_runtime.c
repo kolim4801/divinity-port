@@ -1241,7 +1241,7 @@ static const char *story_action_str(const div_osiris_story_db_t *db, uint32_t of
     return s;
 }
 
-#define DIV_OSI_BAG_MAX_ROWS 256u
+#define DIV_OSI_BAG_MAX_UNK_ROWS 256u
 #define DIV_OSI_BAG_MAX_COLS 32u
 #define DIV_OSI_REL_MAX_DEPTH 32u
 #define DIV_OSI_REL_MAX_OPS 262144u
@@ -1249,7 +1249,7 @@ static const char *story_action_str(const div_osiris_story_db_t *db, uint32_t of
 typedef struct { uint8_t kind; int32_t i32; float f32; const char *str; const uint8_t *digest; uint64_t digest_len; } osi_val_t;
 typedef struct { char **items; uint32_t count, cap; } osi_str_arena_t;
 typedef struct { uint32_t present_mask; osi_val_t cols[DIV_OSI_BAG_MAX_COLS]; } osi_row_t;
-typedef struct { osi_row_t *rows; uint32_t count, cap; osi_row_t *unk_rows; uint32_t unk_count, unk_cap; uint32_t schema_mask; bool has_schema; bool partial; bool uncapped; } osi_bag_t;
+typedef struct { osi_row_t *rows; uint32_t count, cap; osi_row_t *unk_rows; uint32_t unk_count, unk_cap; uint32_t schema_mask; bool has_schema; bool partial; uint32_t row_cap; } osi_bag_t;
 typedef struct { uint8_t state; uint8_t status; uint32_t max_sub_depth; osi_bag_t bag; } rel_memo_t;
 static void osi_bag_free(osi_bag_t *b) { free(b->rows); free(b->unk_rows); *b = (osi_bag_t){0}; }
 static void osi_bag_clear(osi_bag_t *b) { b->count = 0u; b->unk_count = 0u; b->schema_mask = 0u; b->has_schema = false; b->partial = false; }
@@ -1258,7 +1258,7 @@ static div_osi_query_res_t bag_status(const osi_bag_t *b)
 { return b->count ? DIV_OSI_Q_TRUE : (bag_has_unk(b) ? DIV_OSI_Q_UNKNOWN : DIV_OSI_Q_FALSE); }
 static void rel_bag_push_unk(osi_bag_t *b, const osi_row_t *r)
 {
-    if (b->partial || r->present_mask == 0u || b->unk_count >= DIV_OSI_BAG_MAX_ROWS) { b->partial = true; return; }
+    if (b->partial || r->present_mask == 0u || b->unk_count >= DIV_OSI_BAG_MAX_UNK_ROWS) { b->partial = true; return; }
     if (b->unk_count == b->unk_cap) {
         uint32_t cap = b->unk_cap ? b->unk_cap * 2u : 8u;
         osi_row_t *rows = realloc(b->unk_rows, (size_t)cap * sizeof(*rows));
@@ -1279,7 +1279,7 @@ static void rel_row_bind_col(osi_row_t *r, uint32_t col, osi_val_t v)
 }
 static bool osi_bag_push(osi_bag_t *b, const osi_row_t *r)
 {
-    if (!b->uncapped && b->count >= DIV_OSI_BAG_MAX_ROWS) return false;
+    if (b->row_cap && b->count >= b->row_cap) return false;
     if (b->count == b->cap) {
         uint32_t cap = b->cap ? (b->cap <= UINT32_MAX / 2u ? b->cap * 2u : b->count + 1u) : 8u;
         size_t bytes = (size_t)cap * sizeof(*b->rows);
@@ -1312,14 +1312,19 @@ typedef struct {
     uint32_t *hint_depth;
 } osi_rel_ctx_t;
 
-static bool rel_charge_op(const osi_rel_ctx_t *ctx)
+static bool rel_charge_ops(const osi_rel_ctx_t *ctx, uint32_t cost)
 {
-    if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) {
-        if (ctx->overflow) *ctx->overflow = true;
-        return false;
+    if (ctx->eval_ops) {
+        if (*ctx->eval_ops > DIV_OSI_REL_MAX_OPS || cost > DIV_OSI_REL_MAX_OPS - *ctx->eval_ops) {
+            *ctx->eval_ops = DIV_OSI_REL_MAX_OPS + 1u;
+            if (ctx->overflow) *ctx->overflow = true;
+            return false;
+        }
+        *ctx->eval_ops += cost;
     }
     return true;
 }
+static bool rel_charge_op(const osi_rel_ctx_t *ctx) { return rel_charge_ops(ctx, 1u); }
 
 static void osi_arena_free(osi_str_arena_t *a)
 {
@@ -1351,6 +1356,11 @@ fail:
 
 static bool rel_bag_push(const osi_rel_ctx_t *ctx, osi_bag_t *b, const osi_row_t *r)
 {
+    if (b->row_cap && b->count >= b->row_cap) {
+        if (ctx->overflow) *ctx->overflow = true;
+        return false;
+    }
+    if (!rel_charge_ops(ctx, 4u)) return false;
     if (osi_bag_push(b, r)) return true;
     if (ctx->overflow) *ctx->overflow = true;
     return false;
@@ -1516,6 +1526,7 @@ static div_osi_query_res_t rel_apply_adapter(const osi_rel_ctx_t *ctx, uint32_t 
     if (a) { out->has_schema = true; out->schema_mask = rel_adapter_out_mask(ctx->db, id); }
     else { out->has_schema = in->has_schema; out->schema_mask = in->schema_mask; }
     for (uint32_t i = 0u; i < in->count; ++i) {
+        if (!rel_charge_op(ctx)) return DIV_OSI_Q_UNKNOWN;
         osi_row_t dst;
         int result = rel_apply_adapter_row(ctx, a, &in->rows[i], &dst);
         if (result < 0 || (result == 1 && !rel_bag_push(ctx, out, &dst))) return DIV_OSI_Q_UNKNOWN;
@@ -2462,7 +2473,6 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
     bool right_is_ev = right_valid && db->rete_graph[n->right_id - 1u].node_type == 2u;
     bool deferred_left_random = false;
     if (left_is_db) {
-        left.uncapped = true;
         status = rel_eval_db_filtered(ctx, &db->rete_graph[n->left_id - 1u], n->left_adapter_id, join_hint, 0u, 0u, left_mode, &left);
     } else if (left_is_ev) {
         if (left_mode == REL_MODE_OLD) { status = DIV_OSI_Q_FALSE; goto done; }
@@ -2509,7 +2519,6 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
     bool left_can_hint = left_is_builtin || (!left_is_db && !left_is_ev);
     if (n->node_type == 4u && !left_is_ev && bag_has_unk(&left)) {
         if (right_is_db) {
-            right.uncapped = true;
             osi_bag_clear(&right);
             div_osi_query_res_t rstat = rel_eval_db_filtered(ctx, &db->rete_graph[n->right_id - 1u], n->right_adapter_id, join_hint, 0u, 0u, right_mode, &right);
             if ((ctx->overflow && *ctx->overflow) || rstat == DIV_OSI_Q_FALSE) { status = rstat; goto done; }
@@ -2520,11 +2529,10 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
                 osi_bag_t bag = left; left = right; right = bag;
                 bool has_mask = left_has_mask; left_has_mask = right_has_mask; right_has_mask = has_mask;
                 uint32_t mask = left_mask; left_mask = right_mask; right_mask = mask;
-                right.uncapped = false; r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
+                r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
                 r_mode = left_mode;
                 r_is_ev = left_is_ev; swapped = true;
             } else {
-                right.uncapped = false;
                 osi_bag_clear(&right);
                 right_mask = rel_bag_schema_mask(db, r_ad, &right, &right_has_mask);
             }
@@ -2540,7 +2548,7 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
                 osi_bag_t bag = left; left = right; right = bag;
                 bool has_mask = left_has_mask; left_has_mask = right_has_mask; right_has_mask = has_mask;
                 uint32_t mask = left_mask; left_mask = right_mask; right_mask = mask;
-                right.uncapped = false; r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
+                r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
                 r_mode = left_mode;
                 r_is_ev = left_is_ev; swapped = true;
             } else {
@@ -2552,7 +2560,7 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
             osi_bag_t bag = left; left = right; right = bag;
             bool has_mask = left_has_mask; left_has_mask = right_has_mask; right_has_mask = has_mask;
             uint32_t mask = left_mask; left_mask = right_mask; right_mask = mask;
-            right.uncapped = false; r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
+            r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
             r_mode = left_mode;
             r_is_ev = left_is_ev; swapped = true;
         }
@@ -2648,13 +2656,15 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
         } else {
             if (r_is_builtin || r_is_db) {
                 osi_bag_clear(&right);
+                right.row_cap = DIV_OSI_BAG_MAX_UNK_ROWS;
                 uint8_t mode = left_has_mask ? 0u : 1u;
                 bool uov = false; osi_rel_ctx_t uctx = *ctx; uctx.overflow = &uov;
                 status = r_is_builtin
                     ? (r_mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE : rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], join_hint, r_ad, &right))
                     : rel_eval_db_filtered(&uctx, &db->rete_graph[r_id - 1u], r_ad, join_hint, mode, 0u, r_mode, &right);
+                right.row_cap = 0u;
                 if (ctx->overflow && *ctx->overflow) goto done;
-                if (uov && (right.count < DIV_OSI_BAG_MAX_ROWS || (ctx->eval_ops && *ctx->eval_ops > DIV_OSI_REL_MAX_OPS))) {
+                if (uov && (right.count < DIV_OSI_BAG_MAX_UNK_ROWS || (ctx->eval_ops && *ctx->eval_ops > DIV_OSI_REL_MAX_OPS))) {
                     if (ctx->overflow) *ctx->overflow = true;
                     status = DIV_OSI_Q_UNKNOWN; goto done;
                 }
@@ -2725,6 +2735,7 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
         }
         if (r_is_builtin || r_is_db || right_needs_hint) {
             osi_bag_clear(&right);
+            right.row_cap = DIV_OSI_BAG_MAX_UNK_ROWS;
             bool uov = false; osi_rel_ctx_t uctx = *ctx; uctx.overflow = &uov;
             if (right_needs_hint) {
                 status = rel_eval_adapted_node(&uctx, r_id, depth + 1u, r_mode, r_ad, &row_hint, &raw, &right);
@@ -2733,10 +2744,11 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
                     ? (r_mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE : rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], &row_hint, r_ad, &right))
                     : rel_eval_db_filtered(&uctx, &db->rete_graph[r_id - 1u], r_ad, &row_hint, 0u, 0u, r_mode, &right);
             }
+            right.row_cap = 0u;
             bool r_hm = false; uint32_t r_sm = rel_bag_schema_mask(db, r_ad, &right, &r_hm);
             if (r_hm) { right_has_mask = true; right_mask |= r_sm; }
             if (ctx->overflow && *ctx->overflow) goto done;
-            if (uov && (right.count < DIV_OSI_BAG_MAX_ROWS || (ctx->eval_ops && *ctx->eval_ops > DIV_OSI_REL_MAX_OPS))) {
+            if (uov && (right.count < DIV_OSI_BAG_MAX_UNK_ROWS || (ctx->eval_ops && *ctx->eval_ops > DIV_OSI_REL_MAX_OPS))) {
                 if (ctx->overflow) *ctx->overflow = true;
                 status = DIV_OSI_Q_UNKNOWN; goto done;
             }
@@ -2868,7 +2880,6 @@ join_done:
         }
     }
     if (left_is_db) {
-        if (n->node_type == 6u) left.uncapped = true;
         status = rel_eval_db_filtered(ctx, &db->rete_graph[n->left_id - 1u], n->left_adapter_id, has_uncomp ? &uncomp_hint : NULL, 0u, 0u, mode, &left);
     } else if (left_is_ev) {
         status = mode == REL_MODE_OLD ? DIV_OSI_Q_FALSE
