@@ -846,6 +846,341 @@ static div_osi_query_res_t fixed_time_14_30_cb(void *user, const char *name,
     return DIV_OSI_Q_TRUE;
 }
 
+static const char *checked_fact_string(const div_osiris_runtime_t *rt, uint32_t slot)
+{
+    CHECK(slot < rt->fact_count && slot < DIV_OSI_RT_MAX_FACTS);
+    const div_osi_rt_fact_t *fact = &rt->facts[slot];
+    const char *text;
+    if (fact->sarg0_off == 1u) {
+        CHECK(fact->sarg0_len > 0u && fact->sarg0_len < DIV_OSI_RT_FACT_STR_CAP);
+        text = rt->fact_sarg0[slot];
+    } else {
+        CHECK(fact->sarg0_off >= 16u && fact->sarg0_off < UINT32_MAX - 1u);
+        CHECK(fact->sarg0_len >= DIV_OSI_RT_FACT_STR_CAP);
+        CHECK(rt->fact_sarg0_long_used <= DIV_OSI_RT_FACT_LONG_POOL_BYTES);
+        uint32_t start = fact->sarg0_off - 16u;
+        CHECK(start < rt->fact_sarg0_long_used);
+        CHECK(fact->sarg0_len < rt->fact_sarg0_long_used - start);
+        text = rt->fact_sarg0_long + start;
+    }
+    CHECK(text[fact->sarg0_len] == '\0');
+    return text;
+}
+
+static void check_pooled_order(div_osiris_runtime_t *rt, const char *over_str)
+{
+    char over_lo[521], over_hi[522];
+    memcpy(over_lo, over_str, 521u);
+    over_lo[519] = 'a';
+    memset(over_hi, 'z', 521u);
+    over_hi[521] = '\0';
+    char strings[1u + sizeof(over_hi)] = {0};
+    div_osiris_rete_node_t nodes[] = {
+        { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+        { .id = 2u, .node_type = 1u, .node_arity = 1u, .name = "DB_Oversize" },
+        { .id = 3u, .node_type = 4u, .left_id = 2u, .right_id = 1u },
+        { .id = 4u, .node_type = 6u, .left_id = 3u, .has_relop = 1u,
+          .relop_lcol = 255u, .relop_rcol = 0u,
+          .relop_lval = { .kind = DIV_OSI_VAL_STR, .str_off = 1u } },
+        { .id = 5u, .node_type = 7u, .left_id = 4u, .action_name = "Ordered" }
+    };
+    div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 5u,
+        .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
+    div_osi_rt_action_t acts[1];
+    const char *operands[] = { over_lo, over_hi, over_str };
+    for (size_t i = 0u; i < 3u; ++i) {
+        strcpy(strings + 1, operands[i]);
+        nodes[3].relop_op = 0u;
+        CHECK(div_osiris_rt_fire_event(rt, &graph, "NewHour", NULL, 0, acts, 1u) == (i == 0u ? 1u : 0u));
+        nodes[3].relop_op = 2u;
+        CHECK(div_osiris_rt_fire_event(rt, &graph, "NewHour", NULL, 0, acts, 1u) == (i == 1u ? 1u : 0u));
+        nodes[3].relop_op = 4u;
+        CHECK(div_osiris_rt_fire_event(rt, &graph, "NewHour", NULL, 0, acts, 1u) == (i == 2u ? 1u : 0u));
+    }
+}
+
+static void test_pooled_serialization(div_osiris_runtime_t *src, div_osiris_runtime_t *dst,
+                                      const char *over_str)
+{
+    memset(src, 0, sizeof(*src));
+    CHECK(!div_osiris_rt_has_stored_strings(NULL));
+    CHECK(!div_osiris_rt_has_stored_strings(src));
+    CHECK(div_osiris_rt_assert_fact(src, "DB_Inline", "Hero", 0));
+    CHECK(div_osiris_rt_assert_fact(src, "DB_Oversize", over_str, 0));
+    CHECK(div_osiris_rt_has_stored_strings(src));
+    check_pooled_order(src, over_str);
+
+    size_t sz = 0u, written = 0u;
+    CHECK(div_osiris_rt_serialize(src, NULL, 0u, &sz) == DIV_OK);
+    const size_t tail = 24u + 2u * 85u + 2048u;
+    const size_t long_entry = tail + 12u + 8u + strlen("Hero");
+    CHECK(sz == long_entry + 8u + strlen(over_str));
+    uint8_t *buf = malloc(sz + 1u);
+    CHECK(buf != NULL);
+    CHECK(div_osiris_rt_serialize(src, buf, sz, &written) == DIV_OK && written == sz);
+    CHECK(memcmp(buf + tail, "DVFS1\0\0\0", 8u) == 0);
+    CHECK(memcmp(buf + long_entry + 8u, over_str, strlen(over_str)) == 0);
+    CHECK(div_osiris_rt_deserialize(NULL, buf, sz) == DIV_OK);
+    CHECK(div_osiris_rt_deserialize_v2(dst, buf, tail) == DIV_OK);
+    CHECK(dst->fact_count == 2u && !div_osiris_rt_has_stored_strings(dst));
+    CHECK(div_osiris_rt_deserialize_v2(dst, buf, sz) == DIV_ERR_INVALID);
+    CHECK(div_osiris_rt_deserialize_v3(dst, buf, tail) == DIV_ERR_INVALID);
+    CHECK(div_osiris_rt_deserialize_v3(dst, buf, sz) == DIV_OK);
+    CHECK(div_osiris_rt_has_stored_strings(dst));
+    CHECK(strcmp(checked_fact_string(dst, 0u), "Hero") == 0);
+    CHECK(strcmp(checked_fact_string(dst, 1u), over_str) == 0);
+    for (unsigned int pass = 0u; pass < 3u; ++pass) {
+        if (pass == 0u) memset(dst, 0xA5, sizeof(*dst));
+        if (pass == 1u) memset(dst, 0, sizeof(*dst));
+        if (pass == 2u) CHECK(div_osiris_rt_assert_fact(dst, "DB_Stale", "Old", 0));
+        CHECK(div_osiris_rt_deserialize(dst, buf, sz) == DIV_OK);
+        CHECK(dst->fact_count == 2u);
+        CHECK(dst->fact_sarg0_long_used == strlen(over_str) + 1u);
+        CHECK(strcmp(checked_fact_string(dst, 0u), "Hero") == 0);
+        CHECK(strcmp(checked_fact_string(dst, 1u), over_str) == 0);
+        check_pooled_order(dst, over_str);
+    }
+
+    /* Reuse the source as a byte-for-byte snapshot of the populated destination. */
+    memcpy(src, dst, sizeof(*dst));
+    buf[sz] = 0u;
+    CHECK(div_osiris_rt_deserialize(dst, buf, sz - 1u) != DIV_OK);
+    CHECK(memcmp(dst, src, sizeof(*dst)) == 0);
+    CHECK(div_osiris_rt_deserialize(dst, buf, sz + 1u) != DIV_OK);
+    CHECK(memcmp(dst, src, sizeof(*dst)) == 0);
+    const struct { size_t offset; uint8_t value; } corruptions[] = {
+        { tail, 'X' },                 /* Magic */
+        { sz - 2u, 0u },              /* Embedded NUL */
+        { sz - 1u, 'a' },             /* Digest mismatch */
+        { 24u + 85u, 0u },            /* Inactive slot 1 */
+        { long_entry, 0u },           /* Duplicate slot 0 */
+        { long_entry + 4u, 7u }       /* 519 bytes instead of 520 */
+    };
+    for (size_t i = 0u; i < sizeof(corruptions) / sizeof(corruptions[0]); ++i) {
+        size_t offset = corruptions[i].offset;
+        uint8_t saved = buf[offset];
+        buf[offset] = corruptions[i].value;
+        CHECK(div_osiris_rt_deserialize(dst, buf, sz) != DIV_OK);
+        CHECK(div_osiris_rt_deserialize_v3(dst, buf, sz) == DIV_ERR_INVALID);
+        CHECK(memcmp(dst, src, sizeof(*dst)) == 0);
+        buf[offset] = saved;
+    }
+    /* Reverse the complete entries so both still match their facts. */
+    uint8_t first_entry[8u + sizeof("Hero") - 1u];
+    uint8_t *entries = buf + tail + 12u;
+    memcpy(first_entry, entries, sizeof(first_entry));
+    memmove(entries, buf + long_entry, sz - long_entry);
+    memcpy(buf + sz - sizeof(first_entry), first_entry, sizeof(first_entry));
+    CHECK(div_osiris_rt_deserialize(dst, buf, sz) == DIV_ERR_INVALID);
+    CHECK(memcmp(dst, src, sizeof(*dst)) == 0);
+    memmove(buf + long_entry, entries, sz - long_entry);
+    memcpy(entries, first_entry, sizeof(first_entry));
+    /* Use legacy fact tags so only the DVFS1 tail disqualifies the payload. */
+    buf[24u] = 1u;
+    buf[24u + 85u] = 1u;
+    CHECK(div_osiris_rt_deserialize_v1(NULL, buf, tail) == DIV_OK);
+    CHECK(div_osiris_rt_deserialize_v1(dst, buf, sz) != DIV_OK);
+    CHECK(memcmp(dst, src, sizeof(*dst)) == 0);
+    free(buf);
+}
+
+static void test_empty_tuple_serialization(div_osiris_runtime_t *rt, div_osiris_runtime_t *dst)
+{
+    static const uint8_t expected_tail[] = {
+        'D', 'V', 'F', 'S', '1', 0, 0, 0, 2, 0, 0, 0,
+        0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+        1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff
+    };
+    uint8_t buf[24u + 3u * 85u + 2048u + sizeof(expected_tail)];
+    size_t size = 0u, written = 0u;
+    div_osiris_rt_init(rt);
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_EmptyOnly", "", 0));
+    CHECK(div_osiris_rt_has_stored_strings(rt));
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Both", "", 0));
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Both", NULL, 0));
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_ZeroOnly", NULL, 0));
+    CHECK(rt->fact_count == 3u);
+    CHECK(rt->facts[0].sarg0_off == UINT32_MAX);
+    CHECK(rt->facts[1].sarg0_off == UINT32_MAX - 1u);
+    CHECK(rt->facts[2].sarg0_off == 0u);
+    CHECK(div_osiris_rt_has_stored_strings(rt));
+    CHECK(div_osiris_rt_serialize(rt, NULL, 0u, &size) == DIV_OK && size == sizeof(buf));
+    CHECK(div_osiris_rt_serialize(rt, buf, sizeof(buf), &written) == DIV_OK && written == size);
+    CHECK(memcmp(buf + written - sizeof(expected_tail), expected_tail, sizeof(expected_tail)) == 0);
+    CHECK(div_osiris_rt_deserialize_v2(dst, buf, written) == DIV_ERR_INVALID);
+    CHECK(div_osiris_rt_deserialize(NULL, buf, written) == DIV_OK);
+    CHECK(div_osiris_rt_deserialize_v3(dst, buf, written) == DIV_OK);
+    CHECK(dst->fact_count == 3u && div_osiris_rt_has_stored_strings(dst));
+    for (uint32_t slot = 0u; slot < rt->fact_count; ++slot)
+        CHECK(dst->facts[slot].sarg0_off == rt->facts[slot].sarg0_off);
+
+    /* Each base fact starts with its active tag. Neither marker is valid on a nullary fact. */
+    for (size_t i = 0u; i < 2u; ++i) {
+        size_t active = 24u + i * 85u;
+        CHECK(buf[active] == 1u);
+        buf[active] = 2u;
+        CHECK(div_osiris_rt_deserialize(NULL, buf, written) == DIV_ERR_INVALID);
+        CHECK(div_osiris_rt_deserialize_v3(dst, buf, written) == DIV_ERR_INVALID);
+        buf[active] = 1u;
+    }
+
+    /* The combined marker requires a zero integer in the second base fact. */
+    buf[24u + 2u * 85u - 4u] = 1u;
+    CHECK(div_osiris_rt_deserialize(NULL, buf, written) == DIV_ERR_INVALID);
+    CHECK(div_osiris_rt_deserialize_v3(dst, buf, written) == DIV_ERR_INVALID);
+
+    /* Replace the length and remove the payload so only the marker is invalid. */
+    div_osiris_rt_init(rt);
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Text", "x", 0));
+    CHECK(div_osiris_rt_serialize(rt, buf, sizeof(buf), &written) == DIV_OK);
+    CHECK(written == 24u + 85u + 2048u + 12u + 8u + 1u);
+    --written;
+    for (size_t i = 0u; i < 2u; ++i) {
+        memcpy(buf + written - 4u, expected_tail + 12u + i * 8u + 4u, 4u);
+        CHECK(div_osiris_rt_deserialize(NULL, buf, written) == DIV_ERR_INVALID);
+        CHECK(div_osiris_rt_deserialize_v3(dst, buf, written) == DIV_ERR_INVALID);
+    }
+
+    div_osiris_rt_init(rt);
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_ZeroOnly", NULL, 0));
+    CHECK(!div_osiris_rt_has_stored_strings(rt));
+    CHECK(div_osiris_rt_serialize(rt, buf, sizeof(buf), &written) == DIV_OK);
+    CHECK(written == 24u + 85u + 2048u);
+    CHECK(div_osiris_rt_deserialize_v2(dst, buf, written) == DIV_OK);
+    CHECK(dst->fact_count == 1u && dst->facts[0].sarg0_off == 0u);
+    CHECK(div_osiris_rt_has_fact(dst, "DB_ZeroOnly") && !div_osiris_rt_has_stored_strings(dst));
+}
+
+static void test_fact_pool_boundary(div_osiris_runtime_t *rt, div_osiris_runtime_t *dst)
+{
+    const size_t capacity = DIV_OSI_RT_FACT_LONG_POOL_BYTES;
+    const size_t limit = DIV_OSI_RT_MAX_SERIAL_BYTES;
+    CHECK(DIV_OSI_RT_FACT_STR_CAP == 512u);
+    CHECK(capacity == 512u * 1024u);
+    CHECK(limit == 2u * 1024u * 1024u);
+    char long_arg[DIV_OSI_RT_FACT_STR_CAP + 1u];
+    memset(long_arg, 'y', DIV_OSI_RT_FACT_STR_CAP);
+    long_arg[DIV_OSI_RT_FACT_STR_CAP] = '\0';
+    char *text = malloc(capacity + 1u);
+    uint8_t *buf = malloc(limit + 2u);
+    CHECK(text && buf);
+    memset(text, 'x', capacity);
+    text[capacity] = '\0';
+    div_osiris_rt_init(rt);
+    CHECK(!div_osiris_rt_assert_fact(rt, "DB_TooLarge", text, 0));
+    CHECK(rt->fact_count == 0u && rt->fact_sarg0_long_used == 0u);
+    text[capacity - 1u] = '\0';
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Full", text, 0));
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    CHECK(rt->facts[0].sarg0_off == 16u);
+    CHECK(strcmp(checked_fact_string(rt, 0u), text) == 0);
+    memcpy(dst, rt, sizeof(*rt));
+    CHECK(!div_osiris_rt_assert_fact(rt, "DB_Extra", long_arg, 0));
+    CHECK(memcmp(rt, dst, sizeof(*rt)) == 0);
+    div_osiris_rete_node_t node = { .id = 1u, .node_type = 1u, .node_arity = 1u, .name = "DB_Extra" };
+    div_osiris_story_db_t db = { .rete_graph = &node, .parsed_rete_count = 1u };
+    div_osiris_adapter_t adapter = { .id = 1u };
+    div_osiris_story_db_t rel_db = { .rete_graph = &node, .parsed_rete_count = 1u,
+        .adapters = &adapter, .adapter_count = 1u };
+    CHECK(div_osiris_rt_fire_event(rt, &rel_db, "DB_Extra", long_arg, 0, NULL, 0u) == DIV_OSI_RT_FIRE_OOM);
+    CHECK(memcmp(rt, dst, sizeof(*rt)) == 0);
+
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Extra", "x", 0));
+    CHECK(rt->fact_count == 2u && rt->facts[1].sarg0_off == 1u);
+    CHECK(strcmp(checked_fact_string(rt, 1u), "x") == 0);
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    CHECK(memcmp(rt->fact_sarg0_long, text, capacity) == 0);
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Empty", "", 0));
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Integer", NULL, 1));
+    CHECK(div_osiris_rt_set_flag(rt, "ExtraFlag", 1));
+    CHECK(div_osiris_rt_set_default_dialog(rt, "ExtraNpc", "ExtraDialog"));
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    size_t written = 0u;
+    CHECK(div_osiris_rt_serialize(rt, buf, limit, &written) == DIV_OK && written <= limit);
+    CHECK(div_osiris_rt_deserialize(NULL, buf, written) == DIV_OK);
+    CHECK(div_osiris_rt_deserialize_v3(dst, buf, written) == DIV_OK);
+    CHECK(dst->fact_sarg0_long_used == capacity);
+    CHECK(strcmp(checked_fact_string(dst, 0u), text) == 0);
+    CHECK(strcmp(checked_fact_string(dst, 1u), "x") == 0);
+
+    div_osiris_rt_init(rt);
+    CHECK(rt->fact_sarg0_long_used == 0u);
+    /* Load just the DVOS2 base to replay digest-only strings of 511 and 512 bytes. */
+    const char *short_arg = long_arg + 1;
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Extra", short_arg, 0));
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Extra", long_arg, 0));
+    CHECK(rt->fact_sarg0_long_used == sizeof(long_arg));
+    CHECK(div_osiris_rt_serialize(rt, buf, limit, &written) == DIV_OK);
+    const size_t header = 24u, fact_size = 85u;
+    const size_t tail = header + 2u * fact_size + 2048u;
+    CHECK(written > tail);
+    CHECK(div_osiris_rt_deserialize_v2(rt, buf, tail) == DIV_OK);
+    CHECK(rt->facts[0].sarg0_off == 0u && rt->facts[1].sarg0_off == 0u);
+    CHECK(rt->fact_sarg0_long_used == 0u);
+    CHECK(!div_osiris_rt_has_stored_strings(rt));
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Full", text, 0));
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    CHECK(div_osiris_rt_fire_event(rt, &db, "DB_Extra", short_arg, 0, NULL, 0u) == 0u);
+    CHECK(rt->fact_count == 3u && rt->facts[0].sarg0_off == 1u);
+    CHECK(strcmp(checked_fact_string(rt, 0u), short_arg) == 0);
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    CHECK(memcmp(rt->fact_sarg0_long, text, capacity) == 0);
+    memcpy(dst, rt, sizeof(*rt));
+    CHECK(div_osiris_rt_fire_event(rt, &rel_db, "DB_Extra", long_arg, 0, NULL, 0u) == DIV_OSI_RT_FIRE_OOM);
+    CHECK(memcmp(rt, dst, sizeof(*rt)) == 0);
+    CHECK(div_osiris_rt_fire_event(rt, &db, "DB_Extra", long_arg, 0, NULL, 0u) == 0u);
+    CHECK(rt->fact_count == 3u && rt->facts[1].sarg0_off == 0u);
+    CHECK(div_osiris_rt_has_fact(rt, "DB_Extra"));
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    CHECK(memcmp(rt->fact_sarg0_long, text, capacity) == 0);
+
+    div_osiris_rete_node_t legacy_nodes[] = {
+        { .id = 1u, .node_type = 1u, .node_arity = 0u, .name = "DB_DigestOnly" },
+        { .id = 2u, .node_type = 7u, .left_id = 1u, .action_name = "Fired" }
+    };
+    div_osiris_story_db_t legacy_db = { .rete_graph = legacy_nodes, .parsed_rete_count = 2u };
+    CHECK(div_osiris_rt_fire_event(rt, &legacy_db, "DB_DigestOnly", long_arg, 0, NULL, 0u) == 1u);
+    CHECK(rt->fact_count == 4u && rt->facts[3].sarg0_off == 0u);
+    CHECK(rt->facts[3].sarg0_len == DIV_OSI_RT_FACT_STR_CAP);
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    CHECK(memcmp(rt->fact_sarg0_long, text, capacity) == 0);
+
+    /* Exceed both the long-string pool and the serialized size limit. */
+    memset(buf, 'z', limit + 1u);
+    buf[limit + 1u] = '\0';
+    CHECK(div_osiris_rt_fire_event(rt, &legacy_db, "DB_DigestOnly", (const char *)buf, 0, NULL, 0u) == 1u);
+    CHECK(rt->fact_count == 5u && rt->facts[4].sarg0_off == 0u);
+    CHECK(rt->facts[4].sarg0_len == limit + 1u);
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    CHECK(memcmp(rt->fact_sarg0_long, text, capacity) == 0);
+
+    /* Two half-pool strings fit on the wire but need two extra bytes for NULs.
+     * Duplicate a valid entry and its fact, changing only the slot and integer. */
+    div_osiris_rt_init(rt);
+    text[capacity / 2u] = '\0';
+    CHECK(div_osiris_rt_assert_fact(rt, "DB_Half", text, 0));
+    CHECK(div_osiris_rt_serialize(rt, buf, limit, &written) == DIV_OK);
+    const size_t entry_size = 8u + capacity / 2u;
+    CHECK(written == header + fact_size + 2048u + 12u + entry_size);
+    CHECK(written + fact_size + entry_size <= limit);
+    memmove(buf + header + 2u * fact_size, buf + header + fact_size, written - header - fact_size);
+    memcpy(buf + header + fact_size, buf + header, fact_size);
+    buf[0] = 2u;
+    buf[header + 2u * fact_size - 4u] = 1u;
+    buf[tail + 8u] = 2u;
+    uint8_t *first = buf + tail + 12u;
+    memcpy(first + entry_size, first, entry_size);
+    first[entry_size] = 1u;
+    written += fact_size + entry_size;
+    CHECK(div_osiris_rt_deserialize(NULL, buf, tail) == DIV_OK);
+    memcpy(rt, dst, sizeof(*dst));
+    CHECK(div_osiris_rt_deserialize(NULL, buf, written) == DIV_ERR_INVALID);
+    CHECK(div_osiris_rt_deserialize(dst, buf, written) == DIV_ERR_INVALID);
+    CHECK(memcmp(dst, rt, sizeof(*dst)) == 0);
+    free(buf);
+    free(text);
+}
+
 static void test_relational_queries(void)
 {
     buf_t story; build_v41_story(&story, 0u);
@@ -1239,6 +1574,9 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u,
                                          relational_string_flag, NULL) == 1u);
     }
+    char over_str[521];
+    memset(over_str, 'z', 520u);
+    over_str[520] = '\0';
     {
         div_osiris_runtime_t *pool_rt = calloc(1u, sizeof(*pool_rt));
         char big_str[501], pred[32];
@@ -1256,13 +1594,11 @@ static void test_relational_queries(void)
         new_big_str[500] = '\0';
         CHECK(div_osiris_rt_assert_fact(pool_rt, "DB_Pool_Full", new_big_str, 1));
         CHECK(div_osiris_rt_has_fact(pool_rt, "DB_Pool_Full"));
-        CHECK(pool_rt->facts[130].sarg0_off == 1u);
-        char over_str[521];
-        memset(over_str, 'z', 520u);
-        over_str[520] = '\0';
-        CHECK(!div_osiris_rt_assert_fact(pool_rt, "DB_Oversize", over_str, 2));
-        CHECK(!div_osiris_rt_has_fact(pool_rt, "DB_Oversize"));
-        CHECK(pool_rt->fact_count == 131u);
+        CHECK(strcmp(checked_fact_string(pool_rt, 130u), new_big_str) == 0);
+        CHECK(div_osiris_rt_assert_fact(pool_rt, "DB_Oversize", over_str, 2));
+        CHECK(div_osiris_rt_has_fact(pool_rt, "DB_Oversize"));
+        CHECK(strcmp(checked_fact_string(pool_rt, 131u), over_str) == 0);
+        CHECK(pool_rt->fact_count == 132u);
         pool_rt->facts[129].sarg0_off = 0u;
         char strings[509] = {0};
         memcpy(strings + 1, big_str, sizeof(big_str));
@@ -1289,12 +1625,18 @@ static void test_relational_queries(void)
             .rete_action_strings_len = sizeof(strings) };
         div_osi_rt_action_t acts[1];
         CHECK(div_osiris_rt_fire_event_q(pool_rt, &rel_db, "DB_Pool_New", over_str, 1,
-                                         acts, 1u, NULL, NULL) == DIV_OSI_RT_FIRE_OOM);
-        CHECK(!div_osiris_rt_has_fact(pool_rt, "DB_Pool_New"));
-        CHECK(pool_rt->fact_count == 131u);
+                                         acts, 1u, NULL, NULL) == 0u);
+        CHECK(div_osiris_rt_has_fact(pool_rt, "DB_Pool_New"));
+        CHECK(pool_rt->fact_count == 133u);
+        const char *original = checked_fact_string(pool_rt, 131u);
+        const char *repeated = checked_fact_string(pool_rt, 132u);
+        CHECK(repeated >= original + sizeof(over_str));
+        CHECK(strcmp(repeated, original) == 0);
         CHECK(div_osiris_rt_fire_event_q(pool_rt, &rel_db, "DB_Pool_New", new_big_str, 1,
                                          acts, 1u, NULL, NULL) == 0u);
         CHECK(div_osiris_rt_has_fact(pool_rt, "DB_Pool_New"));
+        CHECK(pool_rt->fact_count == 134u);
+        CHECK(strcmp(checked_fact_string(pool_rt, 133u), new_big_str) == 0);
         CHECK(div_osiris_rt_fire_event_q(pool_rt, &rel_db, "NewHour", NULL, 0, acts, 1u,
                                          NULL, NULL) == 0u);
         n[2].left_adapter_id = 1u; adapter.const_count = 1u; adapter.o2i_len = 1u;
@@ -1309,13 +1651,16 @@ static void test_relational_queries(void)
         CHECK(acts[0].has_iarg && acts[0].iarg == 1);
 
         div_osiris_rete_node_t legacy_nodes[] = {
-            { .id = 1u, .node_type = 1u, .name = "DB_Oversize" },
+            { .id = 1u, .node_type = 1u, .name = "DB_OversizeLegacy" },
             { .id = 2u, .node_type = 7u, .left_id = 1u, .action_name = "Fired" }
         };
         div_osiris_story_db_t legacy_db = { .rete_graph = legacy_nodes, .parsed_rete_count = 2u };
-        CHECK(div_osiris_rt_fire_event(pool_rt, &legacy_db, "DB_Oversize", over_str, 2, acts, 1u) == 1u);
+        CHECK(div_osiris_rt_fire_event(pool_rt, &legacy_db, "DB_OversizeLegacy", over_str, 2, acts, 1u) == 1u);
         free(pool_rt);
     }
+    test_pooled_serialization(&rt, &copy, over_str);
+    test_empty_tuple_serialization(&rt, &copy);
+    test_fact_pool_boundary(&rt, &copy);
     {
         div_osiris_rete_node_t nodes[37] = {0};
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "DB_Rollback" };
@@ -1332,17 +1677,23 @@ static void test_relational_queries(void)
         div_osiris_runtime_t *before = calloc(1u, sizeof(*before));
         CHECK(rollback_rt != NULL && before != NULL);
         memset(rollback_rt->fact_sarg0[0], 0x5A, sizeof(rollback_rt->fact_sarg0[0]));
-        *before = *rollback_rt;
+        memset(rollback_rt->fact_sarg0_long, 0x5A, 1024u);
+        memcpy(before, rollback_rt, sizeof(*before));
         CHECK(div_osiris_rt_fire_event(rollback_rt, &db, "DB_Rollback", "RollbackSentinel", 0,
                                        NULL, 0u) == DIV_OSI_RT_FIRE_OOM);
         CHECK(memcmp(rollback_rt, before, sizeof(*rollback_rt)) == 0);
+        CHECK(rollback_rt->fact_sarg0_long_used == 0u);
+        CHECK(div_osiris_rt_fire_event(rollback_rt, &db, "DB_Rollback", over_str, 0,
+                                       NULL, 0u) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(memcmp(rollback_rt, before, sizeof(*rollback_rt)) == 0);
+        CHECK(rollback_rt->fact_sarg0_long_used == 0u);
         free(before);
         free(rollback_rt);
     }
     {
-        char strings[1u + DIV_OSI_RT_FACT_STR_CAP] = {0};
-        memset(strings + 1, 'x', DIV_OSI_RT_FACT_STR_CAP - 1u);
-        strings[DIV_OSI_RT_FACT_STR_CAP - 1u] = 'b';
+        char strings[1u + 512u] = {0};
+        memset(strings + 1, 'x', 512u - 1u);
+        strings[512u - 1u] = 'b';
         div_osiris_rete_node_t n[] = {
             { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
             { .id = 2u, .node_type = 1u, .node_arity = 1u, .name = "DB_MaxString" },
@@ -1357,10 +1708,10 @@ static void test_relational_queries(void)
         div_osi_rt_action_t acts[1];
         memset(&rt, 0, sizeof(rt));
         CHECK(div_osiris_rt_assert_fact(&rt, "DB_MaxString", strings + 1, 0));
-        strings[DIV_OSI_RT_FACT_STR_CAP - 1u] = 'c';
+        strings[512u - 1u] = 'c';
         CHECK(div_osiris_rt_fire_event(&rt, &g, "NewHour", NULL, 0, acts, 1u) == 1u);
         n[3].relop_op = 2u;
-        strings[DIV_OSI_RT_FACT_STR_CAP - 1u] = 'a';
+        strings[512u - 1u] = 'a';
         CHECK(div_osiris_rt_fire_event(&rt, &g, "NewHour", NULL, 0, acts, 1u) == 1u);
     }
     {
@@ -2163,6 +2514,8 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_fire_event_with_arity(&rt, &g, "DB_NullAndEmpty", 1u, NULL, 0, acts, 1u) == 0u);
         CHECK(div_osiris_rt_fire_event_with_arity(&rt, &g, "DB_NullAndEmpty", 2u, "", 0, acts, 1u) == 0u);
         CHECK(div_osiris_rt_assert_fact(&rt, "DB_NullAndEmpty", NULL, 0));
+        CHECK(rt.fact_count == 1u && rt.facts[0].active == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
+        CHECK(div_osiris_rt_has_stored_strings(&rt));
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
         constant.val = (div_osiris_val_t){ .kind = DIV_OSI_VAL_STR };
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
@@ -2783,6 +3136,34 @@ static void test_relational_queries(void)
     }
     {
         div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 1u, .node_arity = 1u, .arity_kind = 2u, .name = "DB_DupEmpty" }
+        };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 1u };
+        div_osi_rt_action_t acts[1];
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_DupEmpty", NULL, 0));
+        CHECK(rt.fact_count == 1u && rt.facts[0].active == 1u && rt.facts[0].sarg0_off == 0u);
+        CHECK(div_osiris_rt_fire_event_with_arity(&rt, &g, "DB_DupEmpty", 2u, "", 0, acts, 1u) == 0u);
+        CHECK(rt.fact_count == 2u && rt.facts[1].active == 3u && rt.facts[1].sarg0_off == UINT32_MAX);
+        CHECK(!div_osiris_rt_assert_fact(&rt, "DB_DupEmpty", "", 0));
+        CHECK(rt.fact_count == 2u && rt.facts[0].sarg0_off == 0u);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 1u, .node_arity = 1u, .arity_kind = 2u, .name = "DB_DupZero" }
+        };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 1u };
+        div_osi_rt_action_t acts[1];
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_DupZero", "", 0));
+        CHECK(rt.fact_count == 1u && rt.facts[0].active == 1u && rt.facts[0].sarg0_off == UINT32_MAX);
+        CHECK(div_osiris_rt_fire_event_with_arity(&rt, &g, "DB_DupZero", 2u, NULL, 0, acts, 1u) == 0u);
+        CHECK(rt.fact_count == 2u && rt.facts[1].active == 3u && rt.facts[1].sarg0_off == 0u);
+        CHECK(!div_osiris_rt_assert_fact(&rt, "DB_DupZero", NULL, 0));
+        CHECK(rt.fact_count == 2u && rt.facts[0].sarg0_off == UINT32_MAX);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
             { .id = 1u, .node_type = 3u, .name = "Random" },
             { .id = 2u, .node_type = 1u, .node_arity = 3u, .arity_kind = 2u, .ref = 1u, .name = "DB_PartBound" },
             { .id = 3u, .node_type = 4u, .left_id = 1u, .left_adapter_id = 1u, .right_id = 2u },
@@ -3186,7 +3567,7 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_assert_fact(&rt, "DB_DigRestore", "Secret", 0));
         rt.facts[0].sarg0_off = 0u;
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_DigRestore", "Secret", 0, acts, 1u, NULL, NULL) == 0u);
-        CHECK(rt.facts[0].sarg0_off != 0u);
+        CHECK(strcmp(checked_fact_string(&rt, 0u), "Secret") == 0);
     }
     {
         div_osiris_rete_node_t n[] = {
@@ -5629,6 +6010,7 @@ int main(void)
             CHECK(strcmp(acts[0].action_name, arity == 1u ? "NotAnd" : "And") == 0);
         }
         /* Simulate a legacy serialized parameterized fact. */
+        dst->facts[0].sarg0_off = 0u;
         CHECK(div_osiris_rt_serialize(dst, serialized, size, &written) == DIV_OK);
         CHECK(div_osiris_rt_deserialize_v1(NULL, serialized, written) != DIV_OK);
         serialized[24u] = 1u;
@@ -5668,6 +6050,7 @@ int main(void)
         graph.rete_graph = shared_nodes;
         graph.parsed_rete_count = 8u;
         CHECK(div_osiris_rt_assert_fact(dst, "SharedDB", "Hero", 42));
+        dst->facts[0].sarg0_off = 0u; /* Legacy saves carry only the digest. */
         CHECK(div_osiris_rt_serialize(dst, serialized, size, &written) == DIV_OK);
         serialized[24u] = 1u;
         CHECK(div_osiris_rt_deserialize_v1(NULL, serialized, written) == DIV_OK);

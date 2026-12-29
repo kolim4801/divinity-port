@@ -13,11 +13,12 @@ extern "C" {
 
 #define DIV_OSI_RT_MAX_FACTS 1024u
 #define DIV_OSI_RT_FACT_STR_CAP 512u
+#define DIV_OSI_RT_FACT_LONG_POOL_BYTES (512u * 1024u)
 #define DIV_OSI_RT_MAX_FLAGS 1024u
 #define DIV_OSI_RT_MAX_DEF_DLGS 1024u
 #define DIV_OSI_RT_MAX_STEPS 4096u
 #define DIV_OSI_RT_MAX_ACTIONS 64u
-#define DIV_OSI_RT_MAX_SERIAL_BYTES (256u * 1024u)
+#define DIV_OSI_RT_MAX_SERIAL_BYTES (2u * 1024u * 1024u)
 #define DIV_OSI_RT_FIRE_OOM UINT32_MAX
 
 typedef struct {
@@ -27,6 +28,9 @@ typedef struct {
     uint64_t sarg0_len;
     int32_t iarg0;
     uint8_t active;
+    /* 0 is absent/digest-only. 1 is inline in fact_sarg0[slot] (< 512 B).
+     * 16..(16 + DIV_OSI_RT_FACT_LONG_POOL_BYTES - 1) is a 16-based byte offset
+     * into fact_sarg0_long (>= 512 B). UINT32_MAX - 1 and UINT32_MAX mark empty tuples. */
     uint32_t sarg0_off;
 } div_osi_rt_fact_t;
 
@@ -76,16 +80,30 @@ typedef struct {
     uint32_t total_rules_fired;
     uint32_t active_node_marks[512];
     char fact_sarg0[DIV_OSI_RT_MAX_FACTS][DIV_OSI_RT_FACT_STR_CAP];
+    char fact_sarg0_long[DIV_OSI_RT_FACT_LONG_POOL_BYTES];
+    uint32_t fact_sarg0_long_used;
 } div_osiris_runtime_t;
 
 /* Initializes or resets POD runtime storage. */
 void div_osiris_rt_init(div_osiris_runtime_t *rt);
-/* Emits DVOS2 fact tags 0..3. With out == NULL and cap == 0, writes the exact required byte count to *out_len. */
+bool div_osiris_rt_has_stored_strings(const div_osiris_runtime_t *rt);
+/* Emits the base DVOS2 payload when div_osiris_rt_has_stored_strings(rt) is
+ * false, or DVOS3 (base plus a trailing DVFS1 section) when it is true.
+ * Callers framing the payload MUST write "DVOS3\0\0\0" when it is true and
+ * "DVOS2\0\0\0" otherwise. With out == NULL and cap == 0, writes the exact
+ * required byte count to *out_len. Every valid runtime serializes within
+ * DIV_OSI_RT_MAX_SERIAL_BYTES (2 MiB). */
 div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *out, size_t cap, size_t *out_len);
-/* Accepts DVOS2 fact tags 0..3 and legacy DVOS1 tags 0..1. With out_rt == NULL, validates without mutation; errors never partially mutate out_rt. Safe on uninitialized or populated out_rt. */
+/* Accepts DVOS1, DVOS2, and DVOS3 payloads. Safe on
+ * uninitialized or populated out_rt. Writes out_rt only on success and accepts
+ * out_rt == NULL for validation alone. */
 div_status_t div_osiris_rt_deserialize(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len);
 /* Strictly loads legacy DVOS1 payloads (rejects arity-tagged fact states > 1). */
 div_status_t div_osiris_rt_deserialize_v1(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len);
+/* Strictly loads base-only DVOS2 (arity tags 0..3, rejects DVFS1). */
+div_status_t div_osiris_rt_deserialize_v2(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len);
+/* Strictly loads DVOS3 (arity tags 0..3, requires a valid trailing DVFS1 section). */
+div_status_t div_osiris_rt_deserialize_v3(div_osiris_runtime_t *out_rt, const uint8_t *buf, size_t len);
 /* Reserves a flag/default-dialog slot (active=2) invisible to lookups and serialization; subsequent set upgrades it to active=1. */
 bool div_osiris_rt_reserve_flag(div_osiris_runtime_t *rt, const char *key);
 bool div_osiris_rt_reserve_default_dialog(div_osiris_runtime_t *rt, const char *npc);
@@ -98,24 +116,29 @@ const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, con
  * satisfy nullary (arity 0) DB nodes as well as empty-tuple lookups; non-empty
  * args assert a parameterized (arity > 0) fact and do not satisfy nullary
  * (arity 0) DB nodes. Returns false without mutating rt if the fact is already
- * present, fact storage is full, or sarg0 length >= DIV_OSI_RT_FACT_STR_CAP. */
+ * present or fact storage is full. Non-empty strings shorter than
+ * DIV_OSI_RT_FACT_STR_CAP always use their dedicated fact_sarg0[slot] buffer
+ * without pool contention. Strings at least that long use the runtime's inline
+ * DIV_OSI_RT_FACT_LONG_POOL_BYTES (512 KiB) POD pool. Init, deserialize, rollback,
+ * and freeing the runtime reclaim pool space automatically. */
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0);
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
 /* Propositional 3-valued Kleene RETE evaluation treats RelOp and named external
  * Builtin queries as opaque predicates: TRI_UNKNOWN unless an explicit upstream
  * input is proven TRI_FALSE. Parentless named Builtins yield TRI_UNKNOWN so
  * NotAnd does not falsely fire. */
-/* Returns DIV_OSI_RT_FIRE_OOM without modifying rt or invoking callbacks if scratch
- * allocation fails, persistent DB fact storage is full, or a relational DB fact
- * string reaches DIV_OSI_RT_FACT_STR_CAP. Transient non-DB events still evaluate
- * and invoke callbacks without evicting active facts. */
+/* All div_osiris_rt_fire_event variants use the same per-slot buffers and inline
+ * long-string pool as div_osiris_rt_assert_fact.
+ * When inserting a new fact with a string argument at least DIV_OSI_RT_FACT_STR_CAP
+ * bytes long that cannot fit in fact_sarg0_long, non-relational DB events fall back
+ * to digest-only storage. Relational DB events return DIV_OSI_RT_FIRE_OOM without
+ * modifying rt.
+ * Returns DIV_OSI_RT_FIRE_OOM without modifying rt or invoking callbacks if scratch
+ * or string allocation fails or persistent DB fact storage is full.
+ * Transient non-DB events still evaluate and invoke callbacks without evicting active facts. */
 uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                      const char *event_name, const char *sarg0, int32_t iarg0,
                                      void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user);
-/* Returns DIV_OSI_RT_FIRE_OOM without modifying rt or invoking callbacks if scratch
- * allocation fails, persistent DB fact storage is full, or a relational DB fact
- * string reaches DIV_OSI_RT_FACT_STR_CAP. Transient non-DB events still evaluate
- * and invoke callbacks without evicting active facts. */
 uint32_t div_osiris_rt_fire_event(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                   const char *event_name, const char *sarg0, int32_t iarg0,
                                   div_osi_rt_action_t *out_actions, uint32_t max_actions);

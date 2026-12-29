@@ -38,6 +38,53 @@ static void rewrite_save_hash(FILE *f)
     CHECK(fwrite(hash.bytes, 1, sizeof hash.bytes, f) == sizeof hash.bytes && fflush(f) == 0);
 }
 
+static uint32_t save_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void write_base_only_save(FILE *source, size_t osi_magic_off, const char *path)
+{
+    CHECK(fseek(source, 0L, SEEK_END) == 0);
+    long end = ftell(source);
+    CHECK(end >= 52L && fseek(source, 0L, SEEK_SET) == 0);
+    size_t size = (size_t)end;
+    uint8_t *save = malloc(size);
+    CHECK(save != NULL && fread(save, 1u, size, source) == size);
+    uint32_t extra_len = save_u32(save + 16u);
+    uint32_t version = save_u32(save + 8u);
+    CHECK(version == 9u || version == 10u);
+    CHECK(save_u32(save + 12u) == div_world_sim_payload_size(version));
+    CHECK(size == 52u + div_world_sim_payload_size(version) + extra_len);
+
+    /* Osiris magic and 32 DD1 flag words precede the Osiris length. */
+    size_t len_off = osi_magic_off + 8u + 32u * 8u;
+    size_t osi_start = len_off + 4u;
+    const char *magic = version == 9u ? "DVOS1\0\0\0" : "DVOS2\0\0\0";
+    CHECK(osi_start <= size && memcmp(save + osi_magic_off, magic, 8u) == 0);
+    uint32_t osi_len = save_u32(save + len_off);
+    const uint32_t tail_len = 12u + 8u + 3u; /* DVFS1 header, one entry and "arg". */
+    CHECK(osi_len >= tail_len && osi_len <= size - osi_start && extra_len >= osi_len);
+    uint32_t base_size = osi_len - tail_len;
+    size_t aliases = osi_start + osi_len;
+    CHECK(memcmp(save + osi_start + base_size, "DVFS1\0\0\0", 8u) == 0);
+    if (version == 9u) CHECK(div_osiris_rt_deserialize_v1(NULL, save + osi_start, base_size) == DIV_OK);
+    else CHECK(div_osiris_rt_deserialize_v2(NULL, save + osi_start, base_size) == DIV_OK);
+    CHECK(size - aliases >= 8u && memcmp(save + aliases, "DVAL1\0\0\0", 8u) == 0);
+    memmove(save + osi_start + base_size, save + aliases, size - aliases);
+    size -= tail_len;
+    extra_len -= tail_len;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        save[len_off + i] = (uint8_t)(base_size >> (i * 8u));
+        save[16u + i] = (uint8_t)(extra_len >> (i * 8u));
+    }
+    FILE *legacy = fopen(path, "w+b");
+    CHECK(legacy != NULL && fwrite(save, 1u, size, legacy) == size);
+    free(save);
+    rewrite_save_hash(legacy);
+    CHECK(fclose(legacy) == 0);
+}
+
 typedef struct { uint8_t bytes[128]; size_t bits; } bit_writer_t;
 
 static void temp_dir(char *out, size_t cap)
@@ -564,8 +611,29 @@ static void test_embedded_thumb(void)
     long osi_magic_off = 52L + (long)div_world_sim_payload_size(10u) + 4L + (long)before_len + 24L + 1L;
     uint8_t osi_magic[8];
     CHECK(fseek(f, osi_magic_off, SEEK_SET) == 0);
-    CHECK(fread(osi_magic, 1, sizeof osi_magic, f) == sizeof osi_magic && memcmp(osi_magic, "DVOS2\0\0\0", 8u) == 0);
+    CHECK(fread(osi_magic, 1, sizeof osi_magic, f) == sizeof osi_magic && memcmp(osi_magic, "DVOS3\0\0\0", 8u) == 0);
     CHECK(fseek(f, osi_magic_off + 292L, SEEK_SET) == 0 && fgetc(f) == 3);
+    CHECK(fseek(f, osi_magic_off + 4L, SEEK_SET) == 0 && fputc('2', f) != EOF);
+    rewrite_save_hash(f);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_ERR_INVALID);
+
+    char base_path[4096];
+    path_join(base_path, sizeof base_path, dir, "base-v10.divs1");
+    write_base_only_save(f, (size_t)osi_magic_off, base_path);
+    CHECK(div_world_sim_probe_save_file(false, &story, base_path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, base_path, false, NULL) == DIV_OK);
+    CHECK(div_osiris_rt_has_fact(&story.osiris_rt, "SavedFact"));
+    CHECK(!div_osiris_rt_has_stored_strings(&story.osiris_rt));
+    FILE *base_file = fopen(base_path, "r+b");
+    CHECK(base_file != NULL && fseek(base_file, osi_magic_off + 4L, SEEK_SET) == 0);
+    CHECK(fputc('3', base_file) != EOF);
+    rewrite_save_hash(base_file);
+    CHECK(fclose(base_file) == 0);
+    CHECK(div_world_sim_probe_save_file(false, &story, base_path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_ERR_INVALID);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, base_path, false, NULL) == DIV_ERR_INVALID);
+    CHECK(remove(base_path) == 0);
+
     CHECK(fseek(f, 8L, SEEK_SET) == 0 && fputc(9, f) != EOF);
     CHECK(fseek(f, osi_magic_off + 4L, SEEK_SET) == 0 && fputc('1', f) != EOF);
     rewrite_save_hash(f);
@@ -573,19 +641,41 @@ static void test_embedded_thumb(void)
     CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
     CHECK(fseek(f, osi_magic_off + 292L, SEEK_SET) == 0 && fputc(1, f) != EOF);
     rewrite_save_hash(f);
-    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
-    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);
+    CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+
+    char legacy_path[4096];
+    path_join(legacy_path, sizeof legacy_path, dir, "legacy-v9.divs1");
+    write_base_only_save(f, (size_t)osi_magic_off, legacy_path);
+    CHECK(div_world_sim_probe_save_file(false, &story, legacy_path, false, NULL, 0u, NULL, NULL, NULL, NULL) == DIV_OK);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, legacy_path, false, NULL) == DIV_OK);
+    CHECK(div_osiris_rt_has_fact(&story.osiris_rt, "SavedFact"));
+    CHECK(story.osiris_rt.facts[0].sarg0_off == 0u);
+    CHECK(story.alias_count == 2u && story.pending_dialog_count == 1u);
+    CHECK(remove(legacy_path) == 0);
+
     CHECK(fseek(f, 8L, SEEK_SET) == 0 && fputc(10, f) != EOF);
     rewrite_save_hash(f);
     CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
     CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
-    CHECK(fseek(f, osi_magic_off + 4L, SEEK_SET) == 0 && fputc('2', f) != EOF);
+    CHECK(fseek(f, osi_magic_off + 4L, SEEK_SET) == 0 && fputc('3', f) != EOF);
     CHECK(fseek(f, osi_magic_off, SEEK_SET) == 0);
     CHECK(fgetc(f) == 'D' && fseek(f, -1L, SEEK_CUR) == 0 && fputc('X', f) != EOF);
     rewrite_save_hash(f);
     CHECK(fclose(f) == 0);
     CHECK(div_world_sim_probe_save_file(false, &story, path, false, NULL, 0u, NULL, NULL, NULL, NULL) != DIV_OK);
     CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) != DIV_OK);
+    /* The legacy load retained SavedFact's digest without its string. */
+    CHECK(!div_osiris_rt_has_stored_strings(&story.osiris_rt));
+    CHECK(div_world_sim_save_file(&sim, &story, path) == DIV_OK);
+    f = fopen(path, "rb");
+    CHECK(f != NULL && fseek(f, osi_magic_off, SEEK_SET) == 0);
+    CHECK(fread(osi_magic, 1, sizeof osi_magic, f) == sizeof osi_magic && fclose(f) == 0);
+    CHECK(memcmp(osi_magic, "DVOS2\0\0\0", 8u) == 0);
+    div_osiris_rt_init(&story.osiris_rt);
+    CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);
+    CHECK(div_osiris_rt_has_fact(&story.osiris_rt, "SavedFact"));
+    CHECK(!div_osiris_rt_has_stored_strings(&story.osiris_rt));
     CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
     CHECK(div_story_runtime_push_pending_dialog(&story, &post_save));
     CHECK(div_world_sim_load_file_ex(&loaded, &story, path, false, NULL) == DIV_OK);

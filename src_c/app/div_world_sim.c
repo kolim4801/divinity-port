@@ -1594,6 +1594,7 @@ size_t div_world_sim_payload_size(uint32_t version)
 #define ADA_MAX (1024u*1024u)
 #define DIV_SIM_OSI_MAGIC_V1 "DVOS1\0\0\0"
 #define DIV_SIM_OSI_MAGIC_V2 "DVOS2\0\0\0"
+#define DIV_SIM_OSI_MAGIC_V3 "DVOS3\0\0\0"
 #define DIV_SIM_ALIAS_MAGIC "DVAL1\0\0\0"
 #define DIV_SIM_ALIAS_REC_BYTES (4u + 4u + 8u + 4u + 512u)
 #define DIV_SIM_PENDING_DLG_MAGIC "DVPD1\0\0\0"
@@ -2031,7 +2032,9 @@ div_status_t div_world_sim_save_file_ex(const div_world_sim_t *s, const div_stor
     }
     if (write_v13) extra[offset++] = story ? 1u : 0u;
     if (story) {
-        memcpy(extra + offset, DIV_SIM_OSI_MAGIC_V2, 8u); offset += 8u;
+        memcpy(extra + offset, div_osiris_rt_has_stored_strings(&story->osiris_rt) ?
+               DIV_SIM_OSI_MAGIC_V3 : DIV_SIM_OSI_MAGIC_V2, 8u);
+        offset += 8u;
         for (uint32_t i = 0u; i < 32u; ++i) { put64(extra + offset, story->dd1_flags[i]); offset += 8u; }
         put32(extra + offset, (uint32_t)osi_len); offset += 4u;
         size_t written = 0u;
@@ -2582,9 +2585,18 @@ if (version >= 6u) {
                 v13_has_story = hs != 0u;
             }
             if (version <= 12u || v13_has_story) {
-                const char *expected_osi_magic = version >= 10u ? DIV_SIM_OSI_MAGIC_V2 : DIV_SIM_OSI_MAGIC_V1;
-                if (extra_len - cur < 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u ||
-                    memcmp(extra + cur, expected_osi_magic, 8u) != 0) goto done;
+                if (extra_len - cur < 8u + DIV_SIM_DD1_FLAGS_BYTES + 4u) goto done;
+                div_status_t (*deserialize_osi)(div_osiris_runtime_t *, const uint8_t *, size_t);
+                if (version <= 9u) {
+                    if (memcmp(extra + cur, DIV_SIM_OSI_MAGIC_V1, 8u) != 0) goto done;
+                    deserialize_osi = div_osiris_rt_deserialize_v1;
+                } else if (memcmp(extra + cur, DIV_SIM_OSI_MAGIC_V2, 8u) == 0) {
+                    deserialize_osi = div_osiris_rt_deserialize_v2;
+                } else if (memcmp(extra + cur, DIV_SIM_OSI_MAGIC_V3, 8u) == 0) {
+                    deserialize_osi = div_osiris_rt_deserialize_v3;
+                } else {
+                    goto done;
+                }
                 cur += 8u;
                 for (uint32_t i = 0u; i < 32u; ++i) { new_dd1_flags[i] = get64(extra + cur); cur += 8u; }
                 uint32_t osi_len = get32(extra + cur); cur += 4u;
@@ -2594,8 +2606,7 @@ if (version >= 6u) {
                     new_osi = calloc(1u, sizeof(*new_osi));
                     if (!new_osi) { status = DIV_ERR_INTERNAL; goto done; }
                 }
-                if ((version >= 10u ? div_osiris_rt_deserialize(probe_only ? NULL : new_osi, extra + cur, osi_len) :
-                     div_osiris_rt_deserialize_v1(probe_only ? NULL : new_osi, extra + cur, osi_len)) != DIV_OK) goto done;
+                if (deserialize_osi(probe_only ? NULL : new_osi, extra + cur, osi_len) != DIV_OK) goto done;
                 if (version >= 9u) {
                     cur += osi_len;
                     if (extra_len - cur < 12u || memcmp(extra + cur, DIV_SIM_ALIAS_MAGIC, 8u) != 0) goto done;
