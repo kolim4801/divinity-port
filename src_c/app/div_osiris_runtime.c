@@ -480,7 +480,9 @@ bool div_osiris_rt_get_flag(const div_osiris_runtime_t *rt, const char *key, int
 
 bool div_osiris_rt_set_default_dialog(div_osiris_runtime_t *rt, const char *npc, const char *dlg)
 {
-    if (!rt || !npc || !npc[0] || !dlg || !dlg[0] || rt->defdlg_count > DIV_OSI_RT_MAX_DEF_DLGS) return false;
+    if (!rt || !npc || !npc[0] || !dlg || !dlg[0] ||
+        strlen(dlg) >= sizeof(((div_osi_rt_defdlg_t *)0)->dialog_name) ||
+        rt->defdlg_count > DIV_OSI_RT_MAX_DEF_DLGS) return false;
     char dlg_copy[64]; osi_copy(dlg_copy, sizeof(dlg_copy), dlg);
     size_t nlen = strlen(npc); uint8_t digest[32]; osi_ci_sha256(npc, nlen, digest);
     uint32_t free_slot = UINT32_MAX;

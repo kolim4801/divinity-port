@@ -1949,6 +1949,7 @@ int main(void)
         memcpy(k200b, k200a, sizeof(k200a)); k200b[199] = 'b';
         k200a[199] = 'a';
         memset(dlg70, (int)'D', 70u); dlg70[70] = '\0';
+        char dlg63[64]; memset(dlg63, (int)'D', 63u); dlg63[63] = '\0';
         CHECK(div_osiris_rt_set_flag(ort, k200a, 1));
         CHECK(div_osiris_rt_set_flag(ort, k200b, 2));
         CHECK(div_osiris_rt_set_flag(ort, k200a, 3));
@@ -1957,7 +1958,10 @@ int main(void)
         CHECK(div_osiris_rt_get_flag(ort, k200b, &value) && value == 2);
         CHECK(div_osiris_rt_assert_fact(ort, k200a, k200b, 42));
         CHECK(div_osiris_rt_has_fact(ort, k200a));
-        CHECK(div_osiris_rt_set_default_dialog(ort, k200a, dlg70));
+        CHECK(!div_osiris_rt_set_default_dialog(ort, k200a, dlg70));
+        CHECK(ort->defdlg_count == 2u);
+        CHECK(div_osiris_rt_set_default_dialog(ort, k200a, dlg63));
+        CHECK(!div_osiris_rt_set_default_dialog(ort, k200a, dlg70));
         got = div_osiris_rt_get_default_dialog(ort, k200a);
         CHECK(got != NULL && strlen(got) == 63u && strncmp(got, dlg70, 63u) == 0);
         CHECK(ort->fact_count == 2u && ort->defdlg_count == 3u);
