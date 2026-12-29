@@ -91,6 +91,8 @@ typedef struct {
                                           div_story_effect_target_t *out_unloaded, uint32_t max_unloaded);
     void (*on_apply_loaded_effect)(void *user, uint8_t kind, const uint32_t *loaded_ids,
                                    uint32_t loaded_count, int32_t value);
+    /* Optional read-only relational RETE builtin query handler; user is its context. */
+    div_osi_rt_builtin_query_fn on_builtin_query;
 } div_story_callbacks_t;
 
 typedef struct {

@@ -1928,6 +1928,7 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
                                       const div_story_callbacks_t *cbs, void *user)
 {
     if (!rt || ev == DIV_OSI_EV_NONE) return 0u;
+    if (ev == DIV_OSI_EV_NEW_HOUR && (!subject || !subject[0])) subject = "ENGINE_GAME";
     static const char *const k_ev_names[] = {
         "", "NpcKilled", "DialogStarted", "DialogEnded", "ItemAdded",
         "RegionEntered", "GlobalFlagSet", "ObjectUsed", "Teleport", "NewHour", "StoryStarts"
@@ -1960,8 +1961,9 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
     bool paired_effects = (cbs && cbs->on_collect_effect_targets && cbs->on_apply_loaded_effect);
     if (run_rete) {
         rete_action_vec_t vec = {0};
-        uint32_t rete_fired = div_osiris_rt_fire_event_cb(&rt->osiris_rt, &rt->story_db, ev_name, subject, arg0,
-                                                         collect_rete_action_cb, &vec);
+        uint32_t rete_fired = div_osiris_rt_fire_event_with_arity_cb_q(
+            &rt->osiris_rt, &rt->story_db, ev_name, 0u, subject, arg0,
+            collect_rete_action_cb, &vec, cbs ? cbs->on_builtin_query : NULL, user);
         bool ok = (rete_fired != DIV_OSI_RT_FIRE_OOM && !vec.oom);
         planned_effect_step_t *planned_steps = NULL;
         uint32_t planned_step_count = 0u, planned_step_cap = 0u;

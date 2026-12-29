@@ -12,6 +12,7 @@ extern "C" {
 #endif
 
 #define DIV_OSI_RT_MAX_FACTS 1024u
+#define DIV_OSI_RT_FACT_STR_CAP 512u
 #define DIV_OSI_RT_MAX_FLAGS 1024u
 #define DIV_OSI_RT_MAX_DEF_DLGS 1024u
 #define DIV_OSI_RT_MAX_STEPS 4096u
@@ -26,7 +27,7 @@ typedef struct {
     uint64_t sarg0_len;
     int32_t iarg0;
     uint8_t active;
-    uint8_t reserved[3];
+    uint32_t sarg0_off;
 } div_osi_rt_fact_t;
 
 typedef struct {
@@ -51,9 +52,17 @@ typedef struct {
     char arg0[512];
     char arg1[512];
     int32_t iarg;
+    int32_t iarg1;
     uint8_t has_iarg;
-    uint8_t reserved[3];
+    uint8_t has_iarg1;
+    uint8_t reserved[2];
 } div_osi_rt_action_t;
+
+typedef enum { DIV_OSI_Q_FALSE = 0, DIV_OSI_Q_TRUE = 1, DIV_OSI_Q_UNKNOWN = 2 } div_osi_query_res_t;
+typedef struct { uint8_t kind; uint8_t pad[3]; int32_t i32; float f32; char str[512]; } div_osi_rt_val_t;
+typedef div_osi_query_res_t (*div_osi_rt_builtin_query_fn)(
+    void *user, const char *name, const div_osi_rt_val_t *args, uint8_t argc,
+    div_osi_rt_val_t *out_args, uint8_t *out_argc);
 
 typedef struct {
     div_osi_rt_fact_t facts[DIV_OSI_RT_MAX_FACTS];
@@ -66,6 +75,7 @@ typedef struct {
     uint32_t total_steps;
     uint32_t total_rules_fired;
     uint32_t active_node_marks[512];
+    char fact_sarg0[DIV_OSI_RT_MAX_FACTS][DIV_OSI_RT_FACT_STR_CAP];
 } div_osiris_runtime_t;
 
 /* Initializes or resets POD runtime storage. */
@@ -87,7 +97,8 @@ const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, con
 /* Asserts a DB fact directly without a RETE graph. Empty args (NULL/"" and 0)
  * satisfy nullary (arity 0) DB nodes as well as empty-tuple lookups; non-empty
  * args assert a parameterized (arity > 0) fact and do not satisfy nullary
- * (arity 0) DB nodes. */
+ * (arity 0) DB nodes. Returns false without mutating rt if the fact is already
+ * present or fact storage is full. */
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0);
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
 /* Propositional 3-valued Kleene RETE evaluation treats RelOp and named external
@@ -115,6 +126,15 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const 
                                                 const char *event_name, uint8_t arity_kind,
                                                 const char *sarg0, int32_t iarg0,
                                                 void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user);
+uint32_t div_osiris_rt_fire_event_with_arity_cb_q(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                                  const char *event_name, uint8_t arity_kind,
+                                                  const char *sarg0, int32_t iarg0,
+                                                  void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user,
+                                                  div_osi_rt_builtin_query_fn query_cb, void *query_user);
+uint32_t div_osiris_rt_fire_event_q(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                    const char *event_name, const char *sarg0, int32_t iarg0,
+                                    div_osi_rt_action_t *out_actions, uint32_t max_actions,
+                                    div_osi_rt_builtin_query_fn query_cb, void *query_user);
 uint32_t div_osiris_rt_fire_event_with_arity(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                              const char *event_name, uint8_t arity_kind,
                                              const char *sarg0, int32_t iarg0,

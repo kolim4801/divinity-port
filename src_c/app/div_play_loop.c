@@ -1767,6 +1767,57 @@ static void cb_story_rete_action(void *user, const char *action_name)
     }
 }
 
+static div_osi_query_res_t cb_story_builtin_query(void *user, const char *name,
+                                                  const div_osi_rt_val_t *args, uint8_t argc,
+                                                  div_osi_rt_val_t *out_args, uint8_t *out_argc)
+{
+    const story_cb_ctx_t *ctx = (const story_cb_ctx_t *)user;
+    if (!ctx || !name || !out_args || !out_argc || (argc && !args)) return DIV_OSI_Q_UNKNOWN;
+    uint8_t cap = *out_argc; *out_argc = 0u;
+    if (play_ci_eq(name, "Time")) {
+        if (!ctx->sim || cap < 3u) return DIV_OSI_Q_UNKNOWN;
+        double seconds = isfinite(ctx->sim->anim_time) ? fmod((double)ctx->sim->anim_time, 86400.0) : 0.0;
+        if (seconds < 0.0) seconds += 86400.0;
+        int32_t t = (int32_t)seconds;
+        out_args[0] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = t / 3600 };
+        out_args[1] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = (t / 60) % 60 };
+        out_args[2] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = t % 60 };
+        *out_argc = 3u;
+        return DIV_OSI_Q_TRUE;
+    }
+    if (play_ci_eq(name, "GlobalGetFlag")) {
+        int32_t val;
+        if (!ctx->story || argc < 1u || args[0].kind != DIV_OSI_VAL_STR || cap < 1u) return DIV_OSI_Q_UNKNOWN;
+        if (!div_osiris_rt_get_flag(&ctx->story->osiris_rt, args[0].str, &val)) return DIV_OSI_Q_FALSE;
+        out_args[0] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = val };
+        *out_argc = 1u;
+        return DIV_OSI_Q_TRUE;
+    }
+    if (play_ci_eq(name, "CharacterGetLevel") || play_ci_eq(name, "CharacterLevel") ||
+        play_ci_eq(name, "CharacterGetHitpointsPercentage") || play_ci_eq(name, "IsPlayer") ||
+        play_ci_eq(name, "IsPartyMember")) {
+        if (!ctx->sim || argc < 1u || args[0].kind != DIV_OSI_VAL_STR) return DIV_OSI_Q_UNKNOWN;
+        bool dk = play_ci_eq(args[0].str, "Death Knight") || play_ci_eq(args[0].str, "DeathKnight") ||
+                  play_ci_eq(args[0].str, "DK");
+        bool hero = play_ci_eq(args[0].str, "Hero") || play_ci_eq(args[0].str, "Player") ||
+                    play_ci_eq(args[0].str, "Marked One");
+        bool member = hero || (dk && ctx->sim->dk_joined);
+        if (play_ci_eq(name, "IsPlayer") || play_ci_eq(name, "IsPartyMember"))
+            return member ? DIV_OSI_Q_TRUE : DIV_OSI_Q_FALSE;
+        if (cap < 1u || !member) return DIV_OSI_Q_UNKNOWN;
+        int32_t value = dk ? ctx->sim->dk_hero.level : ctx->sim->hero.level;
+        if (play_ci_eq(name, "CharacterGetHitpointsPercentage")) {
+            int32_t hp = dk ? ctx->sim->dk_hero.hp : ctx->sim->hero.hp;
+            int32_t max_hp = dk ? ctx->sim->dk_hero.max_hp : ctx->sim->hero.max_hp;
+            value = max_hp > 0 ? (int32_t)(((int64_t)hp * 100) / max_hp) : 0;
+        }
+        out_args[0] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = value };
+        *out_argc = 1u;
+        return DIV_OSI_Q_TRUE;
+    }
+    return DIV_OSI_Q_UNKNOWN;
+}
+
 static div_story_callbacks_t make_story_cbs(void)
 {
     return (div_story_callbacks_t){
@@ -1780,7 +1831,8 @@ static div_story_callbacks_t make_story_cbs(void)
         .on_collect_effect_targets = cb_story_collect_effect_targets,
         .on_open_loaded_door = cb_story_open_loaded_door,
         .on_set_flag = cb_story_set_flag,
-        .on_rete_action = cb_story_rete_action
+        .on_rete_action = cb_story_rete_action,
+        .on_builtin_query = cb_story_builtin_query
     };
 }
 

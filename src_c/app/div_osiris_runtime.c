@@ -3,6 +3,10 @@
 #include "../setup/div_sha256.h"
 
 #include <stddef.h>
+#include <float.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -550,16 +554,34 @@ static bool fact_active_for_node(const div_osiris_runtime_t *rt, const div_osiri
     return false;
 }
 
-static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0,
-                            uint8_t active_kind, bool nullary_only, uint32_t *out_slot, div_osi_rt_fact_t *out_saved)
+#define FACT_SARG0_EMPTY_STR UINT32_MAX
+#define FACT_SARG0_EMPTY_AND_ZERO (UINT32_MAX - 1u)
+#define FACT_SARG0_STORED 1u
+
+static void fact_store_sarg0(div_osiris_runtime_t *rt, uint32_t slot, const char *sarg0)
 {
+    div_osi_rt_fact_t *f = &rt->facts[slot];
+    if (!sarg0 || f->sarg0_off != 0u) return;
+    if (!sarg0[0]) { f->sarg0_off = FACT_SARG0_EMPTY_STR; return; }
+    size_t slen = strlen(sarg0);
+    if (slen >= DIV_OSI_RT_FACT_STR_CAP) return;
+    memcpy(rt->fact_sarg0[slot], sarg0, slen + 1u);
+    f->sarg0_off = FACT_SARG0_STORED;
+}
+
+static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0,
+                            uint8_t active_kind, bool nullary_only, bool store_str,
+                            uint32_t *out_rollback_slot, div_osi_rt_fact_t *out_saved, bool *out_inserted)
+{
+    if (out_inserted) *out_inserted = false;
     if (!rt || !pred || !pred[0] || rt->fact_count > DIV_OSI_RT_MAX_FACTS) return -1;
     if (active_kind == FACT_NULLARY) { sarg0 = NULL; iarg0 = 0; }
     size_t plen = strlen(pred), slen = sarg0 ? strlen(sarg0) : 0u;
+    bool is_empty_str = (sarg0 != NULL && slen == 0u);
     uint8_t pdigest[32], sdigest[32];
     osi_ci_sha256(pred, plen, pdigest); osi_ci_sha256(sarg0, slen, sdigest);
     uint32_t free_slot = UINT32_MAX, nullary_idx = UINT32_MAX, param_idx = UINT32_MAX;
-    bool has_legacy = false;
+    uint32_t legacy_idx = UINT32_MAX;
     for (uint32_t i = 0u; i < rt->fact_count; ++i) {
         const div_osi_rt_fact_t *f = &rt->facts[i];
         if (!f->active) {
@@ -567,31 +589,67 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
             continue;
         }
         if (f->pred_len != (uint64_t)plen || memcmp(f->pred_sha256, pdigest, 32u)) continue;
+        bool f_has_empty_str = (f->sarg0_len == 0u &&
+            (f->sarg0_off == FACT_SARG0_EMPTY_STR || f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO));
+        bool f_has_zero = (f->sarg0_len == 0u &&
+            (f->sarg0_off == 0u || f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO));
+        bool empty_kind_match = (slen != 0u) || (is_empty_str ? f_has_empty_str : f_has_zero) ||
+            (active_kind == FACT_LEGACY && !is_empty_str && f->active == FACT_PARAM);
         bool tuple_match = f->sarg0_len == (uint64_t)slen && f->iarg0 == iarg0 &&
-                           !memcmp(f->sarg0_sha256, sdigest, 32u);
+                           !memcmp(f->sarg0_sha256, sdigest, 32u) && empty_kind_match;
         if (active_kind == FACT_LEGACY) {
             if (!tuple_match) continue;
-            if (f->active == FACT_LEGACY) has_legacy = true;
+            if (f->active == FACT_LEGACY) legacy_idx = i;
             else if (f->active == FACT_NULLARY) nullary_idx = i;
-            else if (f->active == FACT_PARAM) param_idx = i;
+            else if (f->active == FACT_PARAM && (param_idx == UINT32_MAX || is_empty_str || f_has_zero)) param_idx = i;
         } else if ((active_kind == FACT_NULLARY &&
                     (f->active == FACT_NULLARY || (f->active == FACT_LEGACY &&
                      ((f->sarg0_len == 0u && f->iarg0 == 0) || nullary_only)))) ||
                    (active_kind == FACT_PARAM && (f->active == FACT_PARAM || f->active == FACT_LEGACY) && tuple_match)) {
-            if (out_slot) *out_slot = UINT32_MAX;
+            if (store_str && out_rollback_slot && slen && !f->sarg0_off && slen < DIV_OSI_RT_FACT_STR_CAP) {
+                if (out_saved) *out_saved = *f;
+                *out_rollback_slot = i;
+                fact_store_sarg0(rt, i, sarg0);
+            } else if (out_rollback_slot) *out_rollback_slot = UINT32_MAX;
             return 0;
         }
     }
     if (active_kind == FACT_LEGACY) {
-        if (has_legacy || (nullary_idx != UINT32_MAX && param_idx != UINT32_MAX)) {
-            if (out_slot) *out_slot = UINT32_MAX;
+        bool other_zero = false;
+        if (!is_empty_str && slen == 0u && iarg0 == 0 && param_idx != UINT32_MAX) {
+            for (uint32_t i = 0u; i < rt->fact_count; ++i) {
+                const div_osi_rt_fact_t *f = &rt->facts[i];
+                if (i == param_idx || f->active == FACT_INACTIVE || f->active == FACT_NULLARY ||
+                    f->pred_len != plen || memcmp(f->pred_sha256, pdigest, 32u)) continue;
+                if (f->sarg0_len == 0u && f->iarg0 == 0 && f->sarg0_off != FACT_SARG0_EMPTY_STR) {
+                    other_zero = true; break;
+                }
+            }
+        }
+        if (legacy_idx != UINT32_MAX || (nullary_idx != UINT32_MAX && param_idx != UINT32_MAX)) {
+            uint32_t idx = legacy_idx != UINT32_MAX ? legacy_idx : param_idx;
+            if (legacy_idx == UINT32_MAX && !is_empty_str && slen == 0u &&
+                !other_zero && rt->facts[idx].sarg0_off == FACT_SARG0_EMPTY_STR) {
+                if (out_saved) *out_saved = rt->facts[idx];
+                if (out_rollback_slot) *out_rollback_slot = idx;
+                rt->facts[idx].sarg0_off = FACT_SARG0_EMPTY_AND_ZERO;
+                return 1;
+            }
+            if (store_str && out_rollback_slot && slen && !rt->facts[idx].sarg0_off && slen < DIV_OSI_RT_FACT_STR_CAP) {
+                if (out_saved) *out_saved = rt->facts[idx];
+                *out_rollback_slot = idx;
+                fact_store_sarg0(rt, idx, sarg0);
+            } else if (out_rollback_slot) *out_rollback_slot = UINT32_MAX;
             return 0;
         }
         uint32_t idx = nullary_idx != UINT32_MAX ? nullary_idx : param_idx;
         if (idx != UINT32_MAX) {
             if (out_saved) *out_saved = rt->facts[idx];
-            if (out_slot) *out_slot = idx;
-            rt->facts[idx].active = FACT_LEGACY;
+            if (out_rollback_slot) *out_rollback_slot = idx;
+            div_osi_rt_fact_t *changed = &rt->facts[idx];
+            changed->active = FACT_LEGACY;
+            if (!is_empty_str && slen == 0u && !other_zero && changed->sarg0_off == FACT_SARG0_EMPTY_STR) changed->sarg0_off = FACT_SARG0_EMPTY_AND_ZERO;
+            if (store_str || is_empty_str) fact_store_sarg0(rt, idx, sarg0);
             return 1;
         }
     }
@@ -600,16 +658,19 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
     if (slot == UINT32_MAX) return -1;
     div_osi_rt_fact_t *f = &rt->facts[slot];
     if (out_saved) *out_saved = *f;
-    if (out_slot) *out_slot = slot;
+    if (out_rollback_slot) *out_rollback_slot = slot;
     memcpy(f->pred_sha256, pdigest, 32u); f->pred_len = (uint64_t)plen;
     memcpy(f->sarg0_sha256, sdigest, 32u); f->sarg0_len = (uint64_t)slen;
-    f->iarg0 = iarg0; f->active = active_kind; return 1;
+    f->iarg0 = iarg0; f->active = active_kind; f->sarg0_off = 0u;
+    if (store_str || is_empty_str) fact_store_sarg0(rt, slot, sarg0);
+    if (out_inserted) *out_inserted = true;
+    return 1;
 }
 
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0)
 {
     uint8_t kind = ((!sarg0 || !sarg0[0]) && iarg0 == 0) ? FACT_LEGACY : FACT_PARAM;
-    return assert_fact_slot(rt, pred, sarg0, iarg0, kind, false, NULL, NULL) == 1;
+    return assert_fact_slot(rt, pred, sarg0, iarg0, kind, false, true, NULL, NULL, NULL) == 1;
 }
 
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred)
@@ -1180,6 +1241,1884 @@ static const char *story_action_str(const div_osiris_story_db_t *db, uint32_t of
     return s;
 }
 
+#define DIV_OSI_BAG_MAX_ROWS 256u
+#define DIV_OSI_BAG_MAX_COLS 32u
+#define DIV_OSI_REL_MAX_DEPTH 32u
+#define DIV_OSI_REL_MAX_OPS 262144u
+#define DIV_OSI_VAL_DIGEST 250u
+typedef struct { uint8_t kind; int32_t i32; float f32; const char *str; const uint8_t *digest; uint64_t digest_len; } osi_val_t;
+typedef struct { char **items; uint32_t count, cap; } osi_str_arena_t;
+typedef struct { uint32_t present_mask; osi_val_t cols[DIV_OSI_BAG_MAX_COLS]; } osi_row_t;
+typedef struct { osi_row_t *rows; uint32_t count, cap; osi_row_t *unk_rows; uint32_t unk_count, unk_cap; uint32_t schema_mask; bool has_schema; bool partial; bool uncapped; } osi_bag_t;
+typedef struct { uint8_t state; uint8_t status; uint32_t max_sub_depth; osi_bag_t bag; } rel_memo_t;
+static void osi_bag_free(osi_bag_t *b) { free(b->rows); free(b->unk_rows); *b = (osi_bag_t){0}; }
+static void osi_bag_clear(osi_bag_t *b) { b->count = 0u; b->unk_count = 0u; b->schema_mask = 0u; b->has_schema = false; b->partial = false; }
+static bool bag_has_unk(const osi_bag_t *b) { return b->partial || b->unk_count > 0u; }
+static div_osi_query_res_t bag_status(const osi_bag_t *b)
+{ return b->count ? DIV_OSI_Q_TRUE : (bag_has_unk(b) ? DIV_OSI_Q_UNKNOWN : DIV_OSI_Q_FALSE); }
+static void rel_bag_push_unk(osi_bag_t *b, const osi_row_t *r)
+{
+    if (b->partial || r->present_mask == 0u || b->unk_count >= DIV_OSI_BAG_MAX_ROWS) { b->partial = true; return; }
+    if (b->unk_count == b->unk_cap) {
+        uint32_t cap = b->unk_cap ? b->unk_cap * 2u : 8u;
+        osi_row_t *rows = realloc(b->unk_rows, (size_t)cap * sizeof(*rows));
+        if (!rows) { b->partial = true; return; }
+        b->unk_rows = rows; b->unk_cap = cap;
+    }
+    b->unk_rows[b->unk_count++] = *r;
+}
+static void rel_row_bind_col(osi_row_t *r, uint32_t col, osi_val_t v)
+{
+    if (!(r->present_mask & (UINT32_C(1) << col)) ||
+        (r->cols[col].kind == DIV_OSI_VAL_FLOAT && v.kind == DIV_OSI_VAL_INT) ||
+        (r->cols[col].kind == DIV_OSI_VAL_FLOAT && !isfinite(r->cols[col].f32) &&
+         v.kind == DIV_OSI_VAL_FLOAT && isfinite(v.f32)) ||
+        (r->cols[col].kind == DIV_OSI_VAL_DIGEST && v.kind == DIV_OSI_VAL_STR)) {
+        r->cols[col] = v; r->present_mask |= UINT32_C(1) << col;
+    }
+}
+static bool osi_bag_push(osi_bag_t *b, const osi_row_t *r)
+{
+    if (!b->uncapped && b->count >= DIV_OSI_BAG_MAX_ROWS) return false;
+    if (b->count == b->cap) {
+        uint32_t cap = b->cap ? (b->cap <= UINT32_MAX / 2u ? b->cap * 2u : b->count + 1u) : 8u;
+        size_t bytes = (size_t)cap * sizeof(*b->rows);
+        if (cap <= b->count || bytes / sizeof(*b->rows) != (size_t)cap) return false;
+        osi_row_t *rows = realloc(b->rows, bytes);
+        if (!rows) return false;
+        b->rows = rows; b->cap = cap;
+    }
+    b->rows[b->count++] = *r; return true;
+}
+enum { REL_MODE_NEW = 0u, REL_MODE_OLD = 1u, REL_MODE_DELTA = 2u };
+typedef struct {
+    div_osiris_runtime_t *rt;
+    const rete_scratch_t *sc;
+    const div_osiris_story_db_t *db;
+    const char *event_name, *sarg0;
+    int32_t iarg0;
+    uint64_t *rng_seed;
+    osi_str_arena_t *arena;
+    div_osi_rt_builtin_query_fn query_cb;
+    void *query_user;
+    bool *overflow;
+    const uint8_t *seen;
+    uint32_t inserted_slot;
+    rel_memo_t *memo;
+    uint32_t memo_stride;
+    uint32_t *eval_ops;
+    uint32_t *max_depth_seen;
+    uint32_t *hint_stack;
+    uint32_t *hint_depth;
+} osi_rel_ctx_t;
+
+static bool rel_charge_op(const osi_rel_ctx_t *ctx)
+{
+    if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) {
+        if (ctx->overflow) *ctx->overflow = true;
+        return false;
+    }
+    return true;
+}
+
+static void osi_arena_free(osi_str_arena_t *a)
+{
+    for (uint32_t i = 0u; i < a->count; ++i) free(a->items[i]);
+    free(a->items); *a = (osi_str_arena_t){0};
+}
+
+static const char *osi_arena_dup(const osi_rel_ctx_t *ctx, const char *s)
+{
+    if (!ctx->arena) goto fail;
+    size_t len = strlen(s);
+    if (len == SIZE_MAX) goto fail;
+    char *copy = malloc(len + 1u);
+    if (!copy) goto fail;
+    if (ctx->arena->count == ctx->arena->cap) {
+        uint32_t cap = ctx->arena->cap ? ctx->arena->cap * 2u : 8u;
+        if (cap < ctx->arena->cap || cap > UINT32_MAX / sizeof(*ctx->arena->items)) { free(copy); goto fail; }
+        char **items = realloc(ctx->arena->items, (size_t)cap * sizeof(*items));
+        if (!items) { free(copy); goto fail; }
+        ctx->arena->items = items; ctx->arena->cap = cap;
+    }
+    memcpy(copy, s, len + 1u);
+    ctx->arena->items[ctx->arena->count++] = copy;
+    return copy;
+fail:
+    if (ctx->overflow) *ctx->overflow = true;
+    return NULL;
+}
+
+static bool rel_bag_push(const osi_rel_ctx_t *ctx, osi_bag_t *b, const osi_row_t *r)
+{
+    if (osi_bag_push(b, r)) return true;
+    if (ctx->overflow) *ctx->overflow = true;
+    return false;
+}
+
+static bool builtin_is_supported(const char *name)
+{
+    return osi_ci_eq(name, "Time") || osi_ci_eq(name, "GlobalGetFlag") ||
+        osi_ci_eq(name, "CharacterGetLevel") || osi_ci_eq(name, "CharacterLevel") ||
+        osi_ci_eq(name, "CharacterGetHitpointsPercentage") ||
+        osi_ci_eq(name, "IsPlayer") || osi_ci_eq(name, "IsPartyMember") ||
+        osi_ci_eq(name, "IntegerSum") || osi_ci_eq(name, "IntegerSubtract") ||
+        osi_ci_eq(name, "IntegerProduct") || osi_ci_eq(name, "IntegerDivide") ||
+        osi_ci_eq(name, "IntegerModulo") || osi_ci_eq(name, "IntegerMin") ||
+        osi_ci_eq(name, "IntegerMax") || osi_ci_eq(name, "RealSum") ||
+        osi_ci_eq(name, "RealSubtract") || osi_ci_eq(name, "RealProduct") ||
+        osi_ci_eq(name, "RealDivide") || osi_ci_eq(name, "RealMin") ||
+        osi_ci_eq(name, "RealMax") || osi_ci_eq(name, "IntegerToReal") ||
+        osi_ci_eq(name, "Real") || osi_ci_eq(name, "RealToInteger") ||
+        osi_ci_eq(name, "Integer") || osi_ci_eq(name, "Random");
+}
+
+static bool db_uses_relational(const div_osiris_story_db_t *db)
+{
+    if (!db || !db->rete_graph || !db->parsed_rete_count) return false;
+    if (db->adapter_count > 0u) return true;
+    for (uint32_t i = 0u; i < db->parsed_rete_count; ++i)
+        if (db->rete_graph[i].has_relop != 0u || (db->rete_graph[i].node_type == 3u && db->rete_graph[i].name[0] && builtin_is_supported(db->rete_graph[i].name))) return true;
+    return false;
+}
+
+static osi_val_t val_from_story(const div_osiris_story_db_t *db, div_osiris_val_t v)
+{
+    osi_val_t out = {0};
+    out.kind = v.kind; out.i32 = v.i32; out.f32 = v.f32;
+    out.str = v.kind == DIV_OSI_VAL_STR ? story_action_str(db, v.str_off) : NULL;
+    return out;
+}
+
+static div_osi_query_res_t val_cmp(const osi_val_t *a, const osi_val_t *b, uint8_t op)
+{
+    int cmp;
+    if ((a->kind == DIV_OSI_VAL_INT || a->kind == DIV_OSI_VAL_FLOAT) &&
+        (b->kind == DIV_OSI_VAL_INT || b->kind == DIV_OSI_VAL_FLOAT)) {
+        double x = a->kind == DIV_OSI_VAL_INT ? (double)a->i32 : (double)a->f32;
+        double y = b->kind == DIV_OSI_VAL_INT ? (double)b->i32 : (double)b->f32;
+        if (!isfinite(x) || !isfinite(y)) return DIV_OSI_Q_UNKNOWN;
+        cmp = (x > y) - (x < y);
+    } else if (a->kind == DIV_OSI_VAL_STR && b->kind == DIV_OSI_VAL_STR) {
+        const unsigned char *x = (const unsigned char *)(a->str ? a->str : ""), *y = (const unsigned char *)(b->str ? b->str : "");
+        while (*x && *y && fold(*x) == fold(*y)) { ++x; ++y; }
+        cmp = (int)fold(*x) - (int)fold(*y);
+    } else if ((op == 4u || op == 5u) &&
+               (((a->kind == DIV_OSI_VAL_STR || a->kind == DIV_OSI_VAL_DIGEST) && (b->kind == DIV_OSI_VAL_INT || b->kind == DIV_OSI_VAL_FLOAT)) ||
+                ((b->kind == DIV_OSI_VAL_STR || b->kind == DIV_OSI_VAL_DIGEST) && (a->kind == DIV_OSI_VAL_INT || a->kind == DIV_OSI_VAL_FLOAT)))) {
+        return op == 4u ? DIV_OSI_Q_FALSE : DIV_OSI_Q_TRUE;
+    } else if (a->kind == DIV_OSI_VAL_DIGEST && b->kind == DIV_OSI_VAL_DIGEST) {
+        if (op == 4u || op == 5u) {
+            bool eq = (a->digest_len == b->digest_len && a->digest && b->digest && memcmp(a->digest, b->digest, 32u) == 0);
+            return (op == 4u ? eq : !eq) ? DIV_OSI_Q_TRUE : DIV_OSI_Q_FALSE;
+        }
+        return DIV_OSI_Q_UNKNOWN;
+    } else if ((a->kind == DIV_OSI_VAL_DIGEST && b->kind == DIV_OSI_VAL_STR) || (b->kind == DIV_OSI_VAL_DIGEST && a->kind == DIV_OSI_VAL_STR)) {
+        if (op == 4u || op == 5u) {
+            const osi_val_t *dv = a->kind == DIV_OSI_VAL_DIGEST ? a : b;
+            const osi_val_t *sv = a->kind == DIV_OSI_VAL_STR ? a : b;
+            const char *s = sv->str ? sv->str : "";
+            size_t sl = strlen(s); uint8_t d[32]; osi_ci_sha256(s, sl, d);
+            bool eq = (dv->digest_len == (uint64_t)sl && dv->digest && memcmp(dv->digest, d, 32u) == 0);
+            return (op == 4u ? eq : !eq) ? DIV_OSI_Q_TRUE : DIV_OSI_Q_FALSE;
+        }
+        return DIV_OSI_Q_UNKNOWN;
+    } else return DIV_OSI_Q_UNKNOWN;
+    bool result;
+    switch (op) {
+    case 0: result = cmp < 0; break; case 1: result = cmp <= 0; break;
+    case 2: result = cmp > 0; break; case 3: result = cmp >= 0; break;
+    case 4: result = cmp == 0; break; case 5: result = cmp != 0; break;
+    default: return DIV_OSI_Q_UNKNOWN;
+    }
+    return result ? DIV_OSI_Q_TRUE : DIV_OSI_Q_FALSE;
+}
+static bool rel_adapter_valid(const div_osiris_story_db_t *db, uint32_t id)
+{
+    if (!id || id > db->adapter_count || !db->adapters) return false;
+    const div_osiris_adapter_t *a = &db->adapters[id - 1u];
+    return a->const_offset <= db->adapter_const_count && a->const_count <= db->adapter_const_count - a->const_offset &&
+           a->o2i_offset <= db->adapter_o2i_count && a->o2i_len <= db->adapter_o2i_count - a->o2i_offset &&
+           (!a->const_count || db->adapter_consts) && (!a->o2i_len || db->adapter_o2i);
+}
+
+static uint32_t rel_adapter_out_mask(const div_osiris_story_db_t *db, uint32_t id)
+{
+    if (!rel_adapter_valid(db, id)) return 0u;
+    const div_osiris_adapter_t *a = &db->adapters[id - 1u];
+    uint32_t mask = 0u;
+    for (uint32_t j = 0u; j < a->o2i_len; ++j) {
+        uint32_t k = db->adapter_o2i[a->o2i_offset + j];
+        if (k != 255u && k < DIV_OSI_BAG_MAX_COLS) mask |= UINT32_C(1) << k;
+    }
+    return mask;
+}
+static int rel_apply_adapter_row_unk(const osi_rel_ctx_t *ctx, const div_osiris_adapter_t *a,
+                                     const osi_row_t *src, osi_row_t *dst)
+{
+    if (!a) { *dst = *src; return 1; }
+    osi_row_t eff = *src;
+    for (uint32_t j = 0u; j < a->const_count; ++j) {
+        const div_osiris_adapter_const_t *c = &ctx->db->adapter_consts[a->const_offset + j];
+        osi_val_t v = val_from_story(ctx->db, c->val);
+        if (c->col >= DIV_OSI_BAG_MAX_COLS) return 0;
+        if ((eff.present_mask & (UINT32_C(1) << c->col)) && val_cmp(&eff.cols[c->col], &v, 4u) == DIV_OSI_Q_FALSE) return 0;
+        rel_row_bind_col(&eff, c->col, v);
+    }
+    *dst = (osi_row_t){0};
+    for (uint32_t j = 0u; j < a->o2i_len; ++j) {
+        uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + j];
+        if (k == 255u) continue;
+        if (k >= DIV_OSI_BAG_MAX_COLS || j >= DIV_OSI_BAG_MAX_COLS) return -1;
+        if (!(eff.present_mask & (UINT32_C(1) << j))) continue;
+        if ((dst->present_mask & (UINT32_C(1) << k)) && val_cmp(&dst->cols[k], &eff.cols[j], 4u) == DIV_OSI_Q_FALSE) return 0;
+        rel_row_bind_col(dst, k, eff.cols[j]);
+    }
+    return 1;
+}
+static int rel_apply_adapter_row(const osi_rel_ctx_t *ctx, const div_osiris_adapter_t *a,
+                                 const osi_row_t *src, osi_row_t *dst)
+{
+    if (!a) { *dst = *src; return 1; }
+    osi_row_t eff = *src;
+    bool saw_unk = false;
+    for (uint32_t j = 0u; j < a->const_count; ++j) {
+        const div_osiris_adapter_const_t *c = &ctx->db->adapter_consts[a->const_offset + j];
+        osi_val_t v = val_from_story(ctx->db, c->val);
+        if (c->col >= DIV_OSI_BAG_MAX_COLS || !(src->present_mask & (UINT32_C(1) << c->col))) return 0;
+        div_osi_query_res_t eq = val_cmp(&eff.cols[c->col], &v, 4u);
+        if (eq == DIV_OSI_Q_FALSE) return 0;
+        if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+        rel_row_bind_col(&eff, c->col, v);
+    }
+    *dst = (osi_row_t){0};
+    for (uint32_t j = 0u; j < a->o2i_len; ++j) {
+        uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + j];
+        if (k == 255u) continue;
+        if (k >= DIV_OSI_BAG_MAX_COLS || j >= DIV_OSI_BAG_MAX_COLS) return -1;
+        if (!(eff.present_mask & (UINT32_C(1) << j))) continue;
+        if (dst->present_mask & (UINT32_C(1) << k)) {
+            div_osi_query_res_t eq = val_cmp(&dst->cols[k], &eff.cols[j], 4u);
+            if (eq == DIV_OSI_Q_FALSE) return 0;
+            if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+        }
+        rel_row_bind_col(dst, k, eff.cols[j]);
+    }
+    return saw_unk ? 2 : 1;
+}
+static div_osi_query_res_t rel_apply_adapter(const osi_rel_ctx_t *ctx, uint32_t id,
+                                              const osi_bag_t *in, osi_bag_t *out)
+{
+    osi_bag_clear(out);
+
+    if (id && !rel_adapter_valid(ctx->db, id)) return DIV_OSI_Q_UNKNOWN;
+    const div_osiris_adapter_t *a = id ? &ctx->db->adapters[id - 1u] : NULL;
+    if (a) { out->has_schema = true; out->schema_mask = rel_adapter_out_mask(ctx->db, id); }
+    else { out->has_schema = in->has_schema; out->schema_mask = in->schema_mask; }
+    for (uint32_t i = 0u; i < in->count; ++i) {
+        osi_row_t dst;
+        int result = rel_apply_adapter_row(ctx, a, &in->rows[i], &dst);
+        if (result < 0 || (result == 1 && !rel_bag_push(ctx, out, &dst))) return DIV_OSI_Q_UNKNOWN;
+        if (result == 2) rel_bag_push_unk(out, &dst);
+    }
+    if (in->partial) {
+        osi_row_t any = {0}, dst;
+        int result = rel_apply_adapter_row_unk(ctx, a, &any, &dst);
+        if (result < 0) return DIV_OSI_Q_UNKNOWN;
+        if (result > 0) rel_bag_push_unk(out, &dst);
+    }
+    for (uint32_t i = 0u; i < in->unk_count; ++i) {
+        osi_row_t dst;
+        int result = rel_apply_adapter_row_unk(ctx, a, &in->unk_rows[i], &dst);
+        if (result < 0) return DIV_OSI_Q_UNKNOWN;
+        if (result > 0) rel_bag_push_unk(out, &dst);
+    }
+    return bag_status(out);
+}
+
+static bool builtin_known_in_argc(const char *name, uint32_t *out_in_argc)
+{
+    if (osi_ci_eq(name, "Time")) { *out_in_argc = 0u; return true; }
+    if (osi_ci_eq(name, "GlobalGetFlag") || osi_ci_eq(name, "CharacterGetLevel") ||
+        osi_ci_eq(name, "CharacterLevel") || osi_ci_eq(name, "CharacterGetHitpointsPercentage") ||
+        osi_ci_eq(name, "IsPlayer") || osi_ci_eq(name, "IsPartyMember")) {
+        *out_in_argc = 1u; return true;
+    }
+    return false;
+}
+
+static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_osiris_rete_node_t *n,
+                                             const osi_row_t *hint, uint32_t id, osi_bag_t *out)
+{
+    osi_bag_clear(out);
+    osi_row_t *args = calloc(1u, sizeof(*args));
+    osi_row_t *result = calloc(1u, sizeof(*result));
+    osi_row_t *out_args = calloc(1u, sizeof(*out_args));
+    div_osi_rt_val_t *cb_in = NULL, *cb_out = NULL;
+    if (!args || !result || !out_args) { if (ctx->overflow) *ctx->overflow = true; free(args); free(result); free(out_args); return DIV_OSI_Q_UNKNOWN; }
+    div_osi_query_res_t status = DIV_OSI_Q_UNKNOWN;
+    const div_osiris_adapter_t *a = NULL;
+    bool adapter_applied = false;
+    bool saw_unk = false;
+    if (id) {
+        if (!rel_adapter_valid(ctx->db, id)) goto done;
+        a = &ctx->db->adapters[id - 1u];
+        for (uint32_t j = 0u; j < a->const_count; ++j) {
+            const div_osiris_adapter_const_t *c = &ctx->db->adapter_consts[a->const_offset + j];
+            if (c->col >= DIV_OSI_BAG_MAX_COLS) goto done;
+            osi_val_t cv = val_from_story(ctx->db, c->val);
+            if (args->present_mask & (UINT32_C(1) << c->col)) {
+                div_osi_query_res_t eq = val_cmp(&args->cols[c->col], &cv, 4u);
+                if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
+                if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+            }
+            rel_row_bind_col(args, c->col, cv);
+        }
+        for (uint32_t j = 0u; j < a->o2i_len; ++j) {
+            uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + j];
+            if (k == 255u) continue;
+            if (j >= DIV_OSI_BAG_MAX_COLS || k >= DIV_OSI_BAG_MAX_COLS) goto done;
+            if (hint && (hint->present_mask & (UINT32_C(1) << k))) {
+                if (args->present_mask & (UINT32_C(1) << j)) {
+                    div_osi_query_res_t eq = val_cmp(&args->cols[j], &hint->cols[k], 4u);
+                    if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
+                    if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+                }
+                rel_row_bind_col(args, j, hint->cols[k]);
+            }
+        }
+        osi_row_t vars = {0};
+        for (uint32_t j = 0u; j < a->o2i_len; ++j) {
+            uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + j];
+            if (k == 255u || !(args->present_mask & (UINT32_C(1) << j))) continue;
+            if (vars.present_mask & (UINT32_C(1) << k)) {
+                div_osi_query_res_t eq = val_cmp(&vars.cols[k], &args->cols[j], 4u);
+                if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
+                if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+            }
+            rel_row_bind_col(&vars, k, args->cols[j]);
+        }
+        for (uint32_t j = 0u; j < a->o2i_len; ++j) {
+            uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + j];
+            if (k != 255u && (vars.present_mask & (UINT32_C(1) << k))) {
+                rel_row_bind_col(args, j, vars.cols[k]);
+            }
+        }
+        adapter_applied = true;
+    }
+    *out_args = *args;
+    const char *name = n->name;
+    bool integer = osi_ci_eq(name, "IntegerSum") || osi_ci_eq(name, "IntegerSubtract") ||
+        osi_ci_eq(name, "IntegerProduct") || osi_ci_eq(name, "IntegerDivide") ||
+        osi_ci_eq(name, "IntegerModulo") || osi_ci_eq(name, "IntegerMin") || osi_ci_eq(name, "IntegerMax");
+    bool real = osi_ci_eq(name, "RealSum") || osi_ci_eq(name, "RealSubtract") ||
+        osi_ci_eq(name, "RealProduct") || osi_ci_eq(name, "RealDivide") ||
+        osi_ci_eq(name, "RealMin") || osi_ci_eq(name, "RealMax");
+    bool i2r = osi_ci_eq(name, "IntegerToReal") || osi_ci_eq(name, "Real"),
+         r2i = osi_ci_eq(name, "RealToInteger") || osi_ci_eq(name, "Integer");
+    bool random = osi_ci_eq(name, "Random");
+    bool is_math = integer || real || i2r || r2i || random;
+    uint32_t start = (is_math && (args->present_mask & 1u) && args->cols[0].kind == DIV_OSI_VAL_STR &&
+                      osi_ci_eq(args->cols[0].str, "FUNCTION_Math")) ? 1u : 0u;
+    osi_val_t *v = &args->cols[start];
+    if (is_math) {
+        uint32_t need = (integer || real) ? 2u : 1u;
+        if (start + need > DIV_OSI_BAG_MAX_COLS) goto done;
+        for (uint32_t i = 0u; i < need; ++i)
+            if (!(args->present_mask & (UINT32_C(1) << (start + i)))) goto done;
+        if (integer || i2r || random) {
+            for (uint32_t i = 0u; i < need; ++i) if (v[i].kind != DIV_OSI_VAL_INT) goto done;
+        } else {
+            for (uint32_t i = 0u; i < need; ++i)
+                if ((v[i].kind != DIV_OSI_VAL_INT && v[i].kind != DIV_OSI_VAL_FLOAT) ||
+                    (v[i].kind == DIV_OSI_VAL_FLOAT && !isfinite(v[i].f32))) goto done;
+        }
+        osi_val_t value = {0};
+        if (integer || random) {
+            int64_t x = v[0].i32, y = need == 2u ? v[1].i32 : 0, z;
+            if (osi_ci_eq(name, "IntegerSum")) z = x + y;
+            else if (osi_ci_eq(name, "IntegerSubtract")) z = x - y;
+            else if (osi_ci_eq(name, "IntegerProduct")) z = x * y;
+            else if (osi_ci_eq(name, "IntegerDivide")) { if (!y) goto done; z = x / y; }
+            else if (osi_ci_eq(name, "IntegerModulo")) { if (!y) goto done; z = x % y; }
+            else if (osi_ci_eq(name, "IntegerMin")) z = x < y ? x : y;
+            else if (osi_ci_eq(name, "IntegerMax")) z = x > y ? x : y;
+            else {
+                if (x <= 0) goto done;
+                uint64_t s = (*ctx->rng_seed += UINT64_C(0x9e3779b97f4a7c15));
+                uint64_t r = s ^ (uint64_t)(uint32_t)x;
+                r = (r ^ (r >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+                r = (r ^ (r >> 27)) * UINT64_C(0x94d049bb133111eb);
+                z = (int64_t)((r ^ (r >> 31)) % (uint32_t)x);
+            }
+            if (z < INT32_MIN || z > INT32_MAX) goto done;
+            value.kind = DIV_OSI_VAL_INT; value.i32 = (int32_t)z;
+        } else {
+            double x = v[0].kind == DIV_OSI_VAL_INT ? (double)v[0].i32 : (double)v[0].f32;
+            double y = need == 2u ? (v[1].kind == DIV_OSI_VAL_INT ? (double)v[1].i32 : (double)v[1].f32) : 0.0;
+            double z = x;
+            if (osi_ci_eq(name, "RealSum")) z = x + y;
+            else if (osi_ci_eq(name, "RealSubtract")) z = x - y;
+            else if (osi_ci_eq(name, "RealProduct")) z = x * y;
+            else if (osi_ci_eq(name, "RealDivide")) { if (y == 0.0) goto done; z = x / y; }
+            else if (osi_ci_eq(name, "RealMin")) z = x < y ? x : y;
+            else if (osi_ci_eq(name, "RealMax")) z = x > y ? x : y;
+            if (!isfinite(z)) goto done;
+            if (r2i) {
+                if (z < INT32_MIN || z > INT32_MAX) goto done;
+                value.kind = DIV_OSI_VAL_INT; value.i32 = (int32_t)z;
+            } else {
+                if (!isfinite(z) || fabs(z) > (double)FLT_MAX) goto done;
+                value.kind = DIV_OSI_VAL_FLOAT; value.f32 = (float)z;
+                if (!isfinite(value.f32)) goto done;
+            }
+        }
+        uint32_t out_col = start + need;
+        if (out_col < DIV_OSI_BAG_MAX_COLS && (args->present_mask & (UINT32_C(1) << out_col))) {
+            div_osi_query_res_t eq = val_cmp(&args->cols[out_col], &value, 4u);
+            if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
+            if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+        }
+        if (out_col < DIV_OSI_BAG_MAX_COLS && a && out_col < a->o2i_len) {
+            uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + out_col];
+            if (k < DIV_OSI_BAG_MAX_COLS && hint && (hint->present_mask & (UINT32_C(1) << k))) {
+                div_osi_query_res_t eq = val_cmp(&hint->cols[k], &value, 4u);
+                if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
+                if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+            }
+        }
+        if (out_col < DIV_OSI_BAG_MAX_COLS) { rel_row_bind_col(out_args, out_col, value); }
+        for (uint32_t j = out_col + 1u; j < DIV_OSI_BAG_MAX_COLS; ++j) {
+            bool mapped = (a && j < a->o2i_len && ctx->db->adapter_o2i[a->o2i_offset + j] != 255u);
+            if (mapped || (args->present_mask & (UINT32_C(1) << j))) saw_unk = true;
+        }
+        result->cols[0] = value; result->present_mask = 1u; status = DIV_OSI_Q_TRUE;
+    } else if (ctx->query_cb) {
+        uint32_t in_argc = 0u;
+        if (!builtin_known_in_argc(name, &in_argc)) goto done;
+        if (start + in_argc > DIV_OSI_BAG_MAX_COLS) goto done;
+        for (uint32_t i = 0u; i < in_argc; ++i)
+            if (!(args->present_mask & (UINT32_C(1) << (start + i)))) goto done;
+        uint8_t out_argc = DIV_OSI_BAG_MAX_COLS;
+        cb_in = calloc(DIV_OSI_BAG_MAX_COLS, sizeof(*cb_in));
+        cb_out = calloc(DIV_OSI_BAG_MAX_COLS, sizeof(*cb_out));
+        if (!cb_in || !cb_out) { if (ctx->overflow) *ctx->overflow = true; goto done; }
+        for (uint32_t i = 0u; i < in_argc; ++i) {
+            if (v[i].kind == DIV_OSI_VAL_DIGEST) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+            cb_in[i].kind = v[i].kind; cb_in[i].i32 = v[i].i32; cb_in[i].f32 = v[i].f32;
+            if (v[i].kind == DIV_OSI_VAL_STR) {
+                const char *s = v[i].str ? v[i].str : "";
+                size_t sl = strlen(s);
+                if (sl >= sizeof(cb_in[i].str)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                memcpy(cb_in[i].str, s, sl + 1u);
+            }
+        }
+        status = ctx->query_cb(ctx->query_user, name, cb_in, (uint8_t)in_argc, cb_out, &out_argc);
+        if (out_argc > DIV_OSI_BAG_MAX_COLS) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+        if (status == DIV_OSI_Q_TRUE) {
+            for (uint32_t oi = 0u; oi < out_argc; ++oi) {
+                result->cols[oi].kind = cb_out[oi].kind;
+                result->cols[oi].i32 = cb_out[oi].i32;
+                result->cols[oi].f32 = cb_out[oi].f32;
+                if (cb_out[oi].kind == DIV_OSI_VAL_STR) {
+                    if (!memchr(cb_out[oi].str, '\0', sizeof(cb_out[oi].str))) { saw_unk = true; continue; }
+                    result->cols[oi].str = osi_arena_dup(ctx, cb_out[oi].str);
+                    if (!result->cols[oi].str) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                }
+                result->present_mask |= UINT32_C(1) << oi;
+                if (a) {
+                    uint32_t j = start + in_argc + oi;
+                    if (j >= DIV_OSI_BAG_MAX_COLS) { saw_unk = true; continue; }
+                    if (args->present_mask & (UINT32_C(1) << j)) {
+                        div_osi_query_res_t eq = val_cmp(&args->cols[j], &result->cols[oi], 4u);
+                        if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
+                        if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+                    }
+                    if (j < a->o2i_len) {
+                        uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + j];
+                        if (k < DIV_OSI_BAG_MAX_COLS && hint && (hint->present_mask & (UINT32_C(1) << k))) {
+                            div_osi_query_res_t eq = val_cmp(&hint->cols[k], &result->cols[oi], 4u);
+                            if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
+                            if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+                        }
+                    }
+                    rel_row_bind_col(out_args, j, result->cols[oi]);
+                }
+            }
+            if (a) {
+                uint32_t out_end = start + in_argc + out_argc;
+                for (uint32_t j = start + in_argc; j < DIV_OSI_BAG_MAX_COLS; ++j) {
+                    bool mapped = (j < a->o2i_len && ctx->db->adapter_o2i[a->o2i_offset + j] != 255u);
+                    if (j >= out_end && (mapped || (args->present_mask & (UINT32_C(1) << j)))) {
+                        saw_unk = true;
+                    }
+                }
+            }
+        }
+    }
+    if (status == DIV_OSI_Q_TRUE) {
+        osi_row_t dst = {0};
+        if (a) {
+            for (uint32_t j = 0u; j < a->o2i_len; ++j) {
+                uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + j];
+                if (k == 255u) continue;
+                if (k >= DIV_OSI_BAG_MAX_COLS || j >= DIV_OSI_BAG_MAX_COLS) { saw_unk = true; continue; }
+                if (!(out_args->present_mask & (UINT32_C(1) << j))) continue;
+                if (dst.present_mask & (UINT32_C(1) << k)) {
+                    div_osi_query_res_t eq = val_cmp(&dst.cols[k], &out_args->cols[j], 4u);
+                    if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
+                    if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+                }
+                rel_row_bind_col(&dst, k, out_args->cols[j]);
+            }
+        } else dst = *result;
+        status = saw_unk ? DIV_OSI_Q_UNKNOWN : (rel_bag_push(ctx, out, &dst) ? DIV_OSI_Q_TRUE : DIV_OSI_Q_UNKNOWN);
+    }
+    if (a) { out->has_schema = true; out->schema_mask = rel_adapter_out_mask(ctx->db, id); }
+    else if (out->count > 0u) { out->has_schema = true; out->schema_mask = out->rows[0].present_mask; }
+    else if (is_math) { out->has_schema = true; out->schema_mask = 1u; }
+done:
+    if (adapter_applied && a) { out->has_schema = true; out->schema_mask = rel_adapter_out_mask(ctx->db, id); }
+    if (status == DIV_OSI_Q_UNKNOWN && adapter_applied && a && !(ctx->overflow && *ctx->overflow)) {
+        osi_row_t unk_dst;
+        int um = rel_apply_adapter_row_unk(ctx, a, out_args, &unk_dst);
+        if (um == 0) status = DIV_OSI_Q_FALSE;
+        else if (um > 0) rel_bag_push_unk(out, &unk_dst);
+    }
+    free(cb_in); free(cb_out); free(args); free(result); free(out_args); return status;
+}
+
+static div_osi_query_res_t rel_rows_match_q(const osi_row_t *a, const osi_row_t *b)
+{
+    uint32_t shared = a->present_mask & b->present_mask;
+    bool saw_unk = false;
+    for (uint32_t i = 0u; i < DIV_OSI_BAG_MAX_COLS; ++i) {
+        if (!(shared & (UINT32_C(1) << i))) continue;
+        div_osi_query_res_t c = val_cmp(&a->cols[i], &b->cols[i], 4u);
+        if (c == DIV_OSI_Q_FALSE) return DIV_OSI_Q_FALSE;
+        if (c == DIV_OSI_Q_UNKNOWN) saw_unk = true;
+    }
+    return saw_unk ? DIV_OSI_Q_UNKNOWN : DIV_OSI_Q_TRUE;
+}
+static void rel_compact_row_by_mask(osi_row_t *r, uint32_t schema_mask)
+{
+    osi_row_t tmp = {0}; uint32_t k = 0u;
+    for (uint32_t i = 0u; i < DIV_OSI_BAG_MAX_COLS; ++i) {
+        if (!(schema_mask & (UINT32_C(1) << i))) continue;
+        if (r->present_mask & (UINT32_C(1) << i)) {
+            tmp.cols[k] = r->cols[i]; tmp.present_mask |= UINT32_C(1) << k;
+        }
+        ++k;
+    }
+    *r = tmp;
+}
+static uint32_t rel_dense_mask(uint32_t count)
+{
+    if (count >= 32u) return UINT32_MAX;
+    return count ? (UINT32_C(1) << count) - 1u : 0u;
+}
+static uint32_t rel_compact_mask(uint32_t mask)
+{
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < DIV_OSI_BAG_MAX_COLS; ++i)
+        if (mask & (UINT32_C(1) << i)) ++count;
+    return rel_dense_mask(count);
+}
+static uint32_t rel_bag_schema_mask(const div_osiris_story_db_t *db, uint32_t adapter_id,
+                                    const osi_bag_t *b, bool *out_has)
+{
+    bool has = false;
+    uint32_t mask = 0u;
+    if (adapter_id && rel_adapter_valid(db, adapter_id)) {
+        has = true; mask |= rel_adapter_out_mask(db, adapter_id);
+    }
+    if (b->has_schema) { has = true; mask |= b->schema_mask; }
+    for (uint32_t k = 0u; k < b->count; ++k) { has = true; mask |= b->rows[k].present_mask; }
+    for (uint32_t k = 0u; k < b->unk_count; ++k) { has = true; mask |= b->unk_rows[k].present_mask; }
+    *out_has = has;
+    return mask;
+}
+static void rel_join_row_raw(osi_row_t *dst, const osi_row_t *a, const osi_row_t *b)
+{
+    *dst = *a;
+    for (uint32_t i = 0u; i < DIV_OSI_BAG_MAX_COLS; ++i)
+        if (b->present_mask & (UINT32_C(1) << i)) rel_row_bind_col(dst, i, b->cols[i]);
+}
+static bool rel_join_row(const osi_rel_ctx_t *ctx, osi_bag_t *out,
+                         const osi_row_t *a, const osi_row_t *b)
+{
+    osi_row_t dst; rel_join_row_raw(&dst, a, b);
+    return rel_bag_push(ctx, out, &dst);
+}
+static void rel_emit_and_unk(osi_bag_t *out, const osi_row_t *a, const osi_row_t *b,
+                             bool a_has_mask, uint32_t a_mask, bool r_has_mask, uint32_t r_mask)
+{
+    if (a_has_mask && r_has_mask) {
+        osi_row_t u; rel_join_row_raw(&u, a, b);
+        rel_bag_push_unk(out, &u);
+    } else if (r_has_mask && r_mask == 0u && a->present_mask != 0u) {
+        rel_bag_push_unk(out, a);
+    } else if (a_has_mask && a_mask == 0u && b->present_mask != 0u) {
+        rel_bag_push_unk(out, b);
+    } else out->partial = true;
+}
+typedef struct { int32_t iarg0; uint8_t used; } osi_iarg_seen_t;
+typedef struct { const uint8_t *sha; uint64_t len; uint32_t bag_idx; uint8_t used; uint8_t has_str; } osi_str_seen_t;
+static osi_str_seen_t *osi_str_seen_find(osi_str_seen_t *tbl, const uint8_t sha[32], uint64_t len)
+{
+    uint32_t h = ((uint32_t)len ^ ((uint32_t)sha[0] | ((uint32_t)sha[1] << 8u) |
+                  ((uint32_t)sha[2] << 16u) | ((uint32_t)sha[3] << 24u))) * UINT32_C(2654435761);
+    h &= 2047u;
+    while (tbl[h].used) {
+        if (tbl[h].len == len && memcmp(tbl[h].sha, sha, 32u) == 0) return &tbl[h];
+        h = (h + 1u) & 2047u;
+    }
+    return &tbl[h];
+}
+static bool osi_iarg_seen_add(osi_iarg_seen_t *tbl, int32_t v)
+{
+    uint32_t h = ((uint32_t)v * UINT32_C(2654435761)) & 2047u;
+    while (tbl[h].used) {
+        if (tbl[h].iarg0 == v) return false;
+        h = (h + 1u) & 2047u;
+    }
+    tbl[h].used = 1u; tbl[h].iarg0 = v;
+    return true;
+}
+static bool rel_rows_equal_exact(const osi_row_t *a, const osi_row_t *b)
+{
+    if (a->present_mask != b->present_mask) return false;
+    for (uint32_t c = 0u; c < DIV_OSI_BAG_MAX_COLS; ++c) {
+        if (!(a->present_mask & (UINT32_C(1) << c))) continue;
+        uint8_t ak = a->cols[c].kind, bk = b->cols[c].kind;
+        bool str_dig = (ak == DIV_OSI_VAL_STR && bk == DIV_OSI_VAL_DIGEST) ||
+                       (ak == DIV_OSI_VAL_DIGEST && bk == DIV_OSI_VAL_STR);
+        if (ak != bk && !str_dig) return false;
+        if (val_cmp(&a->cols[c], &b->cols[c], 4u) != DIV_OSI_Q_TRUE) return false;
+    }
+    return true;
+}
+static bool rel_fact_matches_node(const div_osiris_story_db_t *db, const div_osiris_rete_node_t *n,
+                                  const div_osi_rt_fact_t *f, size_t plen, const uint8_t pdigest[32])
+{
+    return !(f->active == FACT_INACTIVE || f->pred_len != plen || memcmp(f->pred_sha256, pdigest, 32u) ||
+             (n->arity_kind == 1u && !(f->active == FACT_NULLARY ||
+               (f->active == FACT_LEGACY && ((f->sarg0_len == 0u && f->iarg0 == 0) ||
+                !db_has_non_nullary_node(db, n->name))))) ||
+             ((n->arity_kind == 2u || (n->arity_kind == 0u && n->node_arity > 0u)) && f->active == FACT_NULLARY));
+}
+static int rel_tuple_in_init_db(const osi_rel_ctx_t *ctx, const div_osiris_rete_node_t *n,
+                                const osi_row_t *target)
+{
+    const div_osiris_story_db_t *db = ctx->db;
+    if (n->ref >= 1u) {
+        if (n->ref > db->init_db_count || !db->init_dbs || db->init_dbs[n->ref - 1u].id != n->ref) return -1;
+        const div_osiris_init_db_t *d = &db->init_dbs[n->ref - 1u];
+        if (d->fact_offset > db->init_fact_count || d->fact_count > db->init_fact_count - d->fact_offset ||
+            (d->fact_count && !db->init_facts)) return -1;
+        for (uint32_t i = 0u; i < d->fact_count; ++i) {
+            if (!rel_charge_op(ctx)) return -1;
+            const div_osiris_init_fact_t *f = &db->init_facts[d->fact_offset + i];
+            if (f->col_count > DIV_OSI_BAG_MAX_COLS || f->val_offset > db->init_fact_val_count ||
+                f->col_count > db->init_fact_val_count - f->val_offset || (f->col_count && !db->init_fact_vals)) return -1;
+            osi_row_t prev = {0};
+            for (uint32_t c = 0u; c < f->col_count; ++c) {
+                prev.cols[c] = val_from_story(db, db->init_fact_vals[f->val_offset + c]);
+                prev.present_mask |= UINT32_C(1) << c;
+            }
+            if (rel_rows_equal_exact(&prev, target)) return 1;
+        }
+    }
+    return 0;
+}
+static int rel_delta_tuple_exists_in_old(const osi_rel_ctx_t *ctx, const div_osiris_rete_node_t *n,
+                                         size_t plen, const uint8_t pdigest[32], uint32_t skip_slot,
+                                         const osi_row_t *target)
+{
+    const div_osiris_story_db_t *db = ctx->db;
+    int in_init = rel_tuple_in_init_db(ctx, n, target);
+    if (in_init != 0) return in_init;
+    for (uint32_t j = 0u; j < ctx->rt->fact_count; ++j) {
+        if (j == skip_slot) continue;
+        if (!rel_charge_op(ctx)) return -1;
+        const div_osi_rt_fact_t *f = &ctx->rt->facts[j];
+        if (!rel_fact_matches_node(db, n, f, plen, pdigest)) continue;
+        osi_row_t prev = {0};
+        bool empty_str_pooled = (f->sarg0_len == 0u && (f->sarg0_off == FACT_SARG0_EMPTY_STR || f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO));
+        bool dual_zero = (f->sarg0_len == 0u && f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO &&
+                          f->iarg0 == 0 && n->node_arity == 1u && n->arity_kind != 1u);
+        if (f->active == FACT_NULLARY || n->arity_kind == 1u || (f->sarg0_len == 0u && !empty_str_pooled && f->iarg0 == 0 && n->node_arity == 0u)) {
+            /* Empty tuple. */
+        } else if (f->sarg0_len == 0u && n->node_arity >= 2u) {
+            prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_STR, .str = "" };
+            prev.cols[1] = (osi_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = f->iarg0 };
+            prev.present_mask = 3u;
+        } else if (empty_str_pooled && (f->iarg0 == 0 || n->node_arity == 0u)) {
+            prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_STR, .str = "" };
+            prev.present_mask = 1u;
+            if (n->node_arity == 0u && f->iarg0 != 0) {
+                prev.cols[1] = (osi_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = f->iarg0 }; prev.present_mask |= 2u;
+            }
+        } else if (f->sarg0_len == 0u && (n->node_arity == 1u || (n->node_arity == 0u && f->iarg0 != 0))) {
+            prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = f->iarg0 }; prev.present_mask = 1u;
+        } else {
+            if (f->sarg0_off == FACT_SARG0_STORED && f->sarg0_len < DIV_OSI_RT_FACT_STR_CAP &&
+                ctx->rt->fact_sarg0[j][f->sarg0_len] == '\0') {
+                prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_STR, .str = ctx->rt->fact_sarg0[j] };
+            } else {
+                prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_DIGEST, .digest = f->sarg0_sha256, .digest_len = f->sarg0_len };
+            }
+            prev.present_mask = 1u;
+            if (n->node_arity >= 2u || (n->node_arity == 0u && f->iarg0 != 0)) {
+                prev.cols[1] = (osi_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = f->iarg0 }; prev.present_mask |= 2u;
+            }
+        }
+        if (rel_rows_equal_exact(&prev, target)) return 1;
+        if (dual_zero) {
+            prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 0 }; prev.present_mask = 1u;
+            if (rel_rows_equal_exact(&prev, target)) return 1;
+        }
+    }
+    return 0;
+}
+static div_osi_query_res_t rel_eval_db_filtered(const osi_rel_ctx_t *ctx, const div_osiris_rete_node_t *n,
+                                                 uint32_t adapter_id, const osi_row_t *hint,
+                                                 uint8_t scan_mode, uint32_t cover_schema_mask, uint8_t mode, osi_bag_t *out)
+{
+    const div_osiris_story_db_t *db = ctx->db;
+    const div_osiris_adapter_t *a = NULL;
+    osi_bag_clear(out);
+    if (adapter_id) {
+        if (!rel_adapter_valid(db, adapter_id)) return DIV_OSI_Q_UNKNOWN;
+        a = &db->adapters[adapter_id - 1u];
+    }
+    bool high_col_used = false;
+    if (n->node_arity >= 3u && n->arity_kind != 1u) {
+        if (!a) high_col_used = true;
+        else {
+            for (uint32_t i = 0u; i < a->const_count; ++i)
+                if (db->adapter_consts[a->const_offset + i].col >= 2u) { high_col_used = true; break; }
+            for (uint32_t j = 2u; !high_col_used && j < a->o2i_len; ++j)
+                if (db->adapter_o2i[a->o2i_offset + j] != 255u) high_col_used = true;
+        }
+    }
+    osi_row_t *tmp = calloc(1u, sizeof(*tmp)), *mapped = calloc(1u, sizeof(*mapped));
+    osi_iarg_seen_t *seen_iarg = NULL;
+    osi_str_seen_t *seen_str = NULL;
+    div_osi_query_res_t status = DIV_OSI_Q_UNKNOWN;
+    if (!tmp || !mapped) { if (ctx->overflow) *ctx->overflow = true; goto done; }
+    if (mode != REL_MODE_DELTA && n->ref >= 1u) {
+        if (n->ref > db->init_db_count || !db->init_dbs || db->init_dbs[n->ref - 1u].id != n->ref) goto done;
+        const div_osiris_init_db_t *d = &db->init_dbs[n->ref - 1u];
+        if (d->fact_offset > db->init_fact_count || d->fact_count > db->init_fact_count - d->fact_offset ||
+            (d->fact_count && !db->init_facts)) goto done;
+        for (uint32_t i = 0u; i < d->fact_count; ++i) {
+            if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
+            const div_osiris_init_fact_t *f = &db->init_facts[d->fact_offset + i];
+            if (f->col_count > DIV_OSI_BAG_MAX_COLS || f->val_offset > db->init_fact_val_count ||
+                f->col_count > db->init_fact_val_count - f->val_offset || (f->col_count && !db->init_fact_vals)) goto done;
+            *tmp = (osi_row_t){0};
+            for (uint32_t j = 0u; j < f->col_count; ++j) {
+                tmp->cols[j] = val_from_story(db, db->init_fact_vals[f->val_offset + j]);
+                tmp->present_mask |= UINT32_C(1) << j;
+            }
+            int m = rel_apply_adapter_row(ctx, a, tmp, mapped);
+            if (m < 0) goto done;
+            if (m == 2) {
+                if (scan_mode != 2u && (!hint || rel_rows_match_q(hint, mapped) != DIV_OSI_Q_FALSE)) rel_bag_push_unk(out, mapped);
+                continue;
+            }
+            div_osi_query_res_t hm = hint ? rel_rows_match_q(hint, mapped) : DIV_OSI_Q_TRUE;
+            if (m == 1 && hm == DIV_OSI_Q_TRUE) {
+                if (scan_mode == 2u) {
+                    uint32_t unk_left_cols = cover_schema_mask & ~(hint ? hint->present_mask : 0u);
+                    if ((mapped->present_mask & unk_left_cols) == 0u) {
+                        if (!rel_bag_push(ctx, out, mapped)) goto done;
+                        status = DIV_OSI_Q_TRUE; goto set_schema;
+                    }
+                    continue;
+                }
+                if (!rel_bag_push(ctx, out, mapped)) goto done;
+                if (scan_mode == 1u || (n->arity_kind == 1u && f->col_count == 0u)) { status = DIV_OSI_Q_TRUE; goto set_schema; }
+            } else if (m == 1 && hm == DIV_OSI_Q_UNKNOWN && scan_mode != 2u) rel_bag_push_unk(out, mapped);
+        }
+    }
+    if (div_osiris_rt_has_fact(ctx->rt, n->name)) {
+        size_t plen = strlen(n->name), cand_len = 0u;
+        uint8_t pdigest[32], cand_digest[32];
+        const char *cand = NULL;
+        bool col0_non_str = false;
+        osi_ci_sha256(n->name, plen, pdigest);
+        if (a) {
+            for (uint32_t i = 0u; i < a->const_count; ++i) {
+                const div_osiris_adapter_const_t *c = &db->adapter_consts[a->const_offset + i];
+                if (c->col == 0u) {
+                    osi_val_t v = val_from_story(db, c->val);
+                    if (v.kind == DIV_OSI_VAL_STR) cand = v.str;
+                    else if (v.kind == DIV_OSI_VAL_INT || v.kind == DIV_OSI_VAL_FLOAT) col0_non_str = true;
+                }
+            }
+            if (!cand && !col0_non_str && a->o2i_len > 0u) {
+                uint32_t k = db->adapter_o2i[a->o2i_offset];
+                if (k < DIV_OSI_BAG_MAX_COLS && hint && (hint->present_mask & (UINT32_C(1) << k))) {
+                    if (hint->cols[k].kind == DIV_OSI_VAL_STR) cand = hint->cols[k].str;
+                    else if (hint->cols[k].kind == DIV_OSI_VAL_INT || hint->cols[k].kind == DIV_OSI_VAL_FLOAT) col0_non_str = true;
+                }
+            }
+        } else if (hint && (hint->present_mask & 1u)) {
+            if (hint->cols[0].kind == DIV_OSI_VAL_STR) cand = hint->cols[0].str;
+            else if (hint->cols[0].kind == DIV_OSI_VAL_INT || hint->cols[0].kind == DIV_OSI_VAL_FLOAT) col0_non_str = true;
+        }
+        if (cand) {
+            cand_len = strlen(cand); osi_ci_sha256(cand, cand_len, cand_digest);
+        }
+        size_t delta_len = 0u;
+        uint8_t delta_digest[32];
+        uint32_t start_i = 0u, end_i = ctx->rt->fact_count;
+        if (mode == REL_MODE_DELTA) {
+            if (!ctx->sc || !node_is_event_src(n, ctx->event_name, ctx->sc->ev_fk_mask, ctx->sc->ev_empty_args, ctx->sc->ev_node_arity_mask) ||
+                ctx->inserted_slot >= ctx->rt->fact_count) {
+                start_i = end_i = 0u;
+            } else {
+                start_i = ctx->inserted_slot;
+                end_i = ctx->inserted_slot + 1u;
+                const div_osi_rt_fact_t *f = &ctx->rt->facts[start_i];
+                if (f->sarg0_off == 0u && f->sarg0_len > 0u && ctx->sarg0 && ctx->sarg0[0]) {
+                    delta_len = strlen(ctx->sarg0);
+                    osi_ci_sha256(ctx->sarg0, delta_len, delta_digest);
+                }
+            }
+        }
+        for (uint32_t i = start_i; i < end_i; ++i) {
+            if (mode == REL_MODE_OLD && i == ctx->inserted_slot) continue;
+            if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
+            const div_osi_rt_fact_t *f = &ctx->rt->facts[i];
+            if (!rel_fact_matches_node(db, n, f, plen, pdigest)) continue;
+            const char *digest_str = NULL;
+            if (f->sarg0_off == 0u && f->sarg0_len > 0u) {
+                if (delta_len && f->sarg0_len == delta_len &&
+                    !memcmp(f->sarg0_sha256, delta_digest, 32u)) digest_str = ctx->sarg0;
+                else if (cand && !col0_non_str && f->sarg0_len == cand_len &&
+                         !memcmp(f->sarg0_sha256, cand_digest, 32u)) digest_str = cand;
+            }
+            *tmp = (osi_row_t){0};
+            bool empty_str_pooled = (f->sarg0_len == 0u && (f->sarg0_off == FACT_SARG0_EMPTY_STR || f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO));
+            bool dual_empty_zero = (f->sarg0_len == 0u && f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO &&
+                                    f->iarg0 == 0 && n->node_arity == 1u && n->arity_kind != 1u);
+            if (f->active == FACT_NULLARY || n->arity_kind == 1u || (f->sarg0_len == 0u && !empty_str_pooled && f->iarg0 == 0 && n->node_arity == 0u)) {
+                /* Empty tuple. */
+            } else if (f->sarg0_len == 0u && n->node_arity >= 2u) {
+                if (!seen_iarg) { seen_iarg = calloc(2048u, sizeof(*seen_iarg)); if (!seen_iarg) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; } }
+                if (!osi_iarg_seen_add(seen_iarg, f->iarg0)) continue;
+                tmp->cols[0].kind = DIV_OSI_VAL_STR; tmp->cols[0].str = "";
+                tmp->cols[1].kind = DIV_OSI_VAL_INT; tmp->cols[1].i32 = f->iarg0;
+                tmp->present_mask = 3u;
+            } else if (empty_str_pooled && (f->iarg0 == 0 || n->node_arity == 0u)) {
+                tmp->cols[0].kind = DIV_OSI_VAL_STR; tmp->cols[0].str = "";
+                tmp->present_mask = 1u;
+                if (n->node_arity == 0u && f->iarg0 != 0) {
+                    tmp->cols[1].kind = DIV_OSI_VAL_INT; tmp->cols[1].i32 = f->iarg0; tmp->present_mask |= 2u;
+                }
+            } else if (f->sarg0_len == 0u && (n->node_arity == 1u || (n->node_arity == 0u && f->iarg0 != 0))) {
+                if (!seen_iarg) { seen_iarg = calloc(2048u, sizeof(*seen_iarg)); if (!seen_iarg) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; } }
+                if (!osi_iarg_seen_add(seen_iarg, f->iarg0)) continue;
+                tmp->cols[0].kind = DIV_OSI_VAL_INT; tmp->cols[0].i32 = f->iarg0; tmp->present_mask = 1u;
+            } else if ((f->sarg0_off == FACT_SARG0_STORED && f->sarg0_len < DIV_OSI_RT_FACT_STR_CAP &&
+                        ctx->rt->fact_sarg0[i][f->sarg0_len] == '\0') ||
+                       digest_str) {
+                tmp->cols[0].kind = DIV_OSI_VAL_STR;
+                tmp->cols[0].str = f->sarg0_off == FACT_SARG0_STORED ? ctx->rt->fact_sarg0[i] : digest_str;
+                tmp->present_mask = 1u;
+                if (n->node_arity >= 2u || (n->node_arity == 0u && f->iarg0 != 0)) {
+                    tmp->cols[1].kind = DIV_OSI_VAL_INT; tmp->cols[1].i32 = f->iarg0; tmp->present_mask |= 2u;
+                }
+            } else if (f->sarg0_off == 0u && f->sarg0_len > 0u && (cand || col0_non_str)) { continue; }
+            else {
+                tmp->cols[0].kind = DIV_OSI_VAL_DIGEST;
+                tmp->cols[0].digest = f->sarg0_sha256;
+                tmp->cols[0].digest_len = f->sarg0_len;
+                tmp->present_mask = 1u;
+                if (n->node_arity >= 2u || (n->node_arity == 0u && f->iarg0 != 0)) {
+                    tmp->cols[1].kind = DIV_OSI_VAL_INT; tmp->cols[1].i32 = f->iarg0; tmp->present_mask |= 2u;
+                }
+            }
+            for (int pass = 0; pass < (dual_empty_zero ? 2 : 1); ++pass) {
+            osi_str_seen_t *str_entry = NULL;
+            if (pass == 0 && n->node_arity == 1u && n->arity_kind != 1u && f->active != FACT_NULLARY &&
+                (tmp->cols[0].kind == DIV_OSI_VAL_STR || tmp->cols[0].kind == DIV_OSI_VAL_DIGEST)) {
+                if (!seen_str) { seen_str = calloc(2048u, sizeof(*seen_str)); if (!seen_str) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; } }
+                osi_str_seen_t *se = osi_str_seen_find(seen_str, f->sarg0_sha256, f->sarg0_len);
+                if (se->used) {
+                    if (!se->has_str && tmp->cols[0].kind == DIV_OSI_VAL_STR && se->bag_idx < out->count) {
+                        int um = rel_apply_adapter_row(ctx, a, tmp, mapped);
+                        if (um < 0) goto done;
+                        if (um == 1 && (!hint || rel_rows_match_q(hint, mapped) == DIV_OSI_Q_TRUE)) {
+                            out->rows[se->bag_idx] = *mapped; se->has_str = 1u;
+                        }
+                    }
+                    continue;
+                }
+                se->used = 1u; se->sha = f->sarg0_sha256; se->len = f->sarg0_len;
+                se->has_str = (tmp->cols[0].kind == DIV_OSI_VAL_STR) ? 1u : 0u;
+                se->bag_idx = UINT32_MAX; str_entry = se;
+            }
+            if (pass == 1) {
+                if (!seen_iarg) { seen_iarg = calloc(2048u, sizeof(*seen_iarg)); if (!seen_iarg) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; } }
+                if (!osi_iarg_seen_add(seen_iarg, 0)) continue;
+                tmp->cols[0].kind = DIV_OSI_VAL_INT; tmp->cols[0].i32 = 0;
+            }
+            if (high_col_used && f->active != FACT_NULLARY && n->arity_kind != 1u) {
+                int m = rel_apply_adapter_row_unk(ctx, a, tmp, mapped);
+                if (m < 0) goto done;
+                if (m > 0 && scan_mode != 2u && (!hint || rel_rows_match_q(hint, mapped) != DIV_OSI_Q_FALSE)) {
+                    if (mode == REL_MODE_DELTA) {
+                        int dup_old = rel_delta_tuple_exists_in_old(ctx, n, plen, pdigest, i, tmp);
+                        if (dup_old < 0) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                        if (dup_old > 0) continue;
+                    } else if (n->ref >= 1u && scan_mode == 0u) {
+                        int in_init = rel_tuple_in_init_db(ctx, n, tmp);
+                        if (in_init < 0) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                        if (in_init > 0) continue;
+                    }
+                    rel_bag_push_unk(out, mapped);
+                }
+                continue;
+            }
+            int m = rel_apply_adapter_row(ctx, a, tmp, mapped);
+            if (m < 0) goto done;
+            if (m == 0) continue;
+            div_osi_query_res_t hm = hint ? rel_rows_match_q(hint, mapped) : DIV_OSI_Q_TRUE;
+            if (hm == DIV_OSI_Q_FALSE) continue;
+            if (m == 1 && hm == DIV_OSI_Q_TRUE && scan_mode == 2u) {
+                uint32_t unk_left_cols = cover_schema_mask & ~(hint ? hint->present_mask : 0u);
+                if ((mapped->present_mask & unk_left_cols) != 0u) continue;
+            }
+            if (mode == REL_MODE_DELTA) {
+                int dup_old = rel_delta_tuple_exists_in_old(ctx, n, plen, pdigest, i, tmp);
+                if (dup_old < 0) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                if (dup_old > 0) continue;
+            } else if (n->ref >= 1u && scan_mode == 0u) {
+                int in_init = rel_tuple_in_init_db(ctx, n, tmp);
+                if (in_init < 0) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                if (in_init > 0) continue;
+            }
+            if (m == 2) {
+                if (scan_mode != 2u) rel_bag_push_unk(out, mapped);
+                continue;
+            }
+            if (hm == DIV_OSI_Q_TRUE) {
+                if (scan_mode == 2u) {
+                    if (!rel_bag_push(ctx, out, mapped)) goto done;
+                    status = DIV_OSI_Q_TRUE; goto set_schema;
+                }
+                if (!rel_bag_push(ctx, out, mapped)) goto done;
+                if (str_entry && out->count > 0u) str_entry->bag_idx = out->count - 1u;
+                if (scan_mode == 1u || n->arity_kind == 1u) { status = DIV_OSI_Q_TRUE; goto set_schema; }
+            } else if (hm == DIV_OSI_Q_UNKNOWN && scan_mode != 2u) rel_bag_push_unk(out, mapped);
+            }
+        }
+    }
+    status = bag_status(out);
+set_schema:
+    if (!(ctx->overflow && *ctx->overflow)) {
+        if (a) { out->has_schema = true; out->schema_mask = rel_adapter_out_mask(db, adapter_id); }
+        else {
+            bool hm = false; uint32_t sm = 0u;
+            if (n->arity_kind == 1u) { hm = true; sm = 0u; }
+            else if (n->node_arity > 0u && n->node_arity <= DIV_OSI_BAG_MAX_COLS) { hm = true; sm = rel_dense_mask(n->node_arity); }
+            else if (n->ref >= 1u && n->ref <= db->init_db_count && db->init_dbs && db->init_dbs[n->ref - 1u].id == n->ref && db->init_dbs[n->ref - 1u].arity <= DIV_OSI_BAG_MAX_COLS) {
+                hm = true; sm = rel_dense_mask(db->init_dbs[n->ref - 1u].arity);
+            }
+            for (uint32_t k = 0u; k < out->count; ++k) { hm = true; sm |= out->rows[k].present_mask; }
+            for (uint32_t k = 0u; k < out->unk_count; ++k) { hm = true; sm |= out->unk_rows[k].present_mask; }
+            out->has_schema = hm; out->schema_mask = sm;
+        }
+    }
+done:
+    free(seen_str); free(seen_iarg); free(tmp); free(mapped); return status;
+}
+static div_osi_query_res_t rel_eval_event_filtered(const osi_rel_ctx_t *ctx,
+                                                   const div_osiris_rete_node_t *n,
+                                                   uint32_t adapter_id, osi_bag_t *out)
+{
+    const div_osiris_story_db_t *db = ctx->db;
+    osi_bag_clear(out);
+    if (n->is_proc || !osi_ci_eq(n->name, ctx->event_name)) return DIV_OSI_Q_FALSE;
+    if (ctx->sc && !node_is_event_src(n, ctx->event_name, ctx->sc->ev_fk_mask, ctx->sc->ev_empty_args, ctx->sc->ev_node_arity_mask)) return DIV_OSI_Q_FALSE;
+    if (adapter_id && !rel_adapter_valid(db, adapter_id)) return DIV_OSI_Q_UNKNOWN;
+    const div_osiris_adapter_t *a = adapter_id ? &db->adapters[adapter_id - 1u] : NULL;
+    osi_row_t r = {0};
+    if (n->arity_kind != 1u) {
+        if (n->node_arity >= 2u) {
+            r.cols[0].kind = DIV_OSI_VAL_STR; r.cols[0].str = ctx->sarg0 ? ctx->sarg0 : "";
+            r.cols[1].kind = DIV_OSI_VAL_INT; r.cols[1].i32 = ctx->iarg0;
+            r.present_mask = 3u;
+        } else if (ctx->sarg0 && (ctx->sarg0[0] || (n->node_arity == 0u && ctx->iarg0 != 0) || ((n->node_arity == 1u || n->arity_kind == 2u) && ctx->iarg0 == 0))) {
+            r.cols[0].kind = DIV_OSI_VAL_STR; r.cols[0].str = ctx->sarg0;
+            r.present_mask = 1u;
+            if (n->node_arity == 0u && ctx->iarg0 != 0) {
+                r.cols[1].kind = DIV_OSI_VAL_INT; r.cols[1].i32 = ctx->iarg0;
+                r.present_mask |= 2u;
+            }
+        } else if (n->node_arity == 1u || (n->node_arity == 0u && ctx->iarg0 != 0)) {
+            r.cols[0].kind = DIV_OSI_VAL_INT; r.cols[0].i32 = ctx->iarg0;
+            r.present_mask = 1u;
+        }
+    }
+    bool high_col_used = false;
+    if (n->arity_kind != 1u && n->node_arity >= 3u) {
+        if (!a) high_col_used = true;
+        else {
+            for (uint32_t j = 0u; j < a->const_count; ++j)
+                if (db->adapter_consts[a->const_offset + j].col >= 2u) { high_col_used = true; break; }
+            for (uint32_t j = 2u; !high_col_used && j < a->o2i_len; ++j)
+                if (db->adapter_o2i[a->o2i_offset + j] != 255u) high_col_used = true;
+        }
+    }
+    if (high_col_used) {
+        if (!a) {
+            if (n->node_arity <= DIV_OSI_BAG_MAX_COLS) {
+                out->has_schema = true;
+                out->schema_mask = rel_dense_mask(n->node_arity);
+                rel_bag_push_unk(out, &r);
+            } else {
+                out->partial = true;
+            }
+            return DIV_OSI_Q_UNKNOWN;
+        }
+        osi_row_t dst;
+        int m = rel_apply_adapter_row_unk(ctx, a, &r, &dst);
+        if (m < 0) return DIV_OSI_Q_UNKNOWN;
+        if (m == 0) return DIV_OSI_Q_FALSE;
+        out->has_schema = true; out->schema_mask = rel_adapter_out_mask(db, adapter_id);
+        rel_bag_push_unk(out, &dst);
+        return DIV_OSI_Q_UNKNOWN;
+    }
+    osi_row_t dst;
+    int m = rel_apply_adapter_row(ctx, a, &r, &dst);
+    if (m < 0) return DIV_OSI_Q_UNKNOWN;
+    if (m == 0) return DIV_OSI_Q_FALSE;
+    out->has_schema = true; out->schema_mask = a ? rel_adapter_out_mask(db, adapter_id) : dst.present_mask;
+    if (m == 2) rel_bag_push_unk(out, &dst);
+    else if (!rel_bag_push(ctx, out, &dst)) return DIV_OSI_Q_UNKNOWN;
+    return bag_status(out);
+}
+typedef struct { bool left_has, right_has; uint32_t left_mask, right_mask; } osi_join_meta_t;
+static div_osi_query_res_t rel_eval_node(const osi_rel_ctx_t *ctx, uint32_t id,
+                                         uint32_t depth, uint8_t mode, const osi_row_t *hint, osi_bag_t *out);
+
+static void rel_merge_missing_hint(osi_row_t *dst, const osi_row_t *primary, const osi_row_t *fallback)
+{
+    *dst = *primary;
+    if (!fallback) return;
+    for (uint32_t c = 0u; c < DIV_OSI_BAG_MAX_COLS; ++c) {
+        uint32_t bit = UINT32_C(1) << c;
+        if ((primary->present_mask & bit) || !(fallback->present_mask & bit)) continue;
+        const osi_val_t *v = &fallback->cols[c];
+        if (v->kind != DIV_OSI_VAL_FLOAT || isfinite(v->f32)) rel_row_bind_col(dst, c, *v);
+    }
+}
+
+static void rel_uncompact_hint_by_mask(osi_row_t *dst, const osi_row_t *src, uint32_t schema_mask)
+{
+    *dst = (osi_row_t){0};
+    uint32_t k = 0u;
+    for (uint32_t i = 0u; i < DIV_OSI_BAG_MAX_COLS; ++i) {
+        if (!(schema_mask & (UINT32_C(1) << i))) continue;
+        if (src->present_mask & (UINT32_C(1) << k)) {
+            const osi_val_t *v = &src->cols[k];
+            if (v->kind != DIV_OSI_VAL_FLOAT || isfinite(v->f32)) rel_row_bind_col(dst, i, *v);
+        }
+        ++k;
+    }
+}
+
+static div_osi_query_res_t rel_pull_hint_through_adapter(const osi_rel_ctx_t *ctx, uint32_t adapter_id,
+                                                        const osi_row_t *parent_hint, osi_row_t *child_hint)
+{
+    *child_hint = (osi_row_t){0};
+    if (!adapter_id) {
+        rel_merge_missing_hint(child_hint, child_hint, parent_hint);
+        return DIV_OSI_Q_TRUE;
+    }
+    const div_osiris_story_db_t *db = ctx->db;
+    if (!rel_adapter_valid(db, adapter_id)) return DIV_OSI_Q_UNKNOWN;
+    const div_osiris_adapter_t *a = &db->adapters[adapter_id - 1u];
+    for (uint32_t i = 0u; i < a->const_count; ++i) {
+        const div_osiris_adapter_const_t *c = &db->adapter_consts[a->const_offset + i];
+        if (c->col >= DIV_OSI_BAG_MAX_COLS) return DIV_OSI_Q_UNKNOWN;
+        osi_val_t v = val_from_story(db, c->val);
+        if ((child_hint->present_mask & (UINT32_C(1) << c->col)) &&
+            val_cmp(&child_hint->cols[c->col], &v, 4u) == DIV_OSI_Q_FALSE) return DIV_OSI_Q_FALSE;
+        if (v.kind != DIV_OSI_VAL_FLOAT || isfinite(v.f32)) rel_row_bind_col(child_hint, c->col, v);
+    }
+    uint32_t len = a->o2i_len < DIV_OSI_BAG_MAX_COLS ? a->o2i_len : DIV_OSI_BAG_MAX_COLS;
+    osi_row_t vars = {0};
+    for (uint32_t j = 0u; j < len; ++j) {
+        uint32_t k = db->adapter_o2i[a->o2i_offset + j];
+        if (k == 255u || k >= DIV_OSI_BAG_MAX_COLS) continue;
+        uint32_t bit = UINT32_C(1) << k;
+        if (parent_hint && (parent_hint->present_mask & bit)) {
+            const osi_val_t *v = &parent_hint->cols[k];
+            if ((child_hint->present_mask & (UINT32_C(1) << j)) &&
+                val_cmp(&child_hint->cols[j], v, 4u) == DIV_OSI_Q_FALSE) return DIV_OSI_Q_FALSE;
+            if (v->kind != DIV_OSI_VAL_FLOAT || isfinite(v->f32)) rel_row_bind_col(child_hint, j, *v);
+        }
+        if (!(child_hint->present_mask & (UINT32_C(1) << j))) continue;
+        const osi_val_t *v = &child_hint->cols[j];
+        if ((vars.present_mask & bit) && val_cmp(&vars.cols[k], v, 4u) == DIV_OSI_Q_FALSE)
+            return DIV_OSI_Q_FALSE;
+        rel_row_bind_col(&vars, k, *v);
+    }
+    for (uint32_t j = 0u; j < len; ++j) {
+        uint32_t k = db->adapter_o2i[a->o2i_offset + j];
+        if (k < DIV_OSI_BAG_MAX_COLS && (vars.present_mask & (UINT32_C(1) << k)))
+            rel_row_bind_col(child_hint, j, vars.cols[k]);
+    }
+    return DIV_OSI_Q_TRUE;
+}
+
+static uint32_t rel_node_static_mask(const div_osiris_story_db_t *db, uint32_t node_id,
+                                     uint32_t adapter_id, bool *out_ok)
+{
+    if (adapter_id) {
+        *out_ok = rel_adapter_valid(db, adapter_id);
+        return *out_ok ? rel_adapter_out_mask(db, adapter_id) : 0u;
+    }
+    if (node_id >= 1u && node_id <= db->parsed_rete_count) {
+        const div_osiris_rete_node_t *n = &db->rete_graph[node_id - 1u];
+        if (n->id == node_id && (n->node_type == 1u || n->node_type == 2u)) {
+            if (n->arity_kind == 1u) { *out_ok = true; return 0u; }
+            if (n->node_arity > 0u && n->node_arity <= DIV_OSI_BAG_MAX_COLS) {
+                *out_ok = true;
+                return rel_dense_mask(n->node_arity);
+            }
+            if (n->node_type == 1u && n->ref >= 1u && n->ref <= db->init_db_count && db->init_dbs &&
+                db->init_dbs[n->ref - 1u].id == n->ref && db->init_dbs[n->ref - 1u].arity <= DIV_OSI_BAG_MAX_COLS) {
+                *out_ok = true;
+                return rel_dense_mask(db->init_dbs[n->ref - 1u].arity);
+            }
+        }
+    }
+    *out_ok = false;
+    return 0u;
+}
+
+static div_osi_query_res_t rel_eval_adapted_node(const osi_rel_ctx_t *ctx, uint32_t id, uint32_t depth,
+                                                uint8_t mode, uint32_t adapter_id, const osi_row_t *hint,
+                                                osi_bag_t *raw, osi_bag_t *out)
+{
+    osi_row_t child_hint = {0};
+    if (hint) {
+        div_osi_query_res_t pull = rel_pull_hint_through_adapter(ctx, adapter_id, hint, &child_hint);
+        if (pull != DIV_OSI_Q_TRUE) return pull;
+    }
+    div_osi_query_res_t status = rel_eval_node(ctx, id, depth, mode,
+                                             child_hint.present_mask ? &child_hint : NULL, raw);
+    if ((ctx->overflow && *ctx->overflow) || status == DIV_OSI_Q_FALSE) return status;
+    if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(raw)) raw->partial = true;
+    return rel_apply_adapter(ctx, adapter_id, raw, out);
+}
+
+static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
+                                               const div_osiris_rete_node_t *n,
+                                               uint32_t depth,
+                                               uint8_t left_mode, uint8_t right_mode,
+                                               const osi_row_t *hint,
+                                               bool compact_output, osi_bag_t *out,
+                                               osi_join_meta_t *out_meta)
+{
+    const div_osiris_story_db_t *db = ctx->db;
+    osi_bag_t raw = {0}, left = {0}, right = {0}, right_base = {0};
+    div_osi_query_res_t status = DIV_OSI_Q_UNKNOWN;
+    osi_row_t uncomp_hint = {0};
+    if (hint && hint->present_mask) {
+        if (!n->left_adapter_id && (n->node_type == 5u || !n->right_adapter_id)) uncomp_hint = *hint;
+        else if (n->node_type == 5u) {
+            rel_uncompact_hint_by_mask(&uncomp_hint, hint, rel_adapter_out_mask(db, n->left_adapter_id));
+        } else {
+            bool l_ok, r_ok;
+            uint32_t lm = rel_node_static_mask(db, n->left_id, n->left_adapter_id, &l_ok);
+            uint32_t rm = rel_node_static_mask(db, n->right_id, n->right_adapter_id, &r_ok);
+            if (l_ok && r_ok) rel_uncompact_hint_by_mask(&uncomp_hint, hint, lm | rm);
+        }
+    }
+    const osi_row_t *join_hint = uncomp_hint.present_mask ? &uncomp_hint : NULL;
+    const osi_row_t *rhs_join_hint = (n->node_type == 4u) ? join_hint : NULL;
+    bool left_valid = n->left_id >= 1u && n->left_id <= db->parsed_rete_count &&
+        db->rete_graph[n->left_id - 1u].id == n->left_id;
+    bool left_is_db = left_valid && db->rete_graph[n->left_id - 1u].node_type == 1u;
+    bool left_is_ev = left_valid && db->rete_graph[n->left_id - 1u].node_type == 2u;
+    bool left_is_builtin = left_valid && db->rete_graph[n->left_id - 1u].node_type == 3u;
+    bool right_valid = (n->node_type == 4u || n->node_type == 5u) && n->right_id && n->right_id <= db->parsed_rete_count && db->rete_graph[n->right_id - 1u].id == n->right_id;
+    bool builtin = right_valid && db->rete_graph[n->right_id - 1u].node_type == 3u;
+    bool left_is_random = left_is_builtin && osi_ci_eq(db->rete_graph[n->left_id - 1u].name, "Random");
+    bool right_is_random = builtin && osi_ci_eq(db->rete_graph[n->right_id - 1u].name, "Random");
+    bool right_is_db = right_valid && db->rete_graph[n->right_id - 1u].node_type == 1u;
+    bool right_is_ev = right_valid && db->rete_graph[n->right_id - 1u].node_type == 2u;
+    bool deferred_left_random = false;
+    if (left_is_db) {
+        left.uncapped = true;
+        status = rel_eval_db_filtered(ctx, &db->rete_graph[n->left_id - 1u], n->left_adapter_id, join_hint, 0u, 0u, left_mode, &left);
+    } else if (left_is_ev) {
+        if (left_mode == REL_MODE_OLD) { status = DIV_OSI_Q_FALSE; goto done; }
+        status = rel_eval_event_filtered(ctx, &db->rete_graph[n->left_id - 1u], n->left_adapter_id, &left);
+    } else if (n->node_type == 4u && left_is_random && !right_is_random) {
+        if (left_mode == REL_MODE_DELTA) { status = DIV_OSI_Q_FALSE; goto done; }
+        deferred_left_random = true; left.partial = true; status = DIV_OSI_Q_UNKNOWN;
+    } else if (left_is_builtin) {
+        if (left_mode == REL_MODE_DELTA) { status = DIV_OSI_Q_FALSE; goto done; }
+        status = rel_eval_builtin(ctx, &db->rete_graph[n->left_id - 1u], join_hint, n->left_adapter_id, &left);
+    } else {
+        status = rel_eval_adapted_node(ctx, n->left_id, depth + 1u, left_mode, n->left_adapter_id, join_hint, &raw, &left);
+    }
+    if ((ctx->overflow && *ctx->overflow) || status == DIV_OSI_Q_FALSE) goto done;
+    if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&left)) {
+        left.partial = true;
+    }
+    bool left_has_mask = false;
+    uint32_t left_mask = rel_bag_schema_mask(db, n->left_adapter_id, &left, &left_has_mask);
+    if (right_is_ev) {
+        if (right_mode == REL_MODE_OLD) {
+            status = DIV_OSI_Q_FALSE;
+            if (n->node_type == 4u) goto done;
+        } else {
+            status = rel_eval_event_filtered(ctx, &db->rete_graph[n->right_id - 1u], n->right_adapter_id, &right);
+            if ((ctx->overflow && *ctx->overflow) || (status == DIV_OSI_Q_FALSE && n->node_type == 4u)) goto done;
+            if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&right)) right.partial = true;
+        }
+    } else if (!builtin && !right_is_db) {
+        status = rel_eval_adapted_node(ctx, n->right_id, depth + 1u, right_mode, n->right_adapter_id, rhs_join_hint, &raw, &right);
+        if ((ctx->overflow && *ctx->overflow) || (status == DIV_OSI_Q_FALSE && n->node_type == 4u)) goto done;
+        if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&right)) right.partial = true;
+    }
+    bool right_has_mask = false;
+    uint32_t right_mask = rel_bag_schema_mask(db, n->right_adapter_id, &right, &right_has_mask);
+    const osi_row_t empty_row = {0};
+    uint32_t r_id = n->right_id;
+    uint32_t r_ad = n->right_adapter_id;
+    uint8_t r_mode = right_mode;
+    bool r_is_db = right_is_db;
+    bool r_is_builtin = builtin;
+    bool r_is_ev = right_is_ev;
+    bool swapped = false;
+    bool left_can_hint = left_is_builtin || (!left_is_db && !left_is_ev);
+    if (n->node_type == 4u && !left_is_ev && bag_has_unk(&left)) {
+        if (right_is_db) {
+            right.uncapped = true;
+            osi_bag_clear(&right);
+            div_osi_query_res_t rstat = rel_eval_db_filtered(ctx, &db->rete_graph[n->right_id - 1u], n->right_adapter_id, join_hint, 0u, 0u, right_mode, &right);
+            if ((ctx->overflow && *ctx->overflow) || rstat == DIV_OSI_Q_FALSE) { status = rstat; goto done; }
+            if (rstat == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&right)) right.partial = true;
+            right_mask = rel_bag_schema_mask(db, n->right_adapter_id, &right, &right_has_mask);
+            if ((!right.partial || left_can_hint) && right.count > 0u && (left_can_hint || !bag_has_unk(&right) || left.count == 0u)) {
+                deferred_left_random = false;
+                osi_bag_t bag = left; left = right; right = bag;
+                bool has_mask = left_has_mask; left_has_mask = right_has_mask; right_has_mask = has_mask;
+                uint32_t mask = left_mask; left_mask = right_mask; right_mask = mask;
+                right.uncapped = false; r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
+                r_mode = left_mode;
+                r_is_ev = left_is_ev; swapped = true;
+            } else {
+                right.uncapped = false;
+                osi_bag_clear(&right);
+                right_mask = rel_bag_schema_mask(db, r_ad, &right, &right_has_mask);
+            }
+        } else if (builtin && (!right_is_random || (left_can_hint && left.count == 0u))) {
+            osi_bag_clear(&right);
+            div_osi_query_res_t rstat = right_mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE
+                : rel_eval_builtin(ctx, &db->rete_graph[n->right_id - 1u], join_hint, n->right_adapter_id, &right);
+            if ((ctx->overflow && *ctx->overflow) || rstat == DIV_OSI_Q_FALSE) { status = rstat; goto done; }
+            if (rstat == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&right)) right.partial = true;
+            right_mask = rel_bag_schema_mask(db, n->right_adapter_id, &right, &right_has_mask);
+            if ((!right.partial || left_can_hint) && right.count > 0u && (left_can_hint || !bag_has_unk(&right))) {
+                deferred_left_random = false;
+                osi_bag_t bag = left; left = right; right = bag;
+                bool has_mask = left_has_mask; left_has_mask = right_has_mask; right_has_mask = has_mask;
+                uint32_t mask = left_mask; left_mask = right_mask; right_mask = mask;
+                right.uncapped = false; r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
+                r_mode = left_mode;
+                r_is_ev = left_is_ev; swapped = true;
+            } else {
+                osi_bag_clear(&right);
+                right_mask = rel_bag_schema_mask(db, r_ad, &right, &right_has_mask);
+            }
+        } else if (!builtin && (left_can_hint ? (right.count > 0u || !right.partial) : (!right.partial && (right.count > 0u || left.count == 0u)))) {
+            deferred_left_random = false;
+            osi_bag_t bag = left; left = right; right = bag;
+            bool has_mask = left_has_mask; left_has_mask = right_has_mask; right_has_mask = has_mask;
+            uint32_t mask = left_mask; left_mask = right_mask; right_mask = mask;
+            right.uncapped = false; r_is_db = left_is_db; r_is_builtin = left_is_builtin; r_id = n->left_id; r_ad = n->left_adapter_id;
+            r_mode = left_mode;
+            r_is_ev = left_is_ev; swapped = true;
+        }
+    }
+
+    bool right_needs_hint = !r_is_db && !r_is_builtin && !r_is_ev && bag_has_unk(&right);
+    if (right_needs_hint) {
+        right_base = right;
+        right = (osi_bag_t){0};
+    }
+
+    if (deferred_left_random) {
+        osi_bag_clear(&left);
+        status = rel_eval_builtin(ctx, &db->rete_graph[n->left_id - 1u], join_hint, n->left_adapter_id, &left);
+        if ((ctx->overflow && *ctx->overflow) || status == DIV_OSI_Q_FALSE) goto done;
+        if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&left)) left.partial = true;
+        left_mask = rel_bag_schema_mask(db, n->left_adapter_id, &left, &left_has_mask);
+    }
+
+    for (uint32_t i = 0u; i < left.count; ++i) {
+        if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
+        if (r_is_builtin || r_is_db || right_needs_hint) {
+            osi_row_t row_hint;
+            rel_merge_missing_hint(&row_hint, &left.rows[i], rhs_join_hint);
+            osi_bag_clear(&right);
+            if (right_needs_hint) {
+                status = rel_eval_adapted_node(ctx, r_id, depth + 1u, r_mode, r_ad, &row_hint, &raw, &right);
+            } else {
+                status = r_is_builtin
+                    ? (r_mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE : rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], &row_hint, r_ad, &right))
+                    : rel_eval_db_filtered(ctx, &db->rete_graph[r_id - 1u], r_ad, &row_hint, n->node_type == 5u ? 1u : 0u, 0u, r_mode, &right);
+            }
+            bool r_hm = false; uint32_t r_sm = rel_bag_schema_mask(db, r_ad, &right, &r_hm);
+            if (r_hm) { right_has_mask = true; right_mask |= r_sm; }
+            if (ctx->overflow && *ctx->overflow) goto done;
+            if (status == DIV_OSI_Q_UNKNOWN) {
+                if (!bag_has_unk(&right)) {
+                    if (n->node_type == 4u) rel_emit_and_unk(out, &left.rows[i], &empty_row, true, (left_has_mask ? left_mask : 0u) | left.rows[i].present_mask, right_has_mask, right_mask);
+                    else { osi_row_t u = left.rows[i]; rel_compact_row_by_mask(&u, (left_has_mask ? left_mask : 0u) | u.present_mask); rel_bag_push_unk(out, &u); }
+                    continue;
+                }
+            }
+        }
+        bool matched = false;
+        bool unk_match = (n->node_type == 5u && right.partial);
+        for (uint32_t j = 0u; j < right.count; ++j) {
+            if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
+            div_osi_query_res_t mr = rel_rows_match_q(&left.rows[i], &right.rows[j]);
+            if (mr == DIV_OSI_Q_FALSE) continue;
+            if (mr == DIV_OSI_Q_UNKNOWN) {
+                if (n->node_type == 4u) rel_emit_and_unk(out, &left.rows[i], &right.rows[j], true, (left_has_mask ? left_mask : 0u) | left.rows[i].present_mask, right_has_mask, right_mask);
+                else unk_match = true;
+                continue;
+            }
+            matched = true;
+            if (n->node_type == 5u) break;
+            if (!rel_join_row(ctx, out, &left.rows[i], &right.rows[j])) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+        }
+        if (n->node_type == 4u) {
+            for (uint32_t j = 0u; j < right.unk_count; ++j) {
+                if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                if (rel_rows_match_q(&left.rows[i], &right.unk_rows[j]) != DIV_OSI_Q_FALSE)
+                    rel_emit_and_unk(out, &left.rows[i], &right.unk_rows[j], true, (left_has_mask ? left_mask : 0u) | left.rows[i].present_mask, right_has_mask, right_mask);
+            }
+            if (right.partial) rel_emit_and_unk(out, &left.rows[i], &empty_row, true, (left_has_mask ? left_mask : 0u) | left.rows[i].present_mask, right_has_mask, right_mask);
+        } else if (!matched) {
+            for (uint32_t j = 0u; !unk_match && j < right.unk_count; ++j) {
+                if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                if (rel_rows_match_q(&left.rows[i], &right.unk_rows[j]) != DIV_OSI_Q_FALSE) unk_match = true;
+            }
+            osi_row_t dst = left.rows[i]; rel_compact_row_by_mask(&dst, (left_has_mask ? left_mask : 0u) | dst.present_mask);
+            if (unk_match) rel_bag_push_unk(out, &dst);
+            else if (!rel_bag_push(ctx, out, &dst)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+        }
+    }
+    if (left.partial) {
+        const osi_bag_t *rp = right_needs_hint ? &right_base : &right;
+        if (n->node_type == 5u) {
+            bool nullary_match = false;
+            if (r_is_builtin || r_is_db) {
+                osi_bag_clear(&right);
+                status = r_is_builtin
+                    ? (r_mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE : rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], NULL, r_ad, &right))
+                    : rel_eval_db_filtered(ctx, &db->rete_graph[r_id - 1u], r_ad, NULL, 2u, left_has_mask ? left_mask : UINT32_MAX, r_mode, &right);
+                if (ctx->overflow && *ctx->overflow) goto done;
+            }
+            uint32_t unk_left_cols = left_has_mask ? left_mask : UINT32_MAX;
+            for (uint32_t j = 0u; j < rp->count; ++j) {
+                if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                if ((rp->rows[j].present_mask & unk_left_cols) == 0u) { nullary_match = true; break; }
+            }
+            if (!nullary_match) out->partial = true;
+        } else {
+            if (r_is_builtin || r_is_db) {
+                osi_bag_clear(&right);
+                uint8_t mode = left_has_mask ? 0u : 1u;
+                bool uov = false; osi_rel_ctx_t uctx = *ctx; uctx.overflow = &uov;
+                status = r_is_builtin
+                    ? (r_mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE : rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], join_hint, r_ad, &right))
+                    : rel_eval_db_filtered(&uctx, &db->rete_graph[r_id - 1u], r_ad, join_hint, mode, 0u, r_mode, &right);
+                if (ctx->overflow && *ctx->overflow) goto done;
+                if (uov && (right.count < DIV_OSI_BAG_MAX_ROWS || (ctx->eval_ops && *ctx->eval_ops > DIV_OSI_REL_MAX_OPS))) {
+                    if (ctx->overflow) *ctx->overflow = true;
+                    status = DIV_OSI_Q_UNKNOWN; goto done;
+                }
+                if (uov) out->partial = true;
+                else if (status != DIV_OSI_Q_FALSE) {
+                    bool r_hm = false; uint32_t r_sm = rel_bag_schema_mask(db, r_ad, &right, &r_hm);
+                    if (r_hm) { right_has_mask = true; right_mask |= r_sm; }
+                    if (!left_has_mask || (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&right))) out->partial = true;
+                    else {
+                        for (uint32_t j = 0u; j < right.count; ++j) {
+                            if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                            rel_emit_and_unk(out, &empty_row, &right.rows[j], left_has_mask, left_mask, right_has_mask, right_mask);
+                        }
+                        for (uint32_t j = 0u; j < right.unk_count; ++j) {
+                            if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                            rel_emit_and_unk(out, &empty_row, &right.unk_rows[j], left_has_mask, left_mask, right_has_mask, right_mask);
+                        }
+                        if (right.partial) out->partial = true;
+                    }
+                }
+            } else {
+                if (rp->partial) out->partial = true;
+                else {
+                    for (uint32_t j = 0u; j < rp->count; ++j) {
+                        if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                        rel_emit_and_unk(out, &empty_row, &rp->rows[j], left_has_mask, left_mask, right_has_mask, right_mask);
+                    }
+                    for (uint32_t j = 0u; j < rp->unk_count; ++j) {
+                        if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                        rel_emit_and_unk(out, &empty_row, &rp->unk_rows[j], left_has_mask, left_mask, right_has_mask, right_mask);
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < left.unk_count; ++i) {
+        if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+        const osi_row_t *u = &left.unk_rows[i];
+        osi_row_t row_hint;
+        rel_merge_missing_hint(&row_hint, u, rhs_join_hint);
+        if (n->node_type == 5u) {
+            if (r_is_builtin || r_is_db || right_needs_hint) {
+                osi_bag_clear(&right);
+                if (right_needs_hint) {
+                    status = rel_eval_adapted_node(ctx, r_id, depth + 1u, r_mode, r_ad, &row_hint, &raw, &right);
+                } else {
+                    status = r_is_builtin
+                        ? (r_mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE : rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], &row_hint, r_ad, &right))
+                        : rel_eval_db_filtered(ctx, &db->rete_graph[r_id - 1u], r_ad, &row_hint, 2u, left_has_mask ? left_mask : UINT32_MAX, r_mode, &right);
+                }
+                bool r_hm = false; uint32_t r_sm = rel_bag_schema_mask(db, r_ad, &right, &r_hm);
+                if (r_hm) { right_has_mask = true; right_mask |= r_sm; }
+                if (ctx->overflow && *ctx->overflow) goto done;
+            }
+            bool def_match = false;
+            uint32_t unk_left_cols = left_has_mask ? (left_mask & ~u->present_mask) : ~u->present_mask;
+            for (uint32_t j = 0u; j < right.count; ++j) {
+                if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                if (rel_rows_match_q(u, &right.rows[j]) == DIV_OSI_Q_TRUE && (right.rows[j].present_mask & unk_left_cols) == 0u) {
+                    def_match = true; break;
+                }
+            }
+            if (def_match) continue;
+            if (left_has_mask) { osi_row_t row = *u; rel_compact_row_by_mask(&row, left_mask); rel_bag_push_unk(out, &row); }
+            else if (n->left_adapter_id == 0u) rel_bag_push_unk(out, u);
+            else out->partial = true;
+            continue;
+        }
+        if (r_is_builtin || r_is_db || right_needs_hint) {
+            osi_bag_clear(&right);
+            bool uov = false; osi_rel_ctx_t uctx = *ctx; uctx.overflow = &uov;
+            if (right_needs_hint) {
+                status = rel_eval_adapted_node(&uctx, r_id, depth + 1u, r_mode, r_ad, &row_hint, &raw, &right);
+            } else {
+                status = r_is_builtin
+                    ? (r_mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE : rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], &row_hint, r_ad, &right))
+                    : rel_eval_db_filtered(&uctx, &db->rete_graph[r_id - 1u], r_ad, &row_hint, 0u, 0u, r_mode, &right);
+            }
+            bool r_hm = false; uint32_t r_sm = rel_bag_schema_mask(db, r_ad, &right, &r_hm);
+            if (r_hm) { right_has_mask = true; right_mask |= r_sm; }
+            if (ctx->overflow && *ctx->overflow) goto done;
+            if (uov && (right.count < DIV_OSI_BAG_MAX_ROWS || (ctx->eval_ops && *ctx->eval_ops > DIV_OSI_REL_MAX_OPS))) {
+                if (ctx->overflow) *ctx->overflow = true;
+                status = DIV_OSI_Q_UNKNOWN; goto done;
+            }
+            if (uov) {
+                rel_emit_and_unk(out, u, &empty_row, left_has_mask, left_mask, right_has_mask, right_mask);
+                continue;
+            }
+            if (status == DIV_OSI_Q_FALSE) continue;
+            if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&right)) {
+                rel_emit_and_unk(out, u, &empty_row, left_has_mask, left_mask, right_has_mask, right_mask);
+                continue;
+            }
+        }
+        for (uint32_t j = 0u; j < right.count; ++j) {
+            if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+            if (rel_rows_match_q(u, &right.rows[j]) != DIV_OSI_Q_FALSE) rel_emit_and_unk(out, u, &right.rows[j], left_has_mask, left_mask, right_has_mask, right_mask);
+        }
+        for (uint32_t j = 0u; j < right.unk_count; ++j) {
+            if (!rel_charge_op(ctx)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+            if (rel_rows_match_q(u, &right.unk_rows[j]) != DIV_OSI_Q_FALSE) rel_emit_and_unk(out, u, &right.unk_rows[j], left_has_mask, left_mask, right_has_mask, right_mask);
+        }
+        if (right.partial) rel_emit_and_unk(out, u, &empty_row, left_has_mask, left_mask, right_has_mask, right_mask);
+    }
+    if (out_meta) *out_meta = swapped
+        ? (osi_join_meta_t){ right_has_mask, left_has_mask, right_mask, left_mask }
+        : (osi_join_meta_t){ left_has_mask, right_has_mask, left_mask, right_mask };
+    if (n->node_type == 5u && left_has_mask) { out->has_schema = true; out->schema_mask = rel_compact_mask(left_mask); }
+    else if (n->node_type == 4u && compact_output) {
+        uint32_t final_mask = (left_has_mask ? left_mask : 0u) | (right_has_mask ? right_mask : 0u);
+        for (uint32_t k = 0u; k < out->count; ++k) final_mask |= out->rows[k].present_mask;
+        for (uint32_t k = 0u; k < out->unk_count; ++k) final_mask |= out->unk_rows[k].present_mask;
+        for (uint32_t k = 0u; k < out->count; ++k) rel_compact_row_by_mask(&out->rows[k], final_mask);
+        if (left_has_mask && right_has_mask) {
+            for (uint32_t k = 0u; k < out->unk_count; ++k) rel_compact_row_by_mask(&out->unk_rows[k], final_mask);
+            out->has_schema = true; out->schema_mask = rel_compact_mask(final_mask);
+        } else {
+            if (out->unk_count > 0u && !((right_has_mask && right_mask == 0u) || (left_has_mask && left_mask == 0u))) {
+                out->partial = true; out->unk_count = 0u;
+            }
+            if (out->count > 0u) { out->has_schema = true; out->schema_mask = rel_compact_mask(final_mask); }
+        }
+    }
+    status = bag_status(out); goto done;
+done:
+    osi_bag_free(&raw); osi_bag_free(&left); osi_bag_free(&right); osi_bag_free(&right_base);
+    return status;
+}
+
+static div_osi_query_res_t rel_eval_node_uncached(const osi_rel_ctx_t *ctx, uint32_t id,
+                                                   uint32_t depth, uint8_t mode, const osi_row_t *hint, osi_bag_t *out)
+{
+    const div_osiris_story_db_t *db = ctx->db;
+    osi_bag_clear(out);
+    if (depth > DIV_OSI_REL_MAX_DEPTH) { if (ctx->overflow) *ctx->overflow = true; return DIV_OSI_Q_UNKNOWN; }
+    if (!id || id > db->parsed_rete_count) return DIV_OSI_Q_UNKNOWN;
+    const div_osiris_rete_node_t *n = &db->rete_graph[id - 1u];
+    if (n->id != id) return DIV_OSI_Q_UNKNOWN;
+    if (n->node_type == 2u) return mode == REL_MODE_OLD ? DIV_OSI_Q_FALSE : rel_eval_event_filtered(ctx, n, 0u, out);
+    if (n->node_type == 1u) return rel_eval_db_filtered(ctx, n, 0u, hint, 0u, 0u, mode, out);
+    if (n->node_type == 3u) return mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE : rel_eval_builtin(ctx, n, hint, 0u, out);
+    if (n->node_type < 4u || n->node_type > 7u) return DIV_OSI_Q_UNKNOWN;
+    if (n->node_type == 5u) return rel_eval_join_pair(ctx, n, depth, mode, REL_MODE_NEW, hint, true, out, NULL);
+    bool left_valid = n->left_id >= 1u && n->left_id <= db->parsed_rete_count &&
+        db->rete_graph[n->left_id - 1u].id == n->left_id;
+    if (n->node_type == 4u) {
+        if (mode != REL_MODE_DELTA) return rel_eval_join_pair(ctx, n, depth, mode, mode, hint, true, out, NULL);
+        bool right_valid = n->right_id >= 1u && n->right_id <= db->parsed_rete_count &&
+            db->rete_graph[n->right_id - 1u].id == n->right_id;
+        bool left_trig = left_valid && (!ctx->seen || ctx->seen[n->left_id - 1u] != 0u);
+        bool right_trig = right_valid && (!ctx->seen || ctx->seen[n->right_id - 1u] != 0u);
+        if (!left_trig && !right_trig) return DIV_OSI_Q_FALSE;
+        if (!right_trig) return rel_eval_join_pair(ctx, n, depth, REL_MODE_DELTA, REL_MODE_NEW, hint, true, out, NULL);
+        if (!left_trig) return rel_eval_join_pair(ctx, n, depth, REL_MODE_NEW, REL_MODE_DELTA, hint, true, out, NULL);
+
+        osi_bag_t b1 = {0}, b2 = {0};
+        osi_join_meta_t m1 = {0}, m2 = {0};
+        div_osi_query_res_t status = DIV_OSI_Q_UNKNOWN;
+        div_osi_query_res_t s1 = rel_eval_join_pair(ctx, n, depth, REL_MODE_DELTA, REL_MODE_NEW, hint, false, &b1, &m1);
+        if (ctx->overflow && *ctx->overflow) goto join_done;
+        div_osi_query_res_t s2 = rel_eval_join_pair(ctx, n, depth, REL_MODE_OLD, REL_MODE_DELTA, hint, false, &b2, &m2);
+        if (ctx->overflow && *ctx->overflow) goto join_done;
+        if (s1 == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&b1)) b1.partial = true;
+        if (s2 == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&b2)) b2.partial = true;
+
+        for (uint32_t i = 0u; i < b1.count; ++i)
+            if (!rel_bag_push(ctx, out, &b1.rows[i])) goto join_done;
+        for (uint32_t i = 0u; i < b2.count; ++i)
+            if (!rel_bag_push(ctx, out, &b2.rows[i])) goto join_done;
+        for (uint32_t i = 0u; i < b1.unk_count; ++i) rel_bag_push_unk(out, &b1.unk_rows[i]);
+        for (uint32_t i = 0u; i < b2.unk_count; ++i) rel_bag_push_unk(out, &b2.unk_rows[i]);
+        if (b1.partial || b2.partial) out->partial = true;
+
+        bool b1_empty = b1.count == 0u && !bag_has_unk(&b1);
+        bool b2_empty = b2.count == 0u && !bag_has_unk(&b2);
+        bool l_ok = (m1.left_has || m2.left_has) && (b1_empty || m1.left_has) && (b2_empty || m2.left_has);
+        bool r_ok = (m1.right_has || m2.right_has) && (b1_empty || m1.right_has) && (b2_empty || m2.right_has);
+        uint32_t lm = (!b1_empty && m1.left_has ? m1.left_mask : 0u) | (!b2_empty && m2.left_has ? m2.left_mask : 0u);
+        uint32_t rm = (!b1_empty && m1.right_has ? m1.right_mask : 0u) | (!b2_empty && m2.right_has ? m2.right_mask : 0u);
+        uint32_t final_mask = (l_ok ? lm : 0u) | (r_ok ? rm : 0u);
+        for (uint32_t k = 0u; k < out->count; ++k) final_mask |= out->rows[k].present_mask;
+        for (uint32_t k = 0u; k < out->unk_count; ++k) final_mask |= out->unk_rows[k].present_mask;
+        for (uint32_t k = 0u; k < out->count; ++k) rel_compact_row_by_mask(&out->rows[k], final_mask);
+        if (l_ok && r_ok) {
+            for (uint32_t k = 0u; k < out->unk_count; ++k) rel_compact_row_by_mask(&out->unk_rows[k], final_mask);
+            out->has_schema = true; out->schema_mask = rel_compact_mask(final_mask);
+        } else {
+            if (out->unk_count > 0u && !((r_ok && rm == 0u) || (l_ok && lm == 0u))) {
+                out->partial = true; out->unk_count = 0u;
+            }
+            if (out->count > 0u) { out->has_schema = true; out->schema_mask = rel_compact_mask(final_mask); }
+        }
+        status = bag_status(out);
+join_done:
+        osi_bag_free(&b1); osi_bag_free(&b2); return status;
+    }
+
+    osi_bag_t raw = {0}, left = {0};
+    div_osi_query_res_t status = DIV_OSI_Q_UNKNOWN;
+    if (n->node_type == 6u && !n->has_relop) goto done;
+    bool left_is_db = left_valid && db->rete_graph[n->left_id - 1u].node_type == 1u;
+    bool left_is_ev = left_valid && db->rete_graph[n->left_id - 1u].node_type == 2u;
+    bool left_is_builtin = left_valid && db->rete_graph[n->left_id - 1u].node_type == 3u;
+    osi_row_t uncomp_hint = {0}; bool has_uncomp = false;
+    if (n->node_type == 6u && hint && hint->present_mask) {
+        if (n->left_adapter_id == 0u) { uncomp_hint = *hint; has_uncomp = true; }
+        else if (rel_adapter_valid(db, n->left_adapter_id)) {
+            rel_uncompact_hint_by_mask(&uncomp_hint, hint, rel_adapter_out_mask(db, n->left_adapter_id));
+            has_uncomp = uncomp_hint.present_mask != 0u;
+        }
+    }
+    if (left_is_db) {
+        if (n->node_type == 6u) left.uncapped = true;
+        status = rel_eval_db_filtered(ctx, &db->rete_graph[n->left_id - 1u], n->left_adapter_id, has_uncomp ? &uncomp_hint : NULL, 0u, 0u, mode, &left);
+    } else if (left_is_ev) {
+        status = mode == REL_MODE_OLD ? DIV_OSI_Q_FALSE
+            : rel_eval_event_filtered(ctx, &db->rete_graph[n->left_id - 1u], n->left_adapter_id, &left);
+    } else if (left_is_builtin) {
+        status = mode == REL_MODE_DELTA ? DIV_OSI_Q_FALSE
+            : rel_eval_builtin(ctx, &db->rete_graph[n->left_id - 1u], has_uncomp ? &uncomp_hint : NULL, n->left_adapter_id, &left);
+    } else {
+        status = rel_eval_adapted_node(ctx, n->left_id, depth + 1u, mode, n->left_adapter_id,
+                                       has_uncomp ? &uncomp_hint : NULL, &raw, &left);
+    }
+    if ((ctx->overflow && *ctx->overflow) || status == DIV_OSI_Q_FALSE) goto done;
+    if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&left)) {
+        if (n->node_type == 7u) goto done;
+        left.partial = true;
+    }
+    if (n->node_type == 7u) {
+        osi_bag_free(out); *out = left; left = (osi_bag_t){0}; status = bag_status(out); goto done;
+    }
+    bool left_has_mask = false;
+    uint32_t left_mask = rel_bag_schema_mask(db, n->left_adapter_id, &left, &left_has_mask);
+    if (n->node_type == 6u) {
+        for (uint32_t i = 0u; i < left.count + left.unk_count; ++i) {
+            if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
+            bool unknown_row = i >= left.count;
+            const osi_row_t *r = unknown_row ? &left.unk_rows[i - left.count] : &left.rows[i];
+            osi_val_t lv = val_from_story(db, n->relop_lval), rv = val_from_story(db, n->relop_rval);
+            bool missing = false;
+            if (n->relop_lcol != 255u) {
+                if (n->relop_lcol >= DIV_OSI_BAG_MAX_COLS || !(r->present_mask & (UINT32_C(1) << n->relop_lcol))) missing = true;
+                else lv = r->cols[n->relop_lcol];
+            }
+            if (n->relop_rcol != 255u) {
+                if (n->relop_rcol >= DIV_OSI_BAG_MAX_COLS || !(r->present_mask & (UINT32_C(1) << n->relop_rcol))) missing = true;
+                else rv = r->cols[n->relop_rcol];
+            }
+            div_osi_query_res_t cmp = missing ? DIV_OSI_Q_UNKNOWN : val_cmp(&lv, &rv, n->relop_op);
+            if (cmp == DIV_OSI_Q_FALSE) continue;
+            osi_row_t row = *r;
+            if (unknown_row) {
+                if (left_has_mask) { rel_compact_row_by_mask(&row, left_mask); rel_bag_push_unk(out, &row); }
+                else if (n->left_adapter_id == 0u) rel_bag_push_unk(out, &row);
+                else out->partial = true;
+            } else {
+                rel_compact_row_by_mask(&row, (left_has_mask ? left_mask : 0u) | row.present_mask);
+                if (cmp == DIV_OSI_Q_UNKNOWN) rel_bag_push_unk(out, &row);
+                else if (!rel_bag_push(ctx, out, &row)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+            }
+        }
+        if (left.partial) {
+            bool const_false = false;
+            if (n->relop_lcol == 255u && n->relop_rcol == 255u) {
+                osi_val_t lv = val_from_story(db, n->relop_lval), rv = val_from_story(db, n->relop_rval);
+                const_false = (val_cmp(&lv, &rv, n->relop_op) == DIV_OSI_Q_FALSE);
+            }
+            if (!const_false) out->partial = true;
+        }
+        if (left_has_mask) { out->has_schema = true; out->schema_mask = rel_compact_mask(left_mask); }
+        status = bag_status(out); goto done;
+    }
+done:
+    osi_bag_free(&raw); osi_bag_free(&left); return status;
+}
+
+static div_osi_query_res_t rel_eval_node(const osi_rel_ctx_t *ctx, uint32_t id,
+                                         uint32_t depth, uint8_t mode, const osi_row_t *hint, osi_bag_t *out)
+{
+    const div_osiris_story_db_t *db = ctx->db;
+    osi_bag_clear(out);
+    if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) {
+        if (ctx->overflow) *ctx->overflow = true;
+        return DIV_OSI_Q_UNKNOWN;
+    }
+    if (depth > DIV_OSI_REL_MAX_DEPTH) {
+        if (ctx->overflow) *ctx->overflow = true;
+        return DIV_OSI_Q_UNKNOWN;
+    }
+    if (ctx->max_depth_seen && depth > *ctx->max_depth_seen) *ctx->max_depth_seen = depth;
+    if (!id || id > db->parsed_rete_count) return DIV_OSI_Q_UNKNOWN;
+    const div_osiris_rete_node_t *n = &db->rete_graph[id - 1u];
+    if (n->id != id) return DIV_OSI_Q_UNKNOWN;
+    if (hint) {
+        if (ctx->memo && n->node_type != 7u && mode < ctx->memo_stride &&
+            ctx->memo[(id - 1u) * ctx->memo_stride + mode].state == 1u) return DIV_OSI_Q_UNKNOWN;
+        if (ctx->hint_stack && ctx->hint_depth) {
+            if (*ctx->hint_depth >= DIV_OSI_REL_MAX_DEPTH + 2u) return DIV_OSI_Q_UNKNOWN;
+            for (uint32_t i = 0u; i < *ctx->hint_depth; ++i)
+                if (ctx->hint_stack[i] == id) return DIV_OSI_Q_UNKNOWN;
+            ctx->hint_stack[(*ctx->hint_depth)++] = id;
+        }
+        osi_rel_ctx_t sub_ctx = *ctx;
+        div_osi_query_res_t status = rel_eval_node_uncached(&sub_ctx, id, depth, mode, hint, out);
+        if (ctx->hint_stack && ctx->hint_depth) --(*ctx->hint_depth);
+        return status;
+    }
+    bool use_memo = ctx->memo != NULL && n->node_type != 7u && mode < ctx->memo_stride;
+    rel_memo_t *m = use_memo ? &ctx->memo[(id - 1u) * ctx->memo_stride + mode] : NULL;
+    if (m) {
+        if (m->state == 1u) return DIV_OSI_Q_UNKNOWN;
+        if (m->state == 2u) {
+            if (m->max_sub_depth > DIV_OSI_REL_MAX_DEPTH - depth) {
+                if (ctx->overflow) *ctx->overflow = true;
+                return DIV_OSI_Q_UNKNOWN;
+            }
+            if (ctx->max_depth_seen && depth + m->max_sub_depth > *ctx->max_depth_seen)
+                *ctx->max_depth_seen = depth + m->max_sub_depth;
+            for (uint32_t i = 0u; i < m->bag.count; ++i)
+                if (!rel_bag_push(ctx, out, &m->bag.rows[i])) return DIV_OSI_Q_UNKNOWN;
+            for (uint32_t i = 0u; i < m->bag.unk_count; ++i) rel_bag_push_unk(out, &m->bag.unk_rows[i]);
+            out->has_schema = m->bag.has_schema; out->schema_mask = m->bag.schema_mask;
+            if (m->bag.partial) out->partial = true;
+            return (div_osi_query_res_t)m->status;
+        }
+        m->state = 1u;
+    }
+    uint32_t sub_max = depth;
+    osi_rel_ctx_t sub_ctx = *ctx;
+    sub_ctx.max_depth_seen = &sub_max;
+    div_osi_query_res_t status = rel_eval_node_uncached(&sub_ctx, id, depth, mode, NULL, out);
+    if (ctx->max_depth_seen && sub_max > *ctx->max_depth_seen) *ctx->max_depth_seen = sub_max;
+    if (m) {
+        if (ctx->overflow && *ctx->overflow) {
+            m->state = 0u;
+            osi_bag_free(&m->bag);
+        } else {
+            osi_bag_clear(&m->bag);
+            m->max_sub_depth = sub_max >= depth ? sub_max - depth : 0u;
+
+            bool copy_ok = true;
+            for (uint32_t i = 0u; i < out->count; ++i)
+                if (!rel_bag_push(ctx, &m->bag, &out->rows[i])) { copy_ok = false; break; }
+            for (uint32_t i = 0u; i < out->unk_count; ++i) rel_bag_push_unk(&m->bag, &out->unk_rows[i]);
+            m->bag.has_schema = out->has_schema; m->bag.schema_mask = out->schema_mask;
+            if (out->partial) m->bag.partial = true;
+            if (!copy_ok) {
+                m->state = 0u;
+                osi_bag_free(&m->bag);
+                return DIV_OSI_Q_UNKNOWN;
+            }
+            m->status = (uint8_t)status;
+            m->state = 2u;
+        }
+    }
+    return status;
+}
+
+static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint32_t *steps)
+{
+    const div_osiris_story_db_t *db = ctx->db;
+    bool use_delta = (ctx->sc->ev_fk_mask != 0u);
+    uint32_t memo_stride = use_delta ? 3u : 1u;
+    uint8_t *seen = calloc(db->parsed_rete_count, 1u);
+    osi_bag_t bag = {0};
+    if (!seen) return DIV_OSI_RT_FIRE_OOM;
+    rel_memo_t *memo = calloc((size_t)db->parsed_rete_count * memo_stride, sizeof(*memo));
+    if (!memo) { free(seen); return DIV_OSI_RT_FIRE_OOM; }
+    uint32_t eval_ops = 0u, max_depth = 0u;
+    uint32_t hint_stack[DIV_OSI_REL_MAX_DEPTH + 2u]; uint32_t hint_depth = 0u;
+    osi_rel_ctx_t rctx = *ctx;
+    rctx.seen = seen; rctx.memo = memo; rctx.memo_stride = memo_stride;
+    rctx.eval_ops = &eval_ops; rctx.max_depth_seen = &max_depth;
+    rctx.hint_stack = hint_stack; rctx.hint_depth = &hint_depth;
+    uint32_t head = 0u, tail = 0u, fired = 0u;
+    memset(ctx->rt->active_node_marks, 0, sizeof(ctx->rt->active_node_marks));
+    for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
+        const div_osiris_rete_node_t *n = &db->rete_graph[i];
+        if (node_is_event_src(n, ctx->event_name, ctx->sc->ev_fk_mask, ctx->sc->ev_empty_args, ctx->sc->ev_node_arity_mask)) {
+            if (tail >= DIV_OSI_RT_MAX_STEPS) { fired = DIV_OSI_RT_FIRE_OOM; goto done; }
+            seen[i] = 1u; sc->active_list[tail++] = i;
+        }
+    }
+    while (head < tail) {
+        if (*steps >= DIV_OSI_RT_MAX_STEPS) { fired = DIV_OSI_RT_FIRE_OOM; goto done; }
+        uint32_t id = db->rete_graph[sc->active_list[head++]].id; ++*steps;
+        for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
+            const div_osiris_rete_node_t *n = &db->rete_graph[i];
+            if (seen[i]) continue;
+            bool reach = positive_parent(n, id) || (n->node_type != 5u && n->left_id == id);
+            if (reach) {
+                if (tail >= DIV_OSI_RT_MAX_STEPS) { fired = DIV_OSI_RT_FIRE_OOM; goto done; }
+                seen[i] = 1u; sc->active_list[tail++] = i;
+            }
+        }
+    }
+    uint32_t last = 0u;
+    for (;;) {
+        const div_osiris_rete_node_t *n = NULL;
+        for (uint32_t i = 0u; i < db->parsed_rete_count; ++i)
+            if (seen[i] && db->rete_graph[i].node_type == 7u && db->rete_graph[i].id > last &&
+                (!n || db->rete_graph[i].id < n->id)) n = &db->rete_graph[i];
+        if (!n) break;
+        last = n->id;
+        if (ctx->overflow) *ctx->overflow = false;
+        max_depth = 0u;
+        div_osi_query_res_t ev = rel_eval_node(&rctx, n->id, 0u, use_delta ? REL_MODE_DELTA : REL_MODE_NEW, NULL, &bag);
+        if (ev == DIV_OSI_Q_UNKNOWN && ctx->overflow && *ctx->overflow) { fired = DIV_OSI_RT_FIRE_OOM; goto done; }
+        if (ev != DIV_OSI_Q_TRUE || !bag.count) continue;
+        bit_set(ctx->rt->active_node_marks, n->id);
+        for (uint32_t r = 0u; r < bag.count; ++r) {
+            if (db->rete_actions && n->action_count && n->action_offset <= db->rete_action_count &&
+                n->action_count <= db->rete_action_count - n->action_offset) {
+                for (uint32_t a = 0u; a < n->action_count; ++a) {
+                    const div_osiris_rete_action_t *src = &db->rete_actions[n->action_offset + a];
+                    div_osi_rt_action_t act = {0};
+                    osi_copy(act.action_name, sizeof(act.action_name), story_action_str(db, src->name_off));
+                    if (!act.action_name[0]) continue;
+                    osi_copy(act.arg0, sizeof(act.arg0), story_action_str(db, src->arg0_off));
+                    osi_copy(act.arg1, sizeof(act.arg1), story_action_str(db, src->arg1_off));
+                    act.iarg = src->iarg; act.has_iarg = src->has_iarg; act.rule_node_id = n->id;
+                    if (db->rete_action_args && src->arg_count > 0u && src->arg_offset <= db->rete_action_arg_count &&
+                        src->arg_count <= db->rete_action_arg_count - src->arg_offset) {
+                        act.arg0[0] = '\0'; act.arg1[0] = '\0'; act.iarg = 0; act.has_iarg = 0u;
+                        act.iarg1 = 0; act.has_iarg1 = 0u;
+                        bool action_ok = true; uint32_t string_slot = 0u;
+                        for (uint32_t j = 0u; j < src->arg_count; ++j) {
+                            const div_osiris_rete_action_arg_t *arg = &db->rete_action_args[src->arg_offset + j];
+                            osi_val_t v = val_from_story(db, arg->val);
+                            if (arg->is_var) {
+                                if (arg->var_slot >= DIV_OSI_BAG_MAX_COLS || !(bag.rows[r].present_mask & (UINT32_C(1) << arg->var_slot))) { action_ok = false; break; }
+                                v = bag.rows[r].cols[arg->var_slot];
+                            }
+                            if (j == 0u && osi_ci_eq(act.action_name, "TeleportToLocation") && v.kind == DIV_OSI_VAL_STR && osi_ci_eq(v.str, "ENGINE_GAME")) continue;
+                            if (v.kind == DIV_OSI_VAL_STR) {
+                                const char *sv = v.str ? v.str : "";
+                                if (strlen(sv) >= sizeof(act.arg0) || string_slot >= 2u) { action_ok = false; break; }
+                                if (string_slot == 0u) osi_copy(act.arg0, sizeof(act.arg0), sv);
+                                else osi_copy(act.arg1, sizeof(act.arg1), sv);
+                                ++string_slot;
+                            } else if (v.kind == DIV_OSI_VAL_INT) {
+                                if (!act.has_iarg) { act.iarg = v.i32; act.has_iarg = 1u; }
+                                else if (!act.has_iarg1) { act.iarg1 = v.i32; act.has_iarg1 = 1u; }
+                                else { action_ok = false; break; }
+                            } else {
+                                action_ok = false; break;
+                            }
+                        }
+                        if (!action_ok) continue;
+                    }
+                    if (!append_pending_action(sc, &fired, &act)) { fired = DIV_OSI_RT_FIRE_OOM; goto done; }
+                }
+            } else if (n->action_name[0]) {
+                div_osi_rt_action_t act = {0};
+                osi_copy(act.action_name, sizeof(act.action_name), n->action_name);
+                osi_copy(act.arg0, sizeof(act.arg0), n->action_arg0); osi_copy(act.arg1, sizeof(act.arg1), n->action_arg1);
+                act.iarg = n->action_iarg; act.has_iarg = n->action_has_iarg; act.rule_node_id = n->id;
+                if (!append_pending_action(sc, &fired, &act)) { fired = DIV_OSI_RT_FIRE_OOM; goto done; }
+            }
+        }
+    }
+done:
+    for (size_t i = 0u; i < (size_t)db->parsed_rete_count * memo_stride; ++i) osi_bag_free(&memo[i].bag);
+    free(memo); free(seen); osi_bag_free(&bag); return fired;
+}
+
 static uint32_t order_pending_actions(const div_osiris_story_db_t *db,
                                       const uint32_t *active_list, uint32_t active_count,
                                       rete_scratch_t *sc)
@@ -1332,10 +3271,11 @@ static uint32_t order_pending_actions(const div_osiris_story_db_t *db,
     return fired;
 }
 
-uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
-                                                const char *event_name, uint8_t arity_kind,
-                                                const char *sarg0, int32_t iarg0,
-                                                void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user)
+uint32_t div_osiris_rt_fire_event_with_arity_cb_q(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                                  const char *event_name, uint8_t arity_kind,
+                                                  const char *sarg0, int32_t iarg0,
+                                                  void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user,
+                                                  div_osi_rt_builtin_query_fn query_cb, void *query_user)
 {
     if (!rt || !event_name || !event_name[0] || arity_kind > 2u) return 0u;
     if (!db || !db->rete_graph || !db->parsed_rete_count) return 0u;
@@ -1345,21 +3285,23 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const 
     uint8_t fk = db_pred_fact_kind(db, event_name, arity_kind, sarg0, iarg0);
     sc->ev_empty_args = (!sarg0 || !sarg0[0]) && iarg0 == 0;
     sc->ev_fk_mask = fk ? (uint8_t)(1u << fk) : 0u;
-    uint32_t inserted_slot = UINT32_MAX;
+    uint32_t rollback_slot = UINT32_MAX;
+    bool inserted_new = false;
     div_osi_rt_fact_t saved_fact = {0};
     uint32_t prev_fact_count = rt->fact_count;
+    bool relational = db_uses_relational(db);
     memcpy(sc->prev_marks, rt->active_node_marks, sizeof(sc->prev_marks));
     if (fk != FACT_INACTIVE) {
         int af = assert_fact_slot(rt, event_name, sarg0, iarg0, fk,
-                                  fk == FACT_NULLARY && !db_has_non_nullary_node(db, event_name),
-                                  &inserted_slot, &saved_fact);
+                                  fk == FACT_NULLARY && !db_has_non_nullary_node(db, event_name), relational,
+                                  &rollback_slot, &saved_fact, &inserted_new);
         if (af < 0) {
-            if (inserted_slot != UINT32_MAX) rt->facts[inserted_slot] = saved_fact;
+            if (rollback_slot != UINT32_MAX) rt->facts[rollback_slot] = saved_fact;
             rt->fact_count = prev_fact_count;
             free_scratch(sc);
             return DIV_OSI_RT_FIRE_OOM;
         }
-        if (af == 0 || (inserted_slot != UINT32_MAX && saved_fact.active != FACT_INACTIVE))
+        if (!inserted_new)
             sc->ev_fk_mask = 0u;
     }
     sc->ev_is_nullary = (((sc->ev_node_arity_mask & (1u << 1u)) != 0u) &&
@@ -1369,12 +3311,31 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const 
     size_t slen = sarg0 ? strlen(sarg0) : 0u;
     uint8_t sdigest[32];
     osi_ci_sha256(sarg0, slen, sdigest);
-    uint32_t active_count = run_rete_bfs(rt, db, event_name, slen, sdigest, iarg0, sc->active_list, &steps, sc);
-    uint32_t fired = (active_count == DIV_OSI_RT_FIRE_OOM)
-        ? DIV_OSI_RT_FIRE_OOM
-        : order_pending_actions(db, sc->active_list, active_count, sc);
+    uint32_t fired;
+    if (relational) {
+        bool overflow = false;
+        uint64_t seed = 0u;
+        for (size_t i = 0u; i < 8u; ++i) seed = (seed << 8u) | sdigest[i];
+        seed ^= (uint64_t)rt->total_steps * UINT64_C(0x9e3779b97f4a7c15);
+        uint64_t rng_seed = seed ^ (uint64_t)(uint32_t)iarg0;
+        osi_str_arena_t arena = {0};
+        osi_rel_ctx_t rctx = {
+            .rt = rt, .sc = sc, .db = db, .event_name = event_name,
+            .sarg0 = sarg0, .iarg0 = iarg0,
+            .inserted_slot = (inserted_new && sc->ev_fk_mask != 0u) ? rollback_slot : UINT32_MAX,
+            .rng_seed = &rng_seed, .arena = &arena,
+            .query_cb = query_cb, .query_user = query_user, .overflow = &overflow
+        };
+        fired = rel_dispatch(&rctx, sc, &steps);
+        osi_arena_free(&arena);
+    } else {
+        uint32_t active_count = run_rete_bfs(rt, db, event_name, slen, sdigest, iarg0, sc->active_list, &steps, sc);
+        fired = (active_count == DIV_OSI_RT_FIRE_OOM)
+            ? DIV_OSI_RT_FIRE_OOM
+            : order_pending_actions(db, sc->active_list, active_count, sc);
+    }
     if (fired == DIV_OSI_RT_FIRE_OOM) {
-        if (inserted_slot != UINT32_MAX) rt->facts[inserted_slot] = saved_fact;
+        if (rollback_slot != UINT32_MAX) rt->facts[rollback_slot] = saved_fact;
         rt->fact_count = prev_fact_count;
         memcpy(rt->active_node_marks, sc->prev_marks, sizeof(sc->prev_marks));
         free_scratch(sc);
@@ -1388,6 +3349,14 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const 
     }
     free_scratch(sc);
     return fired;
+}
+uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                                const char *event_name, uint8_t arity_kind,
+                                                const char *sarg0, int32_t iarg0,
+                                                void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user)
+{
+    return div_osiris_rt_fire_event_with_arity_cb_q(rt, db, event_name, arity_kind, sarg0, iarg0,
+                                                   on_action, user, NULL, NULL);
 }
 uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                      const char *event_name, const char *sarg0, int32_t iarg0,
@@ -1408,4 +3377,13 @@ uint32_t div_osiris_rt_fire_event(div_osiris_runtime_t *rt, const div_osiris_sto
                                   div_osi_rt_action_t *out_actions, uint32_t max_actions)
 {
     return div_osiris_rt_fire_event_with_arity(rt, db, event_name, 0u, sarg0, iarg0, out_actions, max_actions);
+}
+uint32_t div_osiris_rt_fire_event_q(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
+                                    const char *event_name, const char *sarg0, int32_t iarg0,
+                                    div_osi_rt_action_t *out_actions, uint32_t max_actions,
+                                    div_osi_rt_builtin_query_fn query_cb, void *query_user)
+{
+    action_sink_t sink = { out_actions, max_actions, 0u };
+    return div_osiris_rt_fire_event_with_arity_cb_q(rt, db, event_name, 0u, sarg0, iarg0,
+                                                    store_action, &sink, query_cb, query_user);
 }
