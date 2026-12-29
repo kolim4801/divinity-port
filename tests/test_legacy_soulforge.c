@@ -633,6 +633,12 @@ static void test_live_ada(void)
     CHECK(div_ada_campaign_stage_act(5, 0, 5, 0, 0) == DIV_OK);
     CHECK(div_ada_campaign_validate_and_commit_act(1, 1, 1, &act, &generation) == DIV_OK && act == 5);
 
+    div_ada_campaign_reset(DIV_CAMPAIGN_DD1);
+    CHECK(div_ada_campaign_digest(&initial) == DIV_OK);
+    CHECK(div_ada_campaign_soulforge_sync(50, 100) == DIV_ERR_INVALID);
+    CHECK(div_ada_campaign_digest(&after) == DIV_OK);
+    CHECK(memcmp(&initial, &after, sizeof initial) == 0);
+
     div_ada_legacy_reset();
     encode_legacy(&heirloom_fixture, wire, sizeof wire);
     CHECK(div_ada_legacy_deserialize_and_redeem(wire, sizeof wire, &migrated, &gold,

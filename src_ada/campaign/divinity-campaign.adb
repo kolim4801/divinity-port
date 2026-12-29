@@ -351,7 +351,7 @@ package body Divinity.Campaign is
    procedure Sync_Soul_Forge (HP, Max_HP : U32; Status : out I32) is
       Clamped_HP : U32;
    begin
-      if Max_HP = 0 then
+      if not Data.Soul_Forge_Active or else Max_HP = 0 then
          Status := Div_Err_Invalid;
          return;
       end if;
