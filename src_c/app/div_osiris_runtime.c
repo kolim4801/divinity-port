@@ -1605,6 +1605,8 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
             }
         }
         adapter_applied = true;
+    } else if (hint) {
+        *args = *hint;
     }
     *out_args = *args;
     const char *name = n->name;
@@ -1688,9 +1690,11 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
             }
         }
         if (out_col < DIV_OSI_BAG_MAX_COLS) { rel_row_bind_col(out_args, out_col, value); }
-        for (uint32_t j = out_col + 1u; j < DIV_OSI_BAG_MAX_COLS; ++j) {
-            bool mapped = (a && j < a->o2i_len && ctx->db->adapter_o2i[a->o2i_offset + j] != 255u);
-            if (mapped || (args->present_mask & (UINT32_C(1) << j))) saw_unk = true;
+        if (a) {
+            for (uint32_t j = out_col + 1u; j < DIV_OSI_BAG_MAX_COLS; ++j) {
+                bool mapped = (a && j < a->o2i_len && ctx->db->adapter_o2i[a->o2i_offset + j] != 255u);
+                if (mapped || (args->present_mask & (UINT32_C(1) << j))) saw_unk = true;
+            }
         }
         result->cols[0] = value; result->present_mask = 1u; status = DIV_OSI_Q_TRUE;
     } else if (ctx->query_cb) {
@@ -1726,7 +1730,7 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
                     if (!result->cols[oi].str) { status = DIV_OSI_Q_UNKNOWN; goto done; }
                 }
                 result->present_mask |= UINT32_C(1) << oi;
-                if (a) {
+                if (a || hint) {
                     uint32_t j = start + in_argc + oi;
                     if (j >= DIV_OSI_BAG_MAX_COLS) { saw_unk = true; continue; }
                     if (args->present_mask & (UINT32_C(1) << j)) {
@@ -1734,7 +1738,7 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
                         if (eq == DIV_OSI_Q_FALSE) { status = eq; goto done; }
                         if (eq == DIV_OSI_Q_UNKNOWN) saw_unk = true;
                     }
-                    if (j < a->o2i_len) {
+                    if (a && j < a->o2i_len) {
                         uint32_t k = ctx->db->adapter_o2i[a->o2i_offset + j];
                         if (k < DIV_OSI_BAG_MAX_COLS && hint && (hint->present_mask & (UINT32_C(1) << k))) {
                             div_osi_query_res_t eq = val_cmp(&hint->cols[k], &result->cols[oi], 4u);
@@ -1748,7 +1752,7 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
             if (a) {
                 uint32_t out_end = start + in_argc + out_argc;
                 for (uint32_t j = start + in_argc; j < DIV_OSI_BAG_MAX_COLS; ++j) {
-                    bool mapped = (j < a->o2i_len && ctx->db->adapter_o2i[a->o2i_offset + j] != 255u);
+                    bool mapped = (a && j < a->o2i_len && ctx->db->adapter_o2i[a->o2i_offset + j] != 255u);
                     if (j >= out_end && (mapped || (args->present_mask & (UINT32_C(1) << j)))) {
                         saw_unk = true;
                     }
@@ -1771,7 +1775,7 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
                 }
                 rel_row_bind_col(&dst, k, out_args->cols[j]);
             }
-        } else dst = *result;
+        } else dst = hint ? *out_args : *result;
         status = saw_unk ? DIV_OSI_Q_UNKNOWN : (rel_bag_push(ctx, out, &dst) ? DIV_OSI_Q_TRUE : DIV_OSI_Q_UNKNOWN);
     }
     if (a) { out->has_schema = true; out->schema_mask = rel_adapter_out_mask(ctx->db, id); }

@@ -797,6 +797,18 @@ static div_osi_query_res_t relational_flag(void *user, const char *name,
     return DIV_OSI_Q_TRUE;
 }
 
+static div_osi_query_res_t hero_level_cb(void *user, const char *name,
+                                         const div_osi_rt_val_t *args, uint8_t argc,
+                                         div_osi_rt_val_t *out, uint8_t *count)
+{
+    (void)user;
+    if (strcmp(name, "CharacterGetLevel") != 0 || argc != 1u || *count < 1u) return DIV_OSI_Q_UNKNOWN;
+    if (args[0].kind != DIV_OSI_VAL_STR || strcmp(args[0].str, "Hero") != 0) return DIV_OSI_Q_FALSE;
+    out[0] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 7 };
+    *count = 1u;
+    return DIV_OSI_Q_TRUE;
+}
+
 static div_osi_query_res_t relational_string_flag(void *user, const char *name,
                                                   const div_osi_rt_val_t *args, uint8_t argc,
                                                   div_osi_rt_val_t *out, uint8_t *count)
@@ -3313,6 +3325,26 @@ static void test_relational_queries(void)
         memset(&rt, 0, sizeof(rt));
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
         CHECK(acts[0].has_iarg && acts[0].iarg == 42);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 2u, .arity_kind = 2u, .node_arity = 1u, .name = "NewHour" },
+            { .id = 2u, .node_type = 3u, .name = "CharacterGetLevel" },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u,
+              .left_adapter_id = 0u, .right_adapter_id = 0u },
+            { .id = 4u, .node_type = 7u, .left_id = 3u, .action_count = 1u }
+        };
+        char strings[] = "\0Action";
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 1u };
+        div_osiris_rete_action_arg_t arg = { .is_var = 1u, .var_slot = 1u };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 4u, .adapter_count = 0u,
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = &arg,
+            .rete_action_arg_count = 1u, .rete_action_strings = strings,
+            .rete_action_strings_len = sizeof(strings) };
+        div_osi_rt_action_t acts[1];
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", "Hero", 0, acts, 1u, hero_level_cb, NULL) == 1u);
+        CHECK(acts[0].has_iarg && acts[0].iarg == 7);
     }
     div_story000_db_free(&parsed); free(story.data);
 }
