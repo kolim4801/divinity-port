@@ -93,11 +93,11 @@ typedef struct {
     uint32_t scan_dir_idx;
     uint32_t scan_dir_count;
     char *scan_dir_paths[2];
+    char *scan_quicksave_path;
     div_save_file_id_t save_slot_ids[DIV_RETAIL_MAX_SAVES];
-    uint8_t load_thumb_buf[DIV_SAVE_THUMB_BYTES];
-    bool has_load_thumb;
+    uint8_t *save_slot_thumbs[DIV_RETAIL_MAX_SAVES];
     bool need_refresh_saves;
-    uint32_t loaded_thumb_slot;
+    uint32_t pending_validate_slot;
 } play_t;
 
 enum {
@@ -357,7 +357,7 @@ static void script_step_frame(input_script_t *sc, play_t *p)
             break;
         case SCR_UI:
             div_retail_ui_set_screen(&p->retail_ui, c->ui_screen);
-            if (c->ui_screen == DIV_UI_SCREEN_LOAD) { p->loaded_thumb_slot = UINT32_MAX; p->need_refresh_saves = true; }
+            if (c->ui_screen == DIV_UI_SCREEN_LOAD) { p->need_refresh_saves = true; }
             if (c->ui_screen != DIV_UI_SCREEN_GAMEPLAY) ++p->opened;
             break;
         case SCR_SCREENSHOT:
@@ -2124,7 +2124,6 @@ static void save_game(play_t *p, div_world_scene_t *scene, div_world_sim_t *sim,
                     p->shroud, sizeof p->shroud, scene_shroud, scene_shroud_len) == DIV_OK;
     if (ok) {
         ++sim->saves_done;
-        p->loaded_thumb_slot = UINT32_MAX;
         p->need_refresh_saves = true;
     }
     set_toast(p, ok ? "Quicksaved" : "Save failed");
@@ -2133,33 +2132,43 @@ static float sfx_gain(const play_t *p, float base)
 {
     return base * ((float)p->retail_ui.opt_sfx_vol / 100.0f);
 }
-static void refresh_thumb(play_t *p, bool bd, const div_story_runtime_t *story)
+static void validate_selected_save_slot(play_t *p, bool bd, const div_story_runtime_t *story)
 {
-    uint32_t slot = p->retail_ui.selected_idx;
-    p->loaded_thumb_slot = slot;
-    p->has_load_thumb = false;
+    uint32_t slot = p->pending_validate_slot;
+    p->pending_validate_slot = UINT32_MAX;
     if (slot >= p->retail_ui.save_slot_count || !p->save_slot_paths[slot]) return;
     uint8_t thumb_tmp[DIV_SAVE_THUMB_BYTES];
     bool has_tmp = false;
     div_save_file_id_t fid = {0};
     uint8_t hash[32] = {0};
-    div_status_t probe = div_world_sim_probe_save_file(bd, story, p->save_slot_paths[slot], p->save_slot_allow_symlink[slot],
+    div_status_t probe = div_world_sim_probe_save_file(bd, story, p->save_slot_paths[slot],
+                                                       p->save_slot_allow_symlink[slot],
                                                        NULL, 0u, &fid, thumb_tmp, &has_tmp, hash);
-    if (probe == DIV_OK && memcmp(&fid, &p->save_slot_ids[slot], sizeof fid) == 0 &&
-        memcmp(hash, p->save_slot_hashes[slot], 32u) == 0) {
-        if (has_tmp) memcpy(p->load_thumb_buf, thumb_tmp, sizeof thumb_tmp);
-        p->has_load_thumb = has_tmp;
-    } else {
-        p->has_load_thumb = false;
+    if (probe != DIV_OK || memcmp(&fid, &p->save_slot_ids[slot], sizeof fid) != 0 ||
+        memcmp(hash, p->save_slot_hashes[slot], 32u) != 0) {
+        free(p->save_slot_thumbs[slot]);
+        p->save_slot_thumbs[slot] = NULL;
         p->need_refresh_saves = true;
+        return;
+    }
+    if (has_tmp) {
+        if (!p->save_slot_thumbs[slot]) {
+            p->save_slot_thumbs[slot] = malloc(DIV_SAVE_THUMB_BYTES);
+            if (p->save_slot_thumbs[slot]) memcpy(p->save_slot_thumbs[slot], thumb_tmp, DIV_SAVE_THUMB_BYTES);
+        }
+    } else {
+        free(p->save_slot_thumbs[slot]);
+        p->save_slot_thumbs[slot] = NULL;
     }
 }
-
 static void clear_save_slots(play_t *p)
 {
+    p->pending_validate_slot = UINT32_MAX;
     for (uint32_t i = 0; i < DIV_RETAIL_MAX_SAVES; ++i) {
         free(p->save_slot_paths[i]);
         p->save_slot_paths[i] = NULL;
+        free(p->save_slot_thumbs[i]);
+        p->save_slot_thumbs[i] = NULL;
     }
     p->retail_ui.save_slot_count = 0u;
     memset(p->save_slot_ids, 0, sizeof p->save_slot_ids);
@@ -2168,6 +2177,8 @@ static void clear_save_slots(play_t *p)
 
 static void clear_save_scan(play_t *p)
 {
+    free(p->scan_quicksave_path);
+    p->scan_quicksave_path = NULL;
     for (uint32_t i = 0u; i < 2u; ++i) {
         free(p->scan_dir_paths[i]);
         p->scan_dir_paths[i] = NULL;
@@ -2178,7 +2189,7 @@ static void clear_save_scan(play_t *p)
 }
 
 static bool add_save_slot(play_t *p, const char *path, const char *name, bool allow_symlink,
-                          const div_save_file_id_t *fid, const uint8_t hash[32])
+                          const div_save_file_id_t *fid, const uint8_t hash[32], const uint8_t *thumb_rgb)
 {
     uint32_t n = p->retail_ui.save_slot_count;
     if (n >= DIV_RETAIL_MAX_SAVES) return false;
@@ -2194,6 +2205,12 @@ static bool add_save_slot(play_t *p, const char *path, const char *name, bool al
     char *copy = malloc(len + 1u);
     if (!copy) return false;
     memcpy(copy, path, len + 1u);
+    uint8_t *tcopy = NULL;
+    if (thumb_rgb) {
+        tcopy = malloc(DIV_SAVE_THUMB_BYTES);
+        if (tcopy) memcpy(tcopy, thumb_rgb, DIV_SAVE_THUMB_BYTES);
+    }
+    p->save_slot_thumbs[n] = tcopy;
     p->save_slot_allow_symlink[n] = allow_symlink;
     p->save_slot_paths[n] = copy;
     if (fid) p->save_slot_ids[n] = *fid;
@@ -2205,6 +2222,29 @@ static bool add_save_slot(play_t *p, const char *path, const char *name, bool al
 
 static void step_save_scan(play_t *p, bool bd, const div_story_runtime_t *story)
 {
+    if (p->scan_quicksave_path) {
+        char *qs = p->scan_quicksave_path;
+        p->scan_quicksave_path = NULL;
+        if (p->retail_ui.save_slot_count < DIV_RETAIL_MAX_SAVES) {
+            div_save_file_id_t fid = {0};
+            uint8_t hash[32] = {0};
+            uint8_t thumb_tmp[DIV_SAVE_THUMB_BYTES];
+            bool has_thumb = false;
+            if (div_world_sim_probe_save_file(bd, story, qs, true, NULL, 0u, &fid,
+                                              thumb_tmp, &has_thumb, hash) == DIV_OK) {
+                const char *base = strrchr(qs, '/'), *b = strrchr(qs, '\\');
+                if (b && (!base || b > base)) base = b;
+                uint32_t prev = p->retail_ui.save_slot_count;
+                if (add_save_slot(p, qs, base ? base + 1 : qs, true, &fid, hash,
+                                  has_thumb ? thumb_tmp : NULL) && prev == 0u)
+                    p->retail_ui.selected_idx = 0u;
+            }
+        }
+        free(qs);
+        if (p->retail_ui.save_slot_count >= DIV_RETAIL_MAX_SAVES || p->scan_dir_idx >= p->scan_dir_count)
+            clear_save_scan(p);
+        return;
+    }
     while (p->scan_dir_idx < p->scan_dir_count &&
            (!p->scan_dir_paths[p->scan_dir_idx] || p->scan_slot_next >= DIV_RETAIL_NUMBERED_SAVES)) {
         p->scan_dir_idx++;
@@ -2234,19 +2274,15 @@ static void step_save_scan(play_t *p, bool bd, const div_story_runtime_t *story)
     if (path) {
         {
             div_save_file_id_t fid = {0};
-            bool want_thumb = (p->retail_ui.save_slot_count == 0u);
+            uint8_t thumb_tmp[DIV_SAVE_THUMB_BYTES];
+            bool has_thumb = false;
             uint8_t hash[32] = {0};
             if (div_world_sim_probe_save_file(bd, story, path, false,
                                               p->save_slot_ids, p->retail_ui.save_slot_count, &fid,
-                                              want_thumb ? p->load_thumb_buf : NULL,
-                                              want_thumb ? &p->has_load_thumb : NULL, hash) == DIV_OK) {
+                                              thumb_tmp, &has_thumb, hash) == DIV_OK) {
                 uint32_t prev = p->retail_ui.save_slot_count;
-                if (add_save_slot(p, path, label, false, &fid, hash)) {
-                    if (prev == 0u) {
-                        p->retail_ui.selected_idx = 0u;
-                        p->loaded_thumb_slot = 0u;
-                    }
-                } else if (want_thumb) p->has_load_thumb = false;
+                if (add_save_slot(p, path, label, false, &fid, hash, has_thumb ? thumb_tmp : NULL) && prev == 0u)
+                    p->retail_ui.selected_idx = 0u;
             }
         }
         free(path);
@@ -2262,23 +2298,16 @@ static void step_save_scan(play_t *p, bool bd, const div_story_runtime_t *story)
     }
 }
 
-static void start_save_scan(play_t *p, bool bd, const div_story_runtime_t *story, const char *primary_save_dir, const char *secondary_save_dir, const char *save_path)
+static void start_save_scan(play_t *p, const char *primary_save_dir, const char *secondary_save_dir, const char *save_path)
 {
     clear_save_slots(p);
     clear_save_scan(p);
     p->retail_ui.selected_idx = 0u;
-    p->loaded_thumb_slot = 0u;
-    p->has_load_thumb = false;
     if (save_path && *save_path) {
-        div_save_file_id_t fid = {0};
-        uint8_t hash[32] = {0};
-        if (div_world_sim_probe_save_file(bd, story, save_path, true,
-                                          NULL, 0u, &fid,
-                                          p->load_thumb_buf, &p->has_load_thumb, hash) == DIV_OK) {
-            const char *base = strrchr(save_path, '/'), *b = strrchr(save_path, '\\');
-            if (b && (!base || b > base)) base = b;
-            if (!add_save_slot(p, save_path, base ? base + 1 : save_path, true, &fid, hash))
-                p->has_load_thumb = false;
+        size_t len = strlen(save_path);
+        if (len < SIZE_MAX) {
+            p->scan_quicksave_path = malloc(len + 1u);
+            if (p->scan_quicksave_path) memcpy(p->scan_quicksave_path, save_path, len + 1u);
         }
     }
     const char *dir0 = (primary_save_dir && *primary_save_dir) ? primary_save_dir : ".";
@@ -2629,6 +2658,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
                                     double *cam_fx, double *cam_fy,
                                     div_retail_ui_action_t act, int32_t idx)
 {
+    (void)save_path;
     char msg[128] = {0};
     bool sfx = false;
     switch (act) {
@@ -2646,8 +2676,10 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
         break;
     case DIV_UI_ACT_OPEN_LOAD:
         div_retail_ui_set_screen(&p->retail_ui, DIV_UI_SCREEN_LOAD);
-        start_save_scan(p, bd, story, cfg->save_dir, *effective_save_dir, save_path);
-        p->need_refresh_saves = false;
+        clear_save_slots(p);
+        clear_save_scan(p);
+        p->retail_ui.selected_idx = 0u;
+        p->need_refresh_saves = true;
         break;
     case DIV_UI_ACT_OPEN_OPTIONS:
         p->retail_ui.opt_aspect_4_3 = (p->aspect == DIV_ASPECT_4_3_BORDERS);
@@ -2708,7 +2740,7 @@ static void handle_retail_ui_action(play_t *p, div_world_sim_t *sim, div_world_s
         if (idx >= 0 && idx < (int32_t)p->retail_ui.save_slot_count) {
             if (p->retail_ui.selected_idx != (uint32_t)idx) {
                 p->retail_ui.selected_idx = (uint32_t)idx;
-                refresh_thumb(p, bd, story);
+                p->pending_validate_slot = (uint32_t)idx;
             } else {
                 if (quickload_game(p, sim, scene, story, cfg->data_dir, *effective_save_dir,
                                    p->save_slot_paths[idx], p->save_slot_allow_symlink[idx], p->save_slot_hashes[idx], bd, stream_x, stream_y, cam_fx, cam_fy))
@@ -2976,7 +3008,8 @@ int div_play_run_interactive(const div_play_config_t *cfg)
     if (!cfg || !cfg->data_dir || !cfg->width || !cfg->height) return 1;
     bool bd=cfg->campaign==DIV_CAMPAIGN_BD, ada=false, story_ready=false, resize_failed=false, present_failed=false;
     bool keys[DIV_KEY_COUNT]={false};
-    play_t p={0}; p.loaded_thumb_slot = UINT32_MAX; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
+    play_t p={0}; div_world_scene_t scene={0}; div_story_runtime_t story={0}; div_world_sim_t sim={0};
+    p.pending_validate_slot = UINT32_MAX;
     p.book_cached_idx=UINT32_MAX; p.book_cached_scroll=UINT32_MAX;
     uint32_t dialog_npc=0, dialog_stage=0, frame=0, last_voiced_cue=0; div_story_dialog_t active_dlg={0};
     bool pending_scan_valid = false;
@@ -3121,13 +3154,22 @@ int div_play_run_interactive(const div_play_config_t *cfg)
         if (script_active) script_step_frame(&script, &p);
         if (p.retail_ui.screen == DIV_UI_SCREEN_LOAD) {
             if (p.need_refresh_saves) {
-                start_save_scan(&p, bd, &story, cfg->save_dir, effective_save_dir, save_path);
+                start_save_scan(&p, cfg->save_dir, effective_save_dir, save_path);
                 p.need_refresh_saves = false;
-            } else if (p.scan_dir_idx < p.scan_dir_count) {
+                if (p.scan_quicksave_path || p.scan_dir_idx < p.scan_dir_count)
+                    step_save_scan(&p, bd, &story);
+            } else if (p.pending_validate_slot != UINT32_MAX) {
+                validate_selected_save_slot(&p, bd, &story);
+                if (p.need_refresh_saves) {
+                    start_save_scan(&p, cfg->save_dir, effective_save_dir, save_path);
+                    p.need_refresh_saves = false;
+                }
+            } else if (p.scan_quicksave_path || p.scan_dir_idx < p.scan_dir_count) {
                 step_save_scan(&p, bd, &story);
             }
-        } else if (p.scan_dir_count > 0u) {
-            clear_save_scan(&p);
+        } else {
+            p.pending_validate_slot = UINT32_MAX;
+            if (p.scan_quicksave_path || p.scan_dir_count > 0u) clear_save_scan(&p);
         }
         div_platform_event_t e;
         for (;;) {
@@ -4068,8 +4110,12 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             div_retail_ui_view_t view; div_ui_layout_t rui_layout;
             fill_ui_view(&sim,p.retail_ui.char_name,p.active_merchant,p.toast_frames?p.toast:"",&view); view.book_count = p.retail_data.books.count;
             if (p.retail_ui.screen == DIV_UI_SCREEN_LOAD) {
-                if (p.loaded_thumb_slot != p.retail_ui.selected_idx) refresh_thumb(&p, bd, &story);
-                view.load_thumb_rgb = p.load_thumb_buf; view.has_load_thumb = p.has_load_thumb;
+                uint32_t sel = p.retail_ui.selected_idx;
+                const uint8_t *thumb = (sel < p.retail_ui.save_slot_count && sel != p.pending_validate_slot)
+                                           ? p.save_slot_thumbs[sel]
+                                           : NULL;
+                view.load_thumb_rgb = thumb;
+                view.has_load_thumb = (thumb != NULL);
             }
             if (div_ui_layout_init(&rui_layout,p.game.width,p.game.height,p.retail_ui.opt_ui_scale)==DIV_OK)
                 (void)div_retail_ui_draw(&p.retail_ui,&view,&p.game,&rui_layout);
