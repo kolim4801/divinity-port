@@ -1711,7 +1711,7 @@ int main(int argc, char **argv)
         }
     }
     if (help) { usage(); return 0; }
-    if (version) { puts("divinity-port 4.0.0 (abi=1)"); return 0; }
+    if (version) { puts("divinity-port 4.1.0 (abi=1)"); return 0; }
     if (cfg.replay && cfg.soak_bd) {
         fputs("--replay cannot be combined with --soak-bd\n", stderr);
         return 1;
