@@ -215,6 +215,7 @@ div_sim_entity_t *npc = NULL;
 for (uint32_t i = 0; i < sim.entity_count; ++i)
     if (sim.entities[i].kind == DIV_ENT_NPC) { npc = &sim.entities[i]; break; }
 CHECK(npc != NULL);
+npc->x = sim.x + 40.0; npc->y = sim.y;
 div_world_sim_queue_cmd(&sim, DIV_CMD_USE_ITEM, 0, 0, 0);
 div_world_sim_queue_cmd(&sim, DIV_CMD_HEAL, 0, 0, 0);
 div_world_sim_queue_cmd(&sim, DIV_CMD_INTERACT, npc->id, 0, 0);
@@ -306,7 +307,7 @@ static void test_embedded_thumb(void)
           div_world_sim_payload_size(8u) == div_world_sim_payload_size(9u) &&
           div_world_sim_payload_size(9u) == div_world_sim_payload_size(10u) &&
           div_world_sim_payload_size(6u) > 0u && div_world_sim_payload_size(0u) == 0u &&
-          div_world_sim_payload_size(11u) == div_world_sim_payload_size(10u) && div_world_sim_payload_size(12u) == div_world_sim_payload_size(11u) && div_world_sim_payload_size(13u) == 0u);
+          div_world_sim_payload_size(11u) == div_world_sim_payload_size(10u) && div_world_sim_payload_size(12u) == div_world_sim_payload_size(11u) && div_world_sim_payload_size(13u) == div_world_sim_payload_size(12u) && div_world_sim_payload_size(14u) == 0u);
     CHECK(div_world_sim_save_file(&sim, NULL, path) == DIV_OK);
     bool has_thumb = true;
     CHECK(div_world_sim_probe_save_file(false, NULL, path, false, NULL, 0u, NULL, NULL, &has_thumb, NULL) == DIV_OK);
@@ -894,7 +895,7 @@ static void test_bd_save_catalog_independence(void)
     unsigned char header[9];
     FILE *save = fopen(path, "rb");
     CHECK(save != NULL && fread(header, 1u, sizeof header, save) == sizeof header && fclose(save) == 0);
-    CHECK(header[8] == 10u);
+    CHECK(header[8] == 13u);
     bd_story.all_bd_dialogs = calloc(1u, sizeof(*bd_story.all_bd_dialogs));
     CHECK(bd_story.all_bd_dialogs != NULL);
     bd_story.all_bd_dialog_count = bd_story.all_bd_dialog_cap = 1u;
@@ -909,7 +910,7 @@ static void test_bd_save_catalog_independence(void)
     CHECK(div_story_runtime_push_pending_effect(&bd_story, 1u, DIV_STORY_EFFECT_SET_HP, 101u, 42));
     CHECK(div_world_sim_save_file(&bd_sim, &bd_story, path) == DIV_OK);
     save = fopen(path, "r+b");
-    CHECK(save && fseek(save, -(long)(12u + 17u), SEEK_END) == 0);
+    CHECK(save && fseek(save, -(long)(12u + 17u + 504u + (size_t)bd_sim.dk_item_count * 68u), SEEK_END) == 0);
     long effect_off = ftell(save);
     CHECK(effect_off >= 0 && fseek(save, effect_off + 13, SEEK_SET) == 0 &&
           fputc(DIV_STORY_EFFECT_ANY_MAP, save) != EOF);

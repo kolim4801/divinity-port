@@ -26,7 +26,7 @@ enum { DIV_AI_MELEE=0, DIV_AI_RANGED=1, DIV_AI_CASTER=2, DIV_AI_GUARD=3, DIV_AI_
 enum { DIV_STATUS_POISON=1u, DIV_STATUS_FREEZE=2u, DIV_STATUS_STUN=4u, DIV_STATUS_BURN=8u };
 enum { DIV_PROJ_FIREBALL=1, DIV_PROJ_BARREL=2, DIV_PROJ_ARROW=3 };
 enum { DIV_FX_HIT=1, DIV_FX_FIRE=2, DIV_FX_HEAL=3, DIV_FX_SPARK=4, DIV_FX_POISON=5, DIV_FX_ICE=6 };
-enum { DIV_CMD_NONE=0, DIV_CMD_MOVE=1, DIV_CMD_ATTACK=2, DIV_CMD_FIREBALL=3, DIV_CMD_BARREL=4, DIV_CMD_HEAL=5, DIV_CMD_PYRAMID=6, DIV_CMD_USE_ITEM=7, DIV_CMD_INTERACT=8, DIV_CMD_LOOT_ALL=9 };
+enum { DIV_CMD_NONE=0, DIV_CMD_MOVE=1, DIV_CMD_ATTACK=2, DIV_CMD_FIREBALL=3, DIV_CMD_BARREL=4, DIV_CMD_HEAL=5, DIV_CMD_PYRAMID=6, DIV_CMD_USE_ITEM=7, DIV_CMD_INTERACT=8, DIV_CMD_LOOT_ALL=9, DIV_CMD_USE_POTION=10 };
 typedef struct { uint32_t cmd; uint32_t entity_id; double x, y; } div_sim_cmd_t;
 typedef struct { uint32_t id, kind; char name[32]; int32_t qty, value; bool equipped; uint8_t slot, charm_bonus; int32_t power, durability, max_durability, weight; } div_sim_item_t;
 typedef struct { int32_t hp, max_hp, mp, max_mp, stamina, level, xp, xp_next; int32_t str, agi, intel, con, stat_points, gold, atk, def; int32_t base_atk, base_def; uint8_t trade_skill, lockpick_skill, pickpocket_skill, crime_heat; } div_sim_hero_t;
@@ -77,6 +77,13 @@ typedef struct {
  /* v6 64-slot inventory extension */
  uint32_t extra_item_count;
  div_sim_item_t extra_items[DIV_SIM_EXTRA_ITEMS];
+ /* v13 independent BD Death Knight inventory & skills extension (serialized in DVDK1 chunk) */
+ alignas(double) alignas(uint64_t) alignas(void *) uint32_t dk_item_count;
+ div_sim_item_t dk_items[DIV_SIM_MAX_ITEMS];
+ uint8_t dk_skill_levels[DIV_SIM_MAX_SKILLS];
+ float dk_skill_cds[DIV_SIM_MAX_SKILLS];
+ int32_t dk_skill_points;
+ float dk_warcry_timer, dk_haste_timer;
 } div_world_sim_t;
 uint32_t div_world_sim_total_items(const div_world_sim_t *s);
 div_sim_item_t *div_world_sim_item_at(div_world_sim_t *s, uint32_t idx);
@@ -120,17 +127,22 @@ bool div_world_sim_buy_item(div_world_sim_t *, uint32_t merchant_idx, char *, si
 bool div_world_sim_sell_item(div_world_sim_t *, uint32_t item_idx, char *, size_t);
 bool div_world_sim_toggle_doll(div_world_sim_t *, char *, size_t);
 bool div_world_sim_use_item(div_world_sim_t *, uint32_t, char *, size_t);
+bool div_world_sim_use_potion(div_world_sim_t *s, uint32_t kind, char *out, size_t cap);
+bool div_world_sim_has_potion(const div_world_sim_t *s, uint32_t kind);
 bool div_world_sim_cast_fireball(div_world_sim_t *, div_story_runtime_t *, char *, size_t);
 bool div_world_sim_cast_heal(div_world_sim_t *, char *, size_t);
 bool div_world_sim_use_pyramid(div_world_sim_t *, char *, size_t);
 bool div_world_sim_throw_barrel(div_world_sim_t *, char *, size_t);
 bool div_world_sim_interact_entity(div_world_sim_t *, div_story_runtime_t *, uint32_t, bool *, uint32_t *, char *, size_t);
 bool div_world_sim_allocate_stat(div_world_sim_t *, uint32_t);
+/* Switch active leader, clearing the previous leader's path, melee target and queued commands; return true if changed. */
+bool div_world_sim_set_party_active(div_world_sim_t *s, uint32_t next);
 void div_world_sim_queue_cmd(div_world_sim_t *, uint32_t, uint32_t, double, double);
 void div_world_sim_apply_enemy_damage(div_world_sim_t *, div_story_runtime_t *, div_sim_entity_t *, int32_t);
 void div_world_sim_tick(div_world_sim_t *, div_world_scene_t *, div_story_runtime_t *, float, double, double, bool *, bool *);
 #define DIV_SIM_THUMB_BYTES (160u * 120u * 3u)
 #define DIV_SIM_THUMB_MAGIC "DVTH1\x00\x00\x00"
+#define DIV_SIM_DK_MAGIC "DVDK1\0\0\0"
 
 typedef struct { uint64_t a, b, c; } div_save_file_id_t;
 
