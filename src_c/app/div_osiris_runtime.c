@@ -570,14 +570,15 @@ static void fact_store_sarg0(div_osiris_runtime_t *rt, uint32_t slot, const char
 }
 
 static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0,
-                            uint8_t active_kind, bool nullary_only, bool store_str,
-                            uint32_t *out_rollback_slot, div_osi_rt_fact_t *out_saved, bool *out_inserted)
+                            uint8_t active_kind, bool nullary_only, bool store_str, bool reject_long,
+                            uint32_t *out_rollback_slot, div_osi_rt_fact_t *out_saved,
+                            char *out_saved_sarg0, bool *out_inserted)
 {
     if (out_inserted) *out_inserted = false;
     if (!rt || !pred || !pred[0] || rt->fact_count > DIV_OSI_RT_MAX_FACTS) return -1;
     if (active_kind == FACT_NULLARY) { sarg0 = NULL; iarg0 = 0; }
     size_t plen = strlen(pred), slen = sarg0 ? strlen(sarg0) : 0u;
-    if (slen >= DIV_OSI_RT_FACT_STR_CAP) return -1;
+    if (reject_long && slen >= DIV_OSI_RT_FACT_STR_CAP) return -1;
     bool is_empty_str = (sarg0 != NULL && slen == 0u);
     uint8_t pdigest[32], sdigest[32];
     osi_ci_sha256(pred, plen, pdigest); osi_ci_sha256(sarg0, slen, sdigest);
@@ -609,6 +610,7 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
                    (active_kind == FACT_PARAM && (f->active == FACT_PARAM || f->active == FACT_LEGACY) && tuple_match)) {
             if (store_str && out_rollback_slot && slen && !f->sarg0_off) {
                 if (out_saved) *out_saved = *f;
+                if (out_saved_sarg0) memcpy(out_saved_sarg0, rt->fact_sarg0[i], DIV_OSI_RT_FACT_STR_CAP);
                 *out_rollback_slot = i;
                 fact_store_sarg0(rt, i, sarg0);
             } else if (out_rollback_slot) *out_rollback_slot = UINT32_MAX;
@@ -632,12 +634,14 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
             if (legacy_idx == UINT32_MAX && !is_empty_str && slen == 0u &&
                 !other_zero && rt->facts[idx].sarg0_off == FACT_SARG0_EMPTY_STR) {
                 if (out_saved) *out_saved = rt->facts[idx];
+                if (out_saved_sarg0) memcpy(out_saved_sarg0, rt->fact_sarg0[idx], DIV_OSI_RT_FACT_STR_CAP);
                 if (out_rollback_slot) *out_rollback_slot = idx;
                 rt->facts[idx].sarg0_off = FACT_SARG0_EMPTY_AND_ZERO;
                 return 1;
             }
             if (store_str && out_rollback_slot && slen && !rt->facts[idx].sarg0_off) {
                 if (out_saved) *out_saved = rt->facts[idx];
+                if (out_saved_sarg0) memcpy(out_saved_sarg0, rt->fact_sarg0[idx], DIV_OSI_RT_FACT_STR_CAP);
                 *out_rollback_slot = idx;
                 fact_store_sarg0(rt, idx, sarg0);
             } else if (out_rollback_slot) *out_rollback_slot = UINT32_MAX;
@@ -646,6 +650,7 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
         uint32_t idx = nullary_idx != UINT32_MAX ? nullary_idx : param_idx;
         if (idx != UINT32_MAX) {
             if (out_saved) *out_saved = rt->facts[idx];
+            if (out_saved_sarg0) memcpy(out_saved_sarg0, rt->fact_sarg0[idx], DIV_OSI_RT_FACT_STR_CAP);
             if (out_rollback_slot) *out_rollback_slot = idx;
             div_osi_rt_fact_t *changed = &rt->facts[idx];
             changed->active = FACT_LEGACY;
@@ -659,6 +664,7 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
     if (slot == UINT32_MAX) return -1;
     div_osi_rt_fact_t *f = &rt->facts[slot];
     if (out_saved) *out_saved = *f;
+    if (out_saved_sarg0) memcpy(out_saved_sarg0, rt->fact_sarg0[slot], DIV_OSI_RT_FACT_STR_CAP);
     if (out_rollback_slot) *out_rollback_slot = slot;
     memcpy(f->pred_sha256, pdigest, 32u); f->pred_len = (uint64_t)plen;
     memcpy(f->sarg0_sha256, sdigest, 32u); f->sarg0_len = (uint64_t)slen;
@@ -671,7 +677,7 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0)
 {
     uint8_t kind = ((!sarg0 || !sarg0[0]) && iarg0 == 0) ? FACT_LEGACY : FACT_PARAM;
-    return assert_fact_slot(rt, pred, sarg0, iarg0, kind, false, true, NULL, NULL, NULL) == 1;
+    return assert_fact_slot(rt, pred, sarg0, iarg0, kind, false, true, true, NULL, NULL, NULL, NULL) == 1;
 }
 
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred)
@@ -722,6 +728,7 @@ typedef struct {
     bool ev_empty_args;
     bool ev_is_nullary;
     uint32_t prev_marks[512];
+    char saved_sarg0[DIV_OSI_RT_FACT_STR_CAP];
     union {
         struct {
             eval_frame_t stack[DIV_OSI_RT_MAX_STEPS];
@@ -3309,10 +3316,13 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb_q(div_osiris_runtime_t *rt, cons
     memcpy(sc->prev_marks, rt->active_node_marks, sizeof(sc->prev_marks));
     if (fk != FACT_INACTIVE) {
         int af = assert_fact_slot(rt, event_name, sarg0, iarg0, fk,
-                                  fk == FACT_NULLARY && !db_has_non_nullary_node(db, event_name), true,
-                                  &rollback_slot, &saved_fact, &inserted_new);
+                                  fk == FACT_NULLARY && !db_has_non_nullary_node(db, event_name), true, relational,
+                                  &rollback_slot, &saved_fact, sc->saved_sarg0, &inserted_new);
         if (af < 0) {
-            if (rollback_slot != UINT32_MAX) rt->facts[rollback_slot] = saved_fact;
+            if (rollback_slot != UINT32_MAX) {
+                rt->facts[rollback_slot] = saved_fact;
+                memcpy(rt->fact_sarg0[rollback_slot], sc->saved_sarg0, DIV_OSI_RT_FACT_STR_CAP);
+            }
             rt->fact_count = prev_fact_count;
             free_scratch(sc);
             return DIV_OSI_RT_FIRE_OOM;
@@ -3351,7 +3361,10 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb_q(div_osiris_runtime_t *rt, cons
             : order_pending_actions(db, sc->active_list, active_count, sc);
     }
     if (fired == DIV_OSI_RT_FIRE_OOM) {
-        if (rollback_slot != UINT32_MAX) rt->facts[rollback_slot] = saved_fact;
+        if (rollback_slot != UINT32_MAX) {
+            rt->facts[rollback_slot] = saved_fact;
+            memcpy(rt->fact_sarg0[rollback_slot], sc->saved_sarg0, DIV_OSI_RT_FACT_STR_CAP);
+        }
         rt->fact_count = prev_fact_count;
         memcpy(rt->active_node_marks, sc->prev_marks, sizeof(sc->prev_marks));
         free_scratch(sc);

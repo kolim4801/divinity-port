@@ -1307,7 +1307,37 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_fire_event_q(pool_rt, &rel_db, "NewHour", NULL, 0, acts, 1u,
                                          NULL, NULL) == 1u);
         CHECK(acts[0].has_iarg && acts[0].iarg == 1);
+
+        div_osiris_rete_node_t legacy_nodes[] = {
+            { .id = 1u, .node_type = 1u, .name = "DB_Oversize" },
+            { .id = 2u, .node_type = 7u, .left_id = 1u, .action_name = "Fired" }
+        };
+        div_osiris_story_db_t legacy_db = { .rete_graph = legacy_nodes, .parsed_rete_count = 2u };
+        CHECK(div_osiris_rt_fire_event(pool_rt, &legacy_db, "DB_Oversize", over_str, 2, acts, 1u) == 1u);
         free(pool_rt);
+    }
+    {
+        div_osiris_rete_node_t nodes[37] = {0};
+        nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "DB_Rollback" };
+        for (uint32_t i = 1u; i <= 35u; ++i) {
+            nodes[i] = (div_osiris_rete_node_t){ .id = i + 1u, .node_type = 6u,
+                .left_id = i, .has_relop = 1u, .relop_lcol = 255u, .relop_rcol = 255u,
+                .relop_op = 4u, .relop_lval = { .kind = DIV_OSI_VAL_INT, .i32 = 1 },
+                .relop_rval = { .kind = DIV_OSI_VAL_INT, .i32 = 1 } };
+        }
+        nodes[36] = (div_osiris_rete_node_t){ .id = 37u, .node_type = 7u,
+            .left_id = 36u, .action_name = "Fired" };
+        div_osiris_story_db_t db = { .rete_graph = nodes, .parsed_rete_count = 37u };
+        div_osiris_runtime_t *rollback_rt = calloc(1u, sizeof(*rollback_rt));
+        div_osiris_runtime_t *before = calloc(1u, sizeof(*before));
+        CHECK(rollback_rt != NULL && before != NULL);
+        memset(rollback_rt->fact_sarg0[0], 0x5A, sizeof(rollback_rt->fact_sarg0[0]));
+        *before = *rollback_rt;
+        CHECK(div_osiris_rt_fire_event(rollback_rt, &db, "DB_Rollback", "RollbackSentinel", 0,
+                                       NULL, 0u) == DIV_OSI_RT_FIRE_OOM);
+        CHECK(memcmp(rollback_rt, before, sizeof(*rollback_rt)) == 0);
+        free(before);
+        free(rollback_rt);
     }
     {
         char strings[1u + DIV_OSI_RT_FACT_STR_CAP] = {0};
