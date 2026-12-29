@@ -2744,6 +2744,34 @@ int main(void)
 
     {
         div_osiris_rete_node_t nodes[] = {
+            { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NullEv" },
+            { .id = 2u, .node_type = 2u, .arity_kind = 2u, .name = "ParamEv" },
+            { .id = 3u, .node_type = 1u, .arity_kind = 2u, .name = "DB_Pop" },
+            { .id = 4u, .node_type = 4u, .left_id = 1u, .right_id = 3u, .target_id = 6u },
+            { .id = 5u, .node_type = 5u, .left_id = 1u, .right_id = 3u, .target_id = 7u },
+            { .id = 6u, .node_type = 7u, .action_name = "And" },
+            { .id = 7u, .node_type = 7u, .action_name = "NotAnd" },
+            { .id = 8u, .node_type = 4u, .left_id = 2u, .right_id = 3u, .target_id = 6u },
+            { .id = 9u, .node_type = 5u, .left_id = 2u, .right_id = 3u, .target_id = 7u }
+        };
+        div_osiris_story_db_t graph = { .rete_graph = nodes, .parsed_rete_count = 9u };
+        div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
+        div_osi_rt_action_t acts[2];
+        CHECK(ort != NULL);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "NullEv", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        CHECK(div_osiris_rt_assert_fact(ort, "DB_Pop", "Hero", 42));
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "NullEv", NULL, 0, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "ParamEv", "Other", 7, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "NotAnd") == 0);
+        CHECK(div_osiris_rt_fire_event(ort, &graph, "ParamEv", "Hero", 42, acts, 2u) == 1u);
+        CHECK(strcmp(acts[0].action_name, "And") == 0);
+        free(ort);
+    }
+
+    {
+        div_osiris_rete_node_t nodes[] = {
             { .id = 1u, .node_type = 2u, .name = "Ev", .target_id = 3u },
             { .id = 2u, .node_type = 1u, .name = "UnsetFact" },
             { .id = 3u, .node_type = 6u, .name = "Opaque", .left_id = 1u, .right_id = 2u },

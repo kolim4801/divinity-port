@@ -520,7 +520,7 @@ const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, con
 static bool fact_active_for_node(const div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                  const div_osiris_rete_node_t *n,
                                  uint64_t plen, const uint8_t pdigest[32],
-                                 uint64_t slen, const uint8_t sdigest[32], int32_t arg)
+                                 uint64_t slen, const uint8_t sdigest[32], int32_t arg, bool ev_is_nullary)
 {
     bool checked_shared = false, has_non_nullary = false;
     for (uint32_t i = 0u; i < rt->fact_count; ++i) {
@@ -542,6 +542,8 @@ static bool fact_active_for_node(const div_osiris_runtime_t *rt, const div_osiri
         }
         if (n->arity_kind == 2u && f->active == FACT_NULLARY)
             continue;
+        if (ev_is_nullary)
+            return true;
         if (f->iarg0 == arg && f->sarg0_len == slen && !memcmp(f->sarg0_sha256, sdigest, 32u))
             return true;
     }
@@ -656,6 +658,7 @@ typedef struct {
     uint8_t ev_fk_mask;
     uint8_t ev_node_arity_mask;
     bool ev_empty_args;
+    bool ev_is_nullary;
     uint32_t prev_marks[512];
     union {
         struct {
@@ -829,7 +832,7 @@ static tri_t eval_node_tri(const div_osiris_runtime_t *rt, const div_osiris_stor
                 osi_ci_sha256(n->name, plen, pdigest);
                 bool active = ev_match ||
                               (sc->flags[f->idx] & F_MARK) != 0u ||
-                              (n->node_type == 1u && n->name[0] && fact_active_for_node(rt, db, n, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, arg));
+                              (n->node_type == 1u && n->name[0] && fact_active_for_node(rt, db, n, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, arg, sc->ev_is_nullary));
                 if (active) { result = TRI_TRUE; goto pop_frame; }
                 if (n->node_type == 2u && n->is_proc != 0u) {
                     f->stage = 4u;
@@ -1091,7 +1094,7 @@ static uint32_t run_rete_bfs(div_osiris_runtime_t *rt, const div_osiris_story_db
                     size_t plen = strlen(n->name);
                     uint8_t pdigest[32];
                     osi_ci_sha256(n->name, plen, pdigest);
-                    bind_active = fact_active_for_node(rt, db, n, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, iarg0);
+                    bind_active = fact_active_for_node(rt, db, n, (uint64_t)plen, pdigest, (uint64_t)slen, sdigest, iarg0, sc->ev_is_nullary);
                 }
             } else if (n->is_proc != 0u) {
                 bind_active = true;
@@ -1359,6 +1362,9 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb(div_osiris_runtime_t *rt, const 
         if (af == 0 || (inserted_slot != UINT32_MAX && saved_fact.active != FACT_INACTIVE))
             sc->ev_fk_mask = 0u;
     }
+    sc->ev_is_nullary = (((sc->ev_node_arity_mask & (1u << 1u)) != 0u) &&
+                         (sc->ev_fk_mask & ((1u << FACT_PARAM) | (1u << FACT_LEGACY))) == 0u) ||
+                        (sc->ev_fk_mask == (1u << FACT_NULLARY));
     uint32_t steps = 0u;
     size_t slen = sarg0 ? strlen(sarg0) : 0u;
     uint8_t sdigest[32];
