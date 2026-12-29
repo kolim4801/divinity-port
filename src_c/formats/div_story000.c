@@ -736,6 +736,26 @@ static bool story_ci_eq(const char *a, const char *b)
     return *a == *b;
 }
 
+static size_t story_utf8_valid_seq(const unsigned char *s, size_t rem)
+{
+    if (rem == 0u) return 0u;
+    unsigned char c0 = s[0];
+    if (c0 < 0x80u) return 1u;
+    if (c0 >= 0xC2u && c0 <= 0xDFu)
+        return (rem >= 2u && (s[1] & 0xC0u) == 0x80u) ? 2u : 0u;
+    if (c0 >= 0xE0u && c0 <= 0xEFu) {
+        if (rem < 3u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return 0u;
+        if ((c0 == 0xE0u && s[1] < 0xA0u) || (c0 == 0xEDu && s[1] >= 0xA0u)) return 0u;
+        return 3u;
+    }
+    if (c0 >= 0xF0u && c0 <= 0xF4u) {
+        if (rem < 4u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) return 0u;
+        if ((c0 == 0xF0u && s[1] < 0x90u) || (c0 == 0xF4u && s[1] >= 0x90u)) return 0u;
+        return 4u;
+    }
+    return 0u;
+}
+
 static bool rete_str_pool_add(char **pool, size_t *len, size_t *cap,
                               const char *src, size_t max_len, uint32_t *out_off)
 {
@@ -757,9 +777,21 @@ static bool rete_str_pool_add(char **pool, size_t *len, size_t *cap,
         *cap = ncap;
     }
     uint32_t off = (uint32_t)*len;
-    for (size_t i = 0u; i < n; ++i) {
+    for (size_t i = 0u; i < n; ) {
         unsigned char c = (unsigned char)src[i];
-        (*pool)[*len + i] = (c >= 32u && c <= 126u) ? (char)c : ' ';
+        if (c < 0x80u) {
+            (*pool)[*len + i] = (c >= 32u && c != 127u) ? (char)c : ' ';
+            ++i;
+        } else {
+            size_t seq = story_utf8_valid_seq((const unsigned char *)(src + i), n - i);
+            if (seq > 1u) {
+                memcpy((*pool) + *len + i, src + i, seq);
+                i += seq;
+            } else {
+                (*pool)[*len + i] = ' ';
+                ++i;
+            }
+        }
     }
     (*pool)[*len + n] = '\0';
     *len += need;

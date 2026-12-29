@@ -108,13 +108,47 @@ static bool node_is_event_src(const div_osiris_rete_node_t *n, const char *event
     return has_param || (has_nullary && empty_args);
 }
 
+static size_t osi_utf8_valid_seq(const unsigned char *s, size_t rem)
+{
+    if (rem == 0u) return 0u;
+    unsigned char c0 = s[0];
+    if (c0 < 0x80u) return 1u;
+    if (c0 >= 0xC2u && c0 <= 0xDFu)
+        return (rem >= 2u && (s[1] & 0xC0u) == 0x80u) ? 2u : 0u;
+    if (c0 >= 0xE0u && c0 <= 0xEFu) {
+        if (rem < 3u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return 0u;
+        if ((c0 == 0xE0u && s[1] < 0xA0u) || (c0 == 0xEDu && s[1] >= 0xA0u)) return 0u;
+        return 3u;
+    }
+    if (c0 >= 0xF0u && c0 <= 0xF4u) {
+        if (rem < 4u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) return 0u;
+        if ((c0 == 0xF0u && s[1] < 0x90u) || (c0 == 0xF4u && s[1] >= 0x90u)) return 0u;
+        return 4u;
+    }
+    return 0u;
+}
+
 static void osi_copy(char *dst, size_t cap, const char *src)
 {
     size_t i = 0u;
     if (!cap) return;
-    if (src) while (src[i] && i + 1u < cap) {
-        unsigned char c = (unsigned char)src[i];
-        dst[i++] = (c >= 32u && c <= 126u) ? (char)c : ' ';
+    if (src) {
+        size_t len = strlen(src);
+        while (i < len && i + 1u < cap) {
+            unsigned char c = (unsigned char)src[i];
+            if (c < 0x80u) {
+                dst[i++] = (c >= 32u && c != 127u) ? (char)c : ' ';
+                continue;
+            }
+            size_t seq = osi_utf8_valid_seq((const unsigned char *)(src + i), len - i);
+            if (seq > 1u) {
+                if (i + seq >= cap) break;
+                memcpy(dst + i, src + i, seq);
+                i += seq;
+            } else {
+                dst[i++] = ' ';
+            }
+        }
     }
     dst[i] = '\0';
 }

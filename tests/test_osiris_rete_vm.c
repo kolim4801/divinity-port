@@ -629,6 +629,82 @@ static void cb_flag(void *u, const char *f, int32_t v) { cb_log_t *l = u; l->fla
 static void cb_enemy(void *u, const char *n, const char *a) { cb_log_t *l = u; (void)n; (void)a; l->enemy_calls++; }
 static void cb_rete(void *u, const char *a) { cb_log_t *l = u; l->rete_calls++; (void)snprintf(l->last_action, sizeof(l->last_action), "%s", a); }
 
+static void check_utf8_dialog(void *u, const char *npc, const char *dialog)
+{
+    int *calls = u;
+    CHECK(strcmp(npc, "Grim\xC3\xB6re ") == 0);
+    CHECK(strcmp(dialog, "Caf\xC3\xA9 ") == 0);
+    ++*calls;
+}
+
+static void check_utf8_boundary(void *u, const div_osi_rt_action_t *act)
+{
+    int *calls = u;
+    for (size_t i = 0u; i < sizeof(act->arg0) - 2u; ++i) CHECK(act->arg0[i] == 'a');
+    CHECK(act->arg0[sizeof(act->arg0) - 2u] == '\0');
+    ++*calls;
+}
+
+static void check_utf8_invalid(void *u, const div_osi_rt_action_t *act)
+{
+    int *calls = u;
+    CHECK(strcmp(act->arg0, "   /   / /Caf\xC3\xA9") == 0);
+    ++*calls;
+}
+
+static void test_rete_utf8_arguments(void)
+{
+    div_osiris_rete_node_t nodes[] = {
+        { .id = 1u, .node_type = 2u, .target_id = 2u, .name = "NewHour" },
+        { .id = 2u, .node_type = 7u, .action_name = "StartDialog",
+          .action_arg0 = "Grim\xC3\xB6re\t", .action_arg1 = "Caf\xC3\xA9\x7F" }
+    };
+    static char strings[] = "\0StartDialog\0Grim\xC3\xB6re\t\0Caf\xC3\xA9\x7F";
+    div_osiris_rete_action_t actions[] = {
+        { .name_off = 1u, .arg0_off = 1u + sizeof("StartDialog"),
+          .arg1_off = 1u + sizeof("StartDialog") + sizeof("Grim\xC3\xB6re\t") }
+    };
+    static div_story_runtime_t rt;
+    const div_story_callbacks_t cbs = { .on_start_dialog = check_utf8_dialog };
+    int calls = 0;
+    rt.has_story_db = true;
+    rt.story_db.rete_graph = nodes; rt.story_db.parsed_rete_count = 2u;
+    CHECK(div_story_runtime_fire_event(&rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &calls) != DIV_OSI_RT_FIRE_OOM);
+    nodes[1].action_count = 1u;
+    rt.story_db.rete_actions = actions; rt.story_db.rete_action_count = 1u;
+    rt.story_db.rete_action_strings = strings; rt.story_db.rete_action_strings_len = sizeof(strings);
+    CHECK(div_story_runtime_fire_event(&rt, DIV_OSI_EV_NEW_HOUR, NULL, 0, 0, &cbs, &calls) != DIV_OSI_RT_FIRE_OOM);
+    CHECK(calls == 2);
+    {
+        static char invalid_strings[] = "\0StartDialog\0\xE0\x80\xAF/\xED\xA0\x80/\x80/Caf\xC3\xA9";
+        rt.story_db.rete_action_strings = invalid_strings;
+        rt.story_db.rete_action_strings_len = sizeof(invalid_strings);
+        actions[0].arg1_off = 0u;
+        static div_osiris_runtime_t ort;
+        int invalid_calls = 0;
+        CHECK(div_osiris_rt_fire_event_cb(&ort, &rt.story_db, "NewHour", NULL, 0,
+                                          check_utf8_invalid, &invalid_calls) == 1u);
+        CHECK(invalid_calls == 1);
+    }
+    {
+        char pool[1u + sizeof("StartDialog") + sizeof(((div_osi_rt_action_t *)0)->arg0) + 1u] = {0};
+        const size_t arg_off = 1u + sizeof("StartDialog");
+        memcpy(pool + 1u, "StartDialog", sizeof("StartDialog"));
+        memset(pool + arg_off, 'a', sizeof(((div_osi_rt_action_t *)0)->arg0) - 2u);
+        memcpy(pool + arg_off + sizeof(((div_osi_rt_action_t *)0)->arg0) - 2u, "\xC3\xB6", 3u);
+        actions[0].arg1_off = 0u;
+        rt.story_db.rete_action_strings = pool;
+        rt.story_db.rete_action_strings_len = sizeof(pool);
+        static div_osiris_runtime_t ort;
+        int boundary_calls = 0;
+        CHECK(div_osiris_rt_fire_event_cb(&ort, &rt.story_db, "NewHour", NULL, 0,
+                                          check_utf8_boundary, &boundary_calls) == 1u);
+        CHECK(boundary_calls == 1);
+    }
+    rt.has_story_db = false;
+    div_story_runtime_free(&rt);
+}
+
 int main(void)
 {
     {
@@ -681,6 +757,7 @@ int main(void)
 
     divinity_init();
     CHECK(div_ada_init(DIV_CAMPAIGN_DD1, DIV_RULE_CLASSIC, 1u) == DIV_OK);
+    test_rete_utf8_arguments();
     div_ada_osiris_reset();
 
     buf_t b;
