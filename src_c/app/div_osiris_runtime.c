@@ -150,7 +150,7 @@ static void osi_copy(char *dst, size_t cap, const char *src)
             }
         }
     }
-    dst[i] = '\0';
+    memset(dst + i, 0, cap - i);
 }
 
 static void osi_ci_sha256(const char *s, size_t len, uint8_t out[32])
@@ -349,7 +349,11 @@ div_status_t div_osiris_rt_serialize(const div_osiris_runtime_t *rt, uint8_t *ou
         const div_osi_rt_defdlg_t *d = &rt->defdlgs[i];
         if (d->active == 2u) { memset(p, 0, 105u); p += 105u; continue; }
         *p++ = d->active; memcpy(p, d->npc_sha256, 32u); p += 32u; put_le64(&p, d->npc_len);
-        memcpy(p, d->dialog_name, 64u); p += 64u;
+        const char *nul = memchr(d->dialog_name, '\0', 64u);
+        size_t dlen = nul ? (size_t)(nul - d->dialog_name) : 64u;
+        memcpy(p, d->dialog_name, dlen);
+        memset(p + dlen, 0, 64u - dlen);
+        p += 64u;
     }
     for (size_t i = 0u; i < 512u; ++i) put_le32(&p, rt->active_node_marks[i]);
     *out_len = total; return DIV_OK;

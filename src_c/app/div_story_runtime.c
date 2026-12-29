@@ -2143,6 +2143,7 @@ bool div_story_runtime_set_alias(div_story_runtime_t *rt, uint32_t map_id, uint3
                                      map_id, key_eid, world_instance_id, npc_index)) {
             entry->entity_id = key_eid;
             memmove(entry->osiris_name, osiris_name, osiris_len + 1u);
+            memset(entry->osiris_name + osiris_len, 0, sizeof(entry->osiris_name) - osiris_len);
             return true;
         }
     }

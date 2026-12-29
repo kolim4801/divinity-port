@@ -2038,6 +2038,28 @@ int main(void)
     }
 
     {
+        div_osiris_runtime_t *first = calloc(1u, sizeof(*first));
+        div_osiris_runtime_t *second = calloc(1u, sizeof(*second));
+        CHECK(first != NULL && second != NULL);
+        CHECK(div_osiris_rt_set_default_dialog(first, "Npc", "LongDialogName_Before_Overwrite"));
+        CHECK(div_osiris_rt_set_default_dialog(first, "Npc", "Short"));
+        CHECK(div_osiris_rt_set_default_dialog(second, "Npc", "Short"));
+        size_t first_size = 0u, second_size = 0u, written = 0u;
+        CHECK(div_osiris_rt_serialize(first, NULL, 0u, &first_size) == DIV_OK);
+        CHECK(div_osiris_rt_serialize(second, NULL, 0u, &second_size) == DIV_OK);
+        CHECK(first_size == second_size);
+        uint8_t *first_bytes = malloc(first_size), *second_bytes = malloc(second_size);
+        CHECK(first_bytes != NULL && second_bytes != NULL);
+        CHECK(div_osiris_rt_serialize(first, first_bytes, first_size, &written) == DIV_OK && written == first_size);
+        CHECK(div_osiris_rt_serialize(second, second_bytes, second_size, &written) == DIV_OK && written == second_size);
+        CHECK(memcmp(first_bytes, second_bytes, first_size) == 0);
+        free(first_bytes);
+        free(second_bytes);
+        free(first);
+        free(second);
+    }
+
+    {
         div_osiris_runtime_t *ort = calloc(1u, sizeof(*ort));
         div_osiris_runtime_t *dst = calloc(1u, sizeof(*dst));
         CHECK(ort != NULL && dst != NULL);
