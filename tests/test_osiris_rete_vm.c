@@ -2212,6 +2212,30 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
         n[5].right_id = 5u;
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 1u);
+
+        /* Compare the legacy digest with matching and unrelated plaintext. */
+        char strings[] = "\0ABC\0xyz";
+        g.rete_action_strings = strings;
+        g.rete_action_strings_len = sizeof(strings);
+        n[5].right_id = 3u;
+        n[2].relop_lcol = 0u;
+        n[2].relop_rval = (div_osiris_val_t){ .kind = DIV_OSI_VAL_STR, .str_off = 1u };
+        for (uint8_t op = 0u; op <= 3u; ++op) {
+            bool inclusive = op == 1u || op == 3u; /* <= or >= */
+            n[2].relop_op = op;
+            n[5].node_type = 4u; /* And */
+            CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == (inclusive ? 1u : 0u));
+            n[5].node_type = 5u; /* NotAnd */
+            CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == (inclusive ? 0u : 1u));
+        }
+        n[2].relop_rval.str_off = 5u;
+        for (uint8_t op = 1u; op <= 3u; op += 2u) {
+            n[2].relop_op = op;
+            n[5].node_type = 4u;
+            CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 0u);
+            n[5].node_type = 5u;
+            CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, NULL, NULL) == 0u);
+        }
     }
     {
         div_osiris_rete_node_t n[] = {

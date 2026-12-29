@@ -1709,15 +1709,17 @@ static div_osi_query_res_t val_cmp(const osi_val_t *a, const osi_val_t *b, uint8
         }
         cmp = 0;
     } else if ((a->kind == DIV_OSI_VAL_DIGEST && b->kind == DIV_OSI_VAL_STR) || (b->kind == DIV_OSI_VAL_DIGEST && a->kind == DIV_OSI_VAL_STR)) {
-        if (op == 4u || op == 5u) {
-            const osi_val_t *dv = a->kind == DIV_OSI_VAL_DIGEST ? a : b;
-            const osi_val_t *sv = a->kind == DIV_OSI_VAL_STR ? a : b;
-            const char *s = sv->str ? sv->str : "";
-            size_t sl = strlen(s); uint8_t d[32]; osi_ci_sha256(s, sl, d);
-            bool eq = (dv->digest_len == (uint64_t)sl && dv->digest && memcmp(dv->digest, d, 32u) == 0);
-            return (op == 4u ? eq : !eq) ? DIV_OSI_Q_TRUE : DIV_OSI_Q_FALSE;
+        const osi_val_t *dv = a->kind == DIV_OSI_VAL_DIGEST ? a : b;
+        const osi_val_t *sv = a->kind == DIV_OSI_VAL_STR ? a : b;
+        const char *s = sv->str ? sv->str : "";
+        size_t sl = strlen(s); uint8_t d[32]; osi_ci_sha256(s, sl, d);
+        bool eq = (dv->digest_len == (uint64_t)sl && dv->digest && memcmp(dv->digest, d, 32u) == 0);
+        if (!eq) {
+            if (op == 4u) return DIV_OSI_Q_FALSE;
+            if (op == 5u) return DIV_OSI_Q_TRUE;
+            return DIV_OSI_Q_UNKNOWN;
         }
-        return DIV_OSI_Q_UNKNOWN;
+        cmp = 0;
     } else return DIV_OSI_Q_UNKNOWN;
     bool result;
     switch (op) {
