@@ -185,6 +185,14 @@ typedef struct {
     int32_t status;
 } div_osiris_quest_event_bind_t;
 
+typedef enum { DIV_OSI_VAL_NONE = 0, DIV_OSI_VAL_INT = 1, DIV_OSI_VAL_FLOAT = 2, DIV_OSI_VAL_STR = 3 } div_osiris_val_kind_t;
+typedef struct { uint8_t kind; uint8_t pad[3]; int32_t i32; float f32; uint32_t str_off; } div_osiris_val_t;
+typedef struct { uint8_t col; uint8_t pad[3]; div_osiris_val_t val; } div_osiris_adapter_const_t;
+typedef struct { uint32_t id; uint32_t const_offset; uint8_t const_count; uint8_t o2i_len; uint8_t i2o_len; uint8_t pad; uint32_t o2i_offset; uint32_t i2o_offset; } div_osiris_adapter_t;
+typedef struct { uint32_t val_offset; uint8_t col_count; uint8_t pad[3]; } div_osiris_init_fact_t;
+typedef struct { uint32_t id; uint8_t arity; uint8_t pad[3]; uint32_t fact_offset; uint32_t fact_count; } div_osiris_init_db_t;
+typedef struct { uint8_t is_var; uint8_t var_slot; uint8_t pad[2]; div_osiris_val_t val; } div_osiris_rete_action_arg_t;
+
 typedef struct {
     uint32_t name_off;
     uint32_t arg0_off;
@@ -192,11 +200,12 @@ typedef struct {
     int32_t iarg;
     uint8_t has_iarg;
     uint8_t reserved[3];
+    uint32_t arg_offset;
+    uint8_t arg_count;
+    uint8_t arg_pad[3];
 } div_osiris_rete_action_t;
 
-/* v4.0 decodes event/DB/proc/And/NotAnd/Rule topology; RelOp (6)
- * relational operands/adapter column bindings and named external Builtin
- * queries (3) are opaque predicates evaluated with 3-valued Kleene logic. */
+/* v4.1 parses topology, adapter bindings, RelOp operands and rule arguments. */
 typedef struct {
     uint32_t id;
     uint8_t node_type; /* 1=DB/Query, 2=Event/Proc, 3=Builtin, 4=And, 5=NotAnd, 6=RelOp, 7=Rule, 8=Special */
@@ -216,6 +225,10 @@ typedef struct {
     uint8_t action_pad[3];
     uint32_t action_offset;
     uint32_t action_count;
+    uint8_t node_arity, has_relop, relop_op, relop_lcol, relop_rcol;
+    uint8_t relop_pad[3];
+    uint32_t left_adapter_id, right_adapter_id;
+    div_osiris_val_t relop_lval, relop_rval;
 } div_osiris_rete_node_t;
 
 typedef struct {
@@ -231,6 +244,14 @@ typedef struct {
     uint32_t rete_action_count;
     char *rete_action_strings;
     size_t rete_action_strings_len;
+    div_osiris_rete_action_arg_t *rete_action_args; uint32_t rete_action_arg_count;
+    div_osiris_adapter_t *adapters; uint32_t adapter_count;
+    div_osiris_adapter_const_t *adapter_consts; uint32_t adapter_const_count;
+    uint8_t *adapter_o2i; uint32_t adapter_o2i_count;
+    uint8_t *adapter_i2o; uint32_t adapter_i2o_count;
+    div_osiris_init_db_t *init_dbs; uint32_t init_db_count;
+    div_osiris_init_fact_t *init_facts; uint32_t init_fact_count;
+    div_osiris_val_t *init_fact_vals; uint32_t init_fact_val_count;
     uint32_t goal_count;
     div_osiris_goal_record_t *goals;
     uint32_t call_count;
@@ -289,7 +310,10 @@ div_status_t div_story000_parse_compiled(const uint8_t *buf, size_t len,
 void div_story000_compiled_free(div_osiris_compiled_story_t *story);
 /* Parses story.000 header, identifiers, function descriptors, AND the complete goal/action
  * table (DD1: 478 goals / 5882 actions, BD: 157 goals / 620 actions), populating fast lookup
- * indices for DefaultDialog/DefaultNpcDialog, traders, quest events, alignments, and HP. */
+ * indices for DefaultDialog/DefaultNpcDialog, traders, quest events, alignments, and HP.
+ * v4.1 strictly parses retail RETE preambles (authoritative node count), nodes (62B
+ * And/NotAnd, RelOp operands, Rule action args and tail), Adapters, and Initial DB tuples;
+ * incomplete pre-v4.1 stub headers with section_nc == 0 followed by nodes are rejected. */
 div_status_t div_story000_parse_full(const uint8_t *buf, size_t len,
                                      div_osiris_story_db_t *out_db);
 void div_story000_db_free(div_osiris_story_db_t *db);

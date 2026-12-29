@@ -397,8 +397,8 @@ static void build_synthetic_story(buf_t *b)
     put_xstr(b, "DefaultDialog");
     put_u32(b, 1u); put_u8(b, 0u);
 
-    /* Dummy RETE bytes between funcs and goals */
-    put_u32(b, 0x11223344u);
+    /* Empty retail RETE section between funcs and goals */
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u);
 
     /* Goal table: 2 goals */
     put_u32(b, 2u);
@@ -470,6 +470,7 @@ static void build_synthetic_story(buf_t *b)
     put_u32(b, 0u);
 }
 
+/* Fixtures emit the complete retail RETE preamble count, Rule tail, and empty Adapter/DB counts required by v4.1. */
 static void build_proc_story(buf_t *b)
 {
     put_story_header(b);
@@ -486,7 +487,7 @@ static void build_proc_story(buf_t *b)
         put_xstr(b, names[i]);
         put_u32(b, 0u); /* tail count */
     }
-    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u); /* RETE preamble */
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 3u); /* RETE preamble */
     for (uint32_t i = 0u; i < 2u; ++i) {
         put_u8(b, 2u); put_u32(b, i + 1u); put_u32(b, 0u);
         put_xstr(b, names[i]);
@@ -501,9 +502,61 @@ static void build_proc_story(buf_t *b)
     put_u32(b, 1u); put_xstr(b, "ProcAction");
     put_u8(b, 1u); put_u8(b, 0u); put_u8(b, 1u); put_u32(b, 0u);
 
+    put_u8(b, 0u); put_u32(b, 0u); /* Rule tail */
+    put_u32(b, 0u); put_u32(b, 0u); /* Adapter and DB tables */
     put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "ProcGoal");
     put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
     put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u); /* init, exit, trailer */
+}
+
+static void build_v41_story(buf_t *b, uint32_t truncate)
+{
+    put_story_header(b);
+    put_u32(b, 0u); put_u32(b, 1u); put_u32(b, 6u);
+    for (uint32_t i = 0u; i < 8u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u); put_u8(b, 1u);
+    for (uint32_t i = 0u; i < 16u; ++i) put_u8(b, 0u);
+    put_xstr(b, "Event"); put_u32(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 6u);
+    for (uint32_t i = 1u; i <= 3u; ++i) {
+        put_u8(b, (uint8_t)i); put_u32(b, i); put_u32(b, 0u); put_xstr(b, "Node");
+        put_u8(b, (uint8_t)i); if (i != 3u) put_u32(b, 0u);
+    }
+    put_u8(b, 4u); put_u32(b, 4u); put_u32(b, 0u); put_xstr(b, "And");
+    put_u32(b, 5u); put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 1u);
+    put_u32(b, 2u); put_u32(b, 1u); put_u32(b, 2u);
+    for (uint32_t i = 28u; i < 62u; ++i) put_u8(b, 0u);
+    put_u8(b, 6u); put_u32(b, 5u); put_u32(b, 0u); put_xstr(b, "Rel");
+    put_u32(b, 6u); put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 4u); put_u32(b, 1u);
+    for (uint32_t i = 20u; i < 37u; ++i) put_u8(b, 0u);
+    put_u8(b, 2u); put_u8(b, 3u);
+    put_u8(b, 0x30u); put_u32(b, 1u); put_u32(b, 42u);
+    put_u8(b, 0x30u); put_u32(b, 2u); put_u32(b, 0x3fc00000u); put_u32(b, 4u);
+    put_u8(b, 7u); put_u32(b, 6u); put_u32(b, 0u); put_xstr(b, "Rule");
+    for (uint32_t i = 0u; i < 12u; ++i) put_u8(b, 0u);
+    put_u32(b, 5u); put_u32(b, 1u);
+    for (uint32_t i = 20u; i < 37u; ++i) put_u8(b, 0u);
+    put_u32(b, 1u); put_xstr(b, "Action"); put_u8(b, 1u); put_u8(b, 1u);
+    put_u8(b, 1u); put_u8(b, 0x30u); put_u32(b, 1u); put_u32(b, 7u);
+    put_u8(b, 0u); put_u8(b, 0u); put_u8(b, 1u); put_u8(b, 9u); put_u8(b, 0u); put_u8(b, 1u);
+    put_u8(b, 1u); put_u32(b, 0u);
+    put_u8(b, 0u); put_u32(b, 0u);
+    size_t tables = b->len;
+    put_u32(b, 2u); put_u32(b, 1u); put_u8(b, 1u); put_u8(b, 2u);
+    put_u8(b, 0x30u); put_u32(b, 1u); put_u32(b, 99u);
+    put_u8(b, 12u); for (uint32_t i = 0u; i < 12u; ++i) put_u8(b, (uint8_t)i);
+    put_u8(b, 2u); put_u8(b, 0u); put_u8(b, 1u); put_u8(b, 2u); put_u8(b, 3u);
+    put_u32(b, 2u); put_u8(b, 0u); put_u8(b, 0u); put_u8(b, 0u);
+    put_u32(b, 1u); put_u32(b, 1u); put_u8(b, 3u);
+    put_u32(b, 1u); put_u32(b, 2u); put_u32(b, 3u); put_u32(b, 1u); put_u8(b, 3u);
+    put_u8(b, 0x30u); put_u32(b, 1u); put_u32(b, 17u);
+    put_u8(b, 0x30u); put_u32(b, 2u); put_u32(b, 0x40200000u);
+    put_u8(b, 0x30u); put_u32(b, 5u); put_xstr(b, "hello");
+    if (truncate == 1u) b->len = tables + 6u;
+    if (truncate == 2u) --b->len;
+    put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "Goal");
+    put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
+    put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u);
 }
 
 static void build_action_arg_story(buf_t *b, bool phantom_header)
@@ -514,7 +567,7 @@ static void build_action_arg_story(buf_t *b, bool phantom_header)
     put_u32(b, 1u); put_u8(b, 1u);
     for (uint32_t i = 0u; i < 16u; ++i) put_u8(b, 0u);
     put_xstr(b, "OpenEv"); put_u32(b, 0u);
-    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 2u);
     put_u8(b, 2u); put_u32(b, 1u); put_u32(b, 0u);
     put_xstr(b, "OpenEv"); put_u8(b, 0u); put_u32(b, 1u);
     put_u32(b, 2u); put_u32(b, 0u); put_u32(b, 0u);
@@ -536,6 +589,8 @@ static void build_action_arg_story(buf_t *b, bool phantom_header)
         put_u8(b, 1u); put_u8(b, 0u); put_u8(b, 0u);
     }
     put_u8(b, 1u); put_u32(b, 0u);
+    put_u8(b, 0u); put_u32(b, 0u); /* Rule tail */
+    put_u32(b, 0u); put_u32(b, 0u); /* Adapter and DB tables */
     put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "Goal");
     put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
     put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u);
@@ -549,7 +604,7 @@ static void build_partial_action_arg_story(buf_t *b, uint32_t mode)
     put_u32(b, 1u); put_u8(b, 1u);
     for (uint32_t i = 0u; i < 16u; ++i) put_u8(b, 0u);
     put_xstr(b, "OpenEv"); put_u32(b, 0u);
-    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 3u);
     put_u8(b, 2u); put_u32(b, 1u); put_u32(b, 0u);
     put_xstr(b, "OpenEv"); put_u8(b, 0u); put_u32(b, 1u);
     put_u32(b, 3u); put_u32(b, 0u); put_u32(b, 0u);
@@ -573,6 +628,8 @@ static void build_partial_action_arg_story(buf_t *b, uint32_t mode)
         }
     }
     put_u8(b, 1u); put_u32(b, 0u);
+    put_u8(b, 0u); put_u32(b, 0u); /* Rule tail */
+    put_u32(b, 0u); put_u32(b, 0u); /* Adapter and DB tables */
     put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "Goal");
     put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
     put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u);
@@ -586,7 +643,7 @@ static void build_multi_action_story(buf_t *b)
     put_u32(b, 1u); put_u8(b, 1u);
     for (uint32_t i = 0u; i < 16u; ++i) put_u8(b, 0u);
     put_xstr(b, "OpenEv"); put_u32(b, 0u);
-    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 0u);
+    put_u8(b, 1u); put_u32(b, 0u); put_u32(b, 2u);
     put_u8(b, 2u); put_u32(b, 1u); put_u32(b, 0u);
     put_xstr(b, "OpenEv"); put_u8(b, 0u); put_u32(b, 1u);
     put_u32(b, 2u); put_u32(b, 0u); put_u32(b, 0u);
@@ -605,6 +662,8 @@ static void build_multi_action_story(buf_t *b)
     put_u8(b, 0u); put_u8(b, 0x30u); put_u32(b, 1u); put_u32(b, 1u);
     put_u8(b, 1u); put_u8(b, 0u); put_u8(b, 0u);
     put_u8(b, 1u); put_u32(b, 0u);
+    put_u8(b, 0u); put_u32(b, 0u); /* Rule tail */
+    put_u32(b, 0u); put_u32(b, 0u); /* Adapter and DB tables */
     put_u32(b, 1u); put_u32(b, 1u); put_xstr(b, "Goal");
     put_u8(b, 0u); put_u32(b, 0u); put_u32(b, 0u); put_u8(b, 0u);
     put_u32(b, 0u); put_u32(b, 0u); put_u32(b, 0u);
@@ -1751,6 +1810,30 @@ int main(void)
         CHECK(div_osiris_rt_fire_event(&ort, &graph, "NegDia", NULL, 0, acts, 1u) == 1u &&
               strcmp(acts[0].action_name, "SavedRule") == 0);
         free(nodes);
+    }
+
+    {
+        for (uint32_t trunc = 0u; trunc < 3u; ++trunc) {
+            buf_t story; build_v41_story(&story, trunc);
+            div_osiris_story_db_t graph = {0};
+            div_status_t st = div_story000_parse_full(story.data, story.len, &graph);
+            CHECK(st == (trunc ? DIV_ERR_INVALID : DIV_OK));
+            if (!trunc) {
+                CHECK(graph.parsed_rete_count == 6u);
+                CHECK(graph.rete_graph[0].node_arity == 1u && graph.rete_graph[1].node_arity == 2u && graph.rete_graph[2].node_arity == 3u);
+                CHECK(graph.rete_graph[3].right_id == 2u && graph.rete_graph[3].left_adapter_id == 1u && graph.rete_graph[3].right_adapter_id == 2u);
+                CHECK(graph.rete_graph[4].has_relop && graph.rete_graph[4].relop_op == 4u && graph.rete_graph[4].relop_lcol == 2u && graph.rete_graph[4].relop_rcol == 3u);
+                CHECK(graph.rete_graph[4].relop_lval.i32 == 42 && graph.rete_graph[4].relop_rval.f32 == 1.5f);
+                CHECK(graph.rete_graph[5].left_adapter_id == 1u && graph.rete_actions[0].arg_count == 1u);
+                CHECK(graph.rete_action_args[0].is_var == 1u && graph.rete_action_args[0].var_slot == 9u);
+                CHECK(graph.adapter_count == 2u && graph.adapters[0].o2i_len == 12u && graph.adapter_o2i[11] == 11u && graph.adapter_i2o_count == 4u);
+                CHECK(graph.adapter_consts[0].col == 2u && graph.adapter_consts[0].val.i32 == 99);
+                CHECK(graph.init_db_count == 1u && graph.init_fact_count == 1u && graph.init_fact_val_count == 3u);
+                CHECK(graph.init_fact_vals[0].i32 == 17 && graph.init_fact_vals[1].f32 == 2.5f);
+                CHECK(strcmp(graph.rete_action_strings + graph.init_fact_vals[2].str_off, "hello") == 0);
+            }
+            div_story000_db_free(&graph); free(story.data);
+        }
     }
 
     {
