@@ -577,6 +577,7 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
     if (!rt || !pred || !pred[0] || rt->fact_count > DIV_OSI_RT_MAX_FACTS) return -1;
     if (active_kind == FACT_NULLARY) { sarg0 = NULL; iarg0 = 0; }
     size_t plen = strlen(pred), slen = sarg0 ? strlen(sarg0) : 0u;
+    if (slen >= DIV_OSI_RT_FACT_STR_CAP) return -1;
     bool is_empty_str = (sarg0 != NULL && slen == 0u);
     uint8_t pdigest[32], sdigest[32];
     osi_ci_sha256(pred, plen, pdigest); osi_ci_sha256(sarg0, slen, sdigest);
@@ -606,7 +607,7 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
                     (f->active == FACT_NULLARY || (f->active == FACT_LEGACY &&
                      ((f->sarg0_len == 0u && f->iarg0 == 0) || nullary_only)))) ||
                    (active_kind == FACT_PARAM && (f->active == FACT_PARAM || f->active == FACT_LEGACY) && tuple_match)) {
-            if (store_str && out_rollback_slot && slen && !f->sarg0_off && slen < DIV_OSI_RT_FACT_STR_CAP) {
+            if (store_str && out_rollback_slot && slen && !f->sarg0_off) {
                 if (out_saved) *out_saved = *f;
                 *out_rollback_slot = i;
                 fact_store_sarg0(rt, i, sarg0);
@@ -635,7 +636,7 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
                 rt->facts[idx].sarg0_off = FACT_SARG0_EMPTY_AND_ZERO;
                 return 1;
             }
-            if (store_str && out_rollback_slot && slen && !rt->facts[idx].sarg0_off && slen < DIV_OSI_RT_FACT_STR_CAP) {
+            if (store_str && out_rollback_slot && slen && !rt->facts[idx].sarg0_off) {
                 if (out_saved) *out_saved = rt->facts[idx];
                 *out_rollback_slot = idx;
                 fact_store_sarg0(rt, idx, sarg0);
@@ -3308,7 +3309,7 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb_q(div_osiris_runtime_t *rt, cons
     memcpy(sc->prev_marks, rt->active_node_marks, sizeof(sc->prev_marks));
     if (fk != FACT_INACTIVE) {
         int af = assert_fact_slot(rt, event_name, sarg0, iarg0, fk,
-                                  fk == FACT_NULLARY && !db_has_non_nullary_node(db, event_name), relational,
+                                  fk == FACT_NULLARY && !db_has_non_nullary_node(db, event_name), true,
                                   &rollback_slot, &saved_fact, &inserted_new);
         if (af < 0) {
             if (rollback_slot != UINT32_MAX) rt->facts[rollback_slot] = saved_fact;

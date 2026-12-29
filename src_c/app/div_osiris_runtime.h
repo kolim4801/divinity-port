@@ -98,7 +98,7 @@ const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, con
  * satisfy nullary (arity 0) DB nodes as well as empty-tuple lookups; non-empty
  * args assert a parameterized (arity > 0) fact and do not satisfy nullary
  * (arity 0) DB nodes. Returns false without mutating rt if the fact is already
- * present or fact storage is full. */
+ * present, fact storage is full, or sarg0 length >= DIV_OSI_RT_FACT_STR_CAP. */
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0);
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
 /* Propositional 3-valued Kleene RETE evaluation treats RelOp and named external
@@ -106,14 +106,16 @@ bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
  * input is proven TRI_FALSE. Parentless named Builtins yield TRI_UNKNOWN so
  * NotAnd does not falsely fire. */
 /* Returns DIV_OSI_RT_FIRE_OOM without modifying rt or invoking callbacks if scratch
- * allocation fails or persistent DB fact storage is full. Transient non-DB events
- * still evaluate and invoke callbacks without evicting active facts. */
+ * allocation fails, persistent DB fact storage is full, or a persistent DB fact
+ * string reaches DIV_OSI_RT_FACT_STR_CAP. Transient non-DB events still evaluate
+ * and invoke callbacks without evicting active facts. */
 uint32_t div_osiris_rt_fire_event_cb(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                      const char *event_name, const char *sarg0, int32_t iarg0,
                                      void (*on_action)(void *user, const div_osi_rt_action_t *act), void *user);
 /* Returns DIV_OSI_RT_FIRE_OOM without modifying rt or invoking callbacks if scratch
- * allocation fails or persistent DB fact storage is full. Transient non-DB events
- * still evaluate and invoke callbacks without evicting active facts. */
+ * allocation fails, persistent DB fact storage is full, or a persistent DB fact
+ * string reaches DIV_OSI_RT_FACT_STR_CAP. Transient non-DB events still evaluate
+ * and invoke callbacks without evicting active facts. */
 uint32_t div_osiris_rt_fire_event(div_osiris_runtime_t *rt, const div_osiris_story_db_t *db,
                                   const char *event_name, const char *sarg0, int32_t iarg0,
                                   div_osi_rt_action_t *out_actions, uint32_t max_actions);
