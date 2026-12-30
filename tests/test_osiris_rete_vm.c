@@ -1964,6 +1964,88 @@ static void test_relational_queries(void)
         CHECK(memcmp(ctx.last_digest, rt.facts[0].sarg0_sha256, 32u) == 0);
     }
     {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 1u, .name = "DB_Gate" },
+            { .id = 2u, .node_type = 3u, .name = "Time", .left_id = 1u },
+            { .id = 3u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 4u, .node_type = 4u, .left_id = 2u, .right_id = 3u },
+            { .id = 5u, .node_type = 7u, .left_id = 4u, .action_name = "Fire" },
+            { .id = 6u, .node_type = 3u, .name = "UnknownBuiltin" }
+        };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 6u };
+        div_osi_rt_action_t acts[1];
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, short_time_cb, NULL) == 0u);
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_Gate", NULL, 0));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, short_time_cb, NULL) == 1u);
+
+        n[3].node_type = 5u; n[3].left_id = 3u; n[3].right_id = 2u;
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, short_time_cb, NULL) == 1u);
+        n[1].left_id = 6u;
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, short_time_cb, NULL) == 0u);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 1u, .ref = 1u, .node_arity = 2u, .name = "DB_Seed" },
+            { .id = 2u, .node_type = 3u, .name = "IntegerSum", .left_id = 1u },
+            { .id = 3u, .node_type = 3u, .name = "IntegerProduct", .left_id = 2u, .left_adapter_id = 1u },
+            { .id = 4u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 5u, .node_type = 4u, .left_id = 4u, .right_id = 3u, .right_adapter_id = 2u },
+            { .id = 6u, .node_type = 7u, .left_id = 5u, .action_count = 1u }
+        };
+        uint8_t map[] = { 255u, 255u, 0u, 255u, 255u, 0u };
+        div_osiris_adapter_t adapters[] = {
+            { .id = 1u, .o2i_len = 3u },
+            { .id = 2u, .o2i_offset = 3u, .o2i_len = 3u, .const_count = 1u }
+        };
+        div_osiris_adapter_const_t constant = { .col = 1u, .val = { .kind = DIV_OSI_VAL_INT, .i32 = 4 } };
+        div_osiris_init_db_t init = { .id = 1u, .arity = 2u, .fact_count = 1u };
+        div_osiris_init_fact_t fact = { .col_count = 2u };
+        div_osiris_val_t vals[] = { { .kind = DIV_OSI_VAL_INT, .i32 = 2 },
+                                   { .kind = DIV_OSI_VAL_INT, .i32 = 3 } };
+        char strings[] = "\0Fire\0";
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 1u };
+        div_osiris_rete_action_arg_t arg = { .is_var = 1u, .var_slot = 0u };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 6u,
+            .adapters = adapters, .adapter_count = 2u, .adapter_o2i = map, .adapter_o2i_count = 6u,
+            .adapter_consts = &constant, .adapter_const_count = 1u,
+            .init_dbs = &init, .init_db_count = 1u, .init_facts = &fact, .init_fact_count = 1u,
+            .init_fact_vals = vals, .init_fact_val_count = 2u,
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = &arg,
+            .rete_action_arg_count = 1u, .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
+        div_osi_rt_action_t acts[1];
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, short_time_cb, NULL) == 1u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_INT && acts[0].args[0].i32 == 20);
+
+        n[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 3u, .name = "Time" };
+        n[1] = (div_osiris_rete_node_t){ .id = 2u, .node_type = 3u, .name = "IntegerSum", .left_id = 1u };
+        n[4].right_id = 2u;
+        constant.val.i32 = 3;
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, short_time_cb, NULL) == 1u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_INT && acts[0].args[0].i32 == 15);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 1u, .node_arity = 1u, .name = "DB_A" },
+            { .id = 2u, .node_type = 1u, .node_arity = 1u, .name = "DB_B" },
+            { .id = 3u, .node_type = 3u, .name = "Time", .left_id = 1u, .right_id = 2u,
+              .left_adapter_id = 1u, .right_adapter_id = 1u },
+            { .id = 4u, .node_type = 7u, .left_id = 3u, .action_name = "Fire" }
+        };
+        uint8_t map[] = { 1u };
+        div_osiris_adapter_t adapter = { .id = 1u, .o2i_len = 1u };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 4u,
+            .adapters = &adapter, .adapter_count = 1u, .adapter_o2i = map, .adapter_o2i_count = 1u };
+        div_osi_rt_action_t acts[1];
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_A", "a", 0, acts, 1u, short_time_cb, NULL) == 0u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_B", "b", 0, acts, 1u, short_time_cb, NULL) == 0u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_B", "a", 0, acts, 1u, short_time_cb, NULL) == 1u);
+    }
+    {
         div_osiris_rete_node_t nodes[37] = {0};
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "DB_Rollback" };
         for (uint32_t i = 1u; i <= 35u; ++i) {
