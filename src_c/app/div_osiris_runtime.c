@@ -802,7 +802,6 @@ static bool fact_save_slot(const div_osiris_runtime_t *rt, uint32_t slot, const 
 }
 
 static int fact_enrich_duplicate(div_osiris_runtime_t *rt, uint32_t slot, const char *sarg0, size_t slen,
-                                 bool allow_long_digest_fallback,
                                  uint32_t *out_rollback_slot, div_osi_rt_fact_t *out_saved,
                                  char *out_saved_sarg0,
                                  char **out_saved_pool_bytes, uint32_t *out_saved_pool_off,
@@ -810,8 +809,10 @@ static int fact_enrich_duplicate(div_osiris_runtime_t *rt, uint32_t slot, const 
 {
     const div_osi_rt_fact_t *f = &rt->facts[slot];
     if (!sarg0 || slen == 0u || f->sarg0_off != 0u || !out_rollback_slot) return 0;
-    if (!fact_prepare_sarg0(rt, 0u, sarg0, slen))
-        return (allow_long_digest_fallback && slen >= DIV_OSI_RT_FACT_STR_CAP) ? 0 : -1;
+    /* Reasserting an already-present digest-only fact (e.g. from DVOS2) needs no
+     * new slot; skip optional plaintext enrichment if pool/serial budget is full
+     * rather than aborting relational event dispatch. */
+    if (!fact_prepare_sarg0(rt, 0u, sarg0, slen)) return 0;
     if (!fact_save_slot(rt, slot, sarg0, slen, out_rollback_slot, out_saved, out_saved_sarg0,
                         out_saved_pool_bytes, out_saved_pool_off, out_saved_pool_len)) return -1;
     fact_write_sarg0(rt, slot, sarg0, slen);
@@ -893,7 +894,6 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
                 return 1;
             }
             return fact_enrich_duplicate(rt, i, store_str ? sarg0 : NULL, slen,
-                                         allow_long_digest_fallback,
                                          out_rollback_slot, out_saved, out_saved_sarg0,
                                          out_saved_pool_bytes, out_saved_pool_off, out_saved_pool_len);
         }
@@ -916,7 +916,6 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
                 return 1;
             }
             return fact_enrich_duplicate(rt, idx, store_str ? sarg0 : NULL, slen,
-                                         allow_long_digest_fallback,
                                          out_rollback_slot, out_saved, out_saved_sarg0,
                                          out_saved_pool_bytes, out_saved_pool_off, out_saved_pool_len);
         }

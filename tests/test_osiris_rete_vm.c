@@ -1151,8 +1151,23 @@ static void test_fact_pool_boundary(div_osiris_runtime_t *rt, div_osiris_runtime
     CHECK(rt->fact_sarg0_long_used == capacity);
     CHECK(memcmp(rt->fact_sarg0_long, text, capacity) == 0);
     memcpy(dst, rt, sizeof(*rt));
-    CHECK(div_osiris_rt_fire_event(rt, &rel_db, "DB_Extra", long_arg, 0, NULL, 0u) == DIV_OSI_RT_FIRE_OOM);
+    /* The DVOS2 digest-only fact already exists; a full pool skips optional
+     * enrichment, so dispatch returns 0 and leaves its slot and runtime unchanged. */
+    CHECK(div_osiris_rt_fire_event(rt, &rel_db, "DB_Extra", long_arg, 0, NULL, 0u) == 0u);
     CHECK(memcmp(rt, dst, sizeof(*rt)) == 0);
+    div_osiris_rete_node_t rel_ev_nodes[] = {
+        { .id = 1u, .node_type = 1u, .node_arity = 1u, .name = "DB_Extra" },
+        { .id = 2u, .node_type = 2u, .node_arity = 1u, .name = "DB_Extra" },
+        { .id = 3u, .node_type = 7u, .left_id = 2u, .action_name = "Dispatched" }
+    };
+    div_osiris_story_db_t rel_ev_db = { .rete_graph = rel_ev_nodes, .parsed_rete_count = 3u,
+        .adapters = &adapter, .adapter_count = 1u };
+    div_osi_rt_action_t ev_act = {0};
+    CHECK(div_osiris_rt_fire_event(rt, &rel_ev_db, "DB_Extra", long_arg, 0, &ev_act, 1u) == 1u);
+    CHECK(strcmp(ev_act.action_name, "Dispatched") == 0);
+    CHECK(rt->fact_count == 3u && rt->facts[1].sarg0_off == 0u);
+    CHECK(rt->fact_sarg0_long_used == capacity);
+    CHECK(memcmp(rt->fact_sarg0_long, text, capacity) == 0);
     CHECK(div_osiris_rt_fire_event(rt, &db, "DB_Extra", long_arg, 0, NULL, 0u) == 0u);
     CHECK(rt->fact_count == 3u && rt->facts[1].sarg0_off == 0u);
     CHECK(div_osiris_rt_has_fact(rt, "DB_Extra"));

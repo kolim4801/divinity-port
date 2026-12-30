@@ -140,9 +140,11 @@ const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, con
  * DIV_OSI_RT_FACT_STR_CAP always use their dedicated fact_sarg0[slot] buffer
  * without pool contention. Strings at least that long use the runtime's inline
  * DIV_OSI_RT_FACT_LONG_POOL_BYTES (512 KiB) POD pool and fall back to digest-only
- * storage (sarg0_off = 0) if the pool lacks space. Relational DB assertions
- * through div_osiris_rt_fire_event variants still return DIV_OSI_RT_FIRE_OOM
- * when the pool lacks space. Init, deserialize, rollback, and freeing the
+ * storage (sarg0_off = 0) if the pool lacks space. Inserting a new relational DB
+ * fact through div_osiris_rt_fire_event variants still returns DIV_OSI_RT_FIRE_OOM
+ * when the pool lacks space; reasserting an already-present digest-only fact (for
+ * example, after loading a DVOS2 save) skips optional plaintext enrichment instead
+ * of aborting dispatch. Init, deserialize, rollback, and freeing the
  * runtime reclaim pool space automatically. */
 bool div_osiris_rt_assert_fact(div_osiris_runtime_t *rt, const char *pred, const char *sarg0, int32_t iarg0);
 bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
@@ -154,8 +156,10 @@ bool div_osiris_rt_has_fact(const div_osiris_runtime_t *rt, const char *pred);
  * long-string pool as div_osiris_rt_assert_fact.
  * When inserting a new fact with a string argument at least DIV_OSI_RT_FACT_STR_CAP
  * bytes long that cannot fit in fact_sarg0_long, non-relational DB events fall back
- * to digest-only storage. Relational DB events return DIV_OSI_RT_FIRE_OOM without
- * modifying rt.
+ * to digest-only storage, while relational DB events return DIV_OSI_RT_FIRE_OOM
+ * without modifying rt. Reasserting an already-present digest-only fact (such as one
+ * loaded from DVOS2) enriches it in place when space permits and otherwise leaves
+ * the existing digest-only slot intact without aborting dispatch.
  * Returns DIV_OSI_RT_FIRE_OOM without modifying rt or invoking callbacks if scratch
  * or string allocation fails or persistent DB fact storage is full.
  * Transient non-DB events still evaluate and invoke callbacks without evicting active facts. */
