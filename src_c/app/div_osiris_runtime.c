@@ -3420,7 +3420,7 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
                 uint8_t mode = left_has_mask ? 0u : 1u;
                 bool uov = false; osi_rel_ctx_t uctx = *ctx; uctx.overflow = &uov;
                 status = r_is_builtin
-                    ? rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], depth + 1u, r_mode, join_hint, r_ad, &right)
+                    ? rel_eval_builtin(&uctx, &db->rete_graph[r_id - 1u], depth + 1u, r_mode, join_hint, r_ad, &right)
                     : rel_eval_db_filtered(&uctx, &db->rete_graph[r_id - 1u], r_ad, join_hint, mode, 0u, r_mode, &right);
                 right.row_cap = 0u;
                 if (ctx->overflow && *ctx->overflow) goto done;
@@ -3501,7 +3501,7 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
                 status = rel_eval_adapted_node(&uctx, r_id, depth + 1u, r_mode, r_ad, &row_hint, &raw, &right);
             } else {
                 status = r_is_builtin
-                    ? rel_eval_builtin(ctx, &db->rete_graph[r_id - 1u], depth + 1u, r_mode, &row_hint, r_ad, &right)
+                    ? rel_eval_builtin(&uctx, &db->rete_graph[r_id - 1u], depth + 1u, r_mode, &row_hint, r_ad, &right)
                     : rel_eval_db_filtered(&uctx, &db->rete_graph[r_id - 1u], r_ad, &row_hint, 0u, 0u, r_mode, &right);
             }
             right.row_cap = 0u;

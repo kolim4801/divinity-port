@@ -2046,6 +2046,33 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_B", "a", 0, acts, 1u, short_time_cb, NULL) == 1u);
     }
     {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 1u, .ref = 1u, .node_arity = 2u, .name = "DB_Big257" },
+            { .id = 2u, .node_type = 3u, .left_id = 1u, .name = "IntegerSum" },
+            { .id = 3u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 4u, .node_type = 3u, .name = "UnknownBuiltin" },
+            { .id = 5u, .node_type = 4u, .left_id = 3u, .right_id = 4u },
+            { .id = 6u, .node_type = 4u, .left_id = 5u, .right_id = 2u },
+            { .id = 7u, .node_type = 7u, .left_id = 6u, .action_name = "Uncertain" },
+            { .id = 8u, .node_type = 7u, .left_id = 3u, .action_name = "Sibling" }
+        };
+        div_osiris_init_db_t init = { .id = 1u, .arity = 2u, .fact_count = 257u };
+        div_osiris_init_fact_t facts[257];
+        div_osiris_val_t vals[514];
+        for (uint32_t i = 0u; i < 257u; ++i) {
+            facts[i] = (div_osiris_init_fact_t){ .val_offset = 2u * i, .col_count = 2u };
+            vals[2u * i] = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = (int32_t)i };
+            vals[2u * i + 1u] = (div_osiris_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 1 };
+        }
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 8u,
+            .init_dbs = &init, .init_db_count = 1u, .init_facts = facts, .init_fact_count = 257u,
+            .init_fact_vals = vals, .init_fact_val_count = 514u };
+        div_osi_rt_action_t acts[2];
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 2u, NULL, NULL) == 1u);
+        CHECK(strcmp(acts[0].action_name, "Sibling") == 0);
+    }
+    {
         div_osiris_rete_node_t nodes[37] = {0};
         nodes[0] = (div_osiris_rete_node_t){ .id = 1u, .node_type = 1u, .name = "DB_Rollback" };
         for (uint32_t i = 1u; i <= 35u; ++i) {
