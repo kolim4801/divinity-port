@@ -1,0 +1,9 @@
+Divinity Native Port - 1-Click Windows Setup
+
+Run Play.bat to open the setup wizard. The wizard automatically looks for
+Divine Divinity and the optional Beyond Divinity installation, and guides you
+through setup and launching the game. Your GOG folders are left untouched by
+default. Run Setup.bat to change settings later.
+
+To uninstall, use Windows Apps settings or the Uninstall shortcut in the
+Divinity Native Port Start Menu folder. Non-empty save folders are retained.
