@@ -72,7 +72,7 @@ struct div_world_scene_state {
     int32_t collide_max_x, collide_max_y;
     int64_t player_wx, player_wy;
     bool has_player_pos;
-    uint32_t *st_w0, *st_w1;
+    uint32_t *st_w0, *st_w1, *st_w7;
     size_t obj_def_count;
     div_world_sector_t sectors[12];
     uint64_t ages[12], clock;
@@ -715,7 +715,8 @@ void div_world_scene_close(div_world_scene_t *scene)
     for (size_t i = 0; i < 12; ++i) free(s->sectors[i].obj_pool);
     for (size_t i = 0; i < 14; ++i) div_cpacked_bank_close(&s->banks[i]);
     free(s->objects_seen); free(s->objects_raw);
-    free(s->st_w0); free(s->st_w1); free(s->shroud_orig); free(s->shroud); free(s->world); free(s); scene->state = NULL;
+    free(s->st_w0); free(s->st_w1); free(s->st_w7);
+    free(s->shroud_orig); free(s->shroud); free(s->world); free(s); scene->state = NULL;
 }
 
 static bool layer_file_size(const char *dir, const char *name, char path[PATH_CAP], uint64_t *size)
@@ -956,10 +957,12 @@ div_status_t div_world_scene_open_map(div_world_scene_t *scene, const char *data
         if (s->obj_def_count) {
             s->st_w0 = calloc(s->obj_def_count, sizeof(*s->st_w0));
             s->st_w1 = calloc(s->obj_def_count, sizeof(*s->st_w1));
-            if (!s->st_w0 || !s->st_w1) { free(defs); div_world_scene_close(scene); return DIV_ERR_INTERNAL; }
+            s->st_w7 = calloc(s->obj_def_count, sizeof(*s->st_w7));
+            if (!s->st_w0 || !s->st_w1 || !s->st_w7) { free(defs); div_world_scene_close(scene); return DIV_ERR_INTERNAL; }
             for (size_t i = 0; i < s->obj_def_count; ++i) {
                 s->st_w0[i] = u32(defs + i * 148u);
                 s->st_w1[i] = u32(defs + i * 148u + 4u);
+                s->st_w7[i] = u32(defs + i * 148u + 28u);
             }
         }
         free(defs);
@@ -1589,6 +1592,7 @@ typedef struct {
     uint32_t id, bank, flags;
     int64_t x, y, z, sort_y, bottom_y;
     unsigned layer;
+    uint8_t alpha_scale;
     const div_world_actor_overlay_t *actor;
 } draw_object;
 static int object_order(const void *a, const void *b)
@@ -1614,8 +1618,8 @@ static void rect(uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
     }
 }
 
-static void blit(uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
-                 const div_sprite_rgba_t *sp, int64_t x, int64_t y)
+static void blit_alpha(uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
+                       const div_sprite_rgba_t *sp, int64_t x, int64_t y, uint8_t alpha_scale)
 {
     if (!sp || !sp->rgba || !sp->height || (size_t)sp->width > sp->rgba_size / 4u / sp->height) return;
     int64_t x0 = x < 0 ? -x : 0, y0 = y < 0 ? -y : 0;
@@ -1625,10 +1629,16 @@ static void blit(uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
     for (int64_t j = y0; j < y1; ++j) for (int64_t i = x0; i < x1; ++i) {
         const uint8_t *src = sp->rgba + ((size_t)j * sp->width + (size_t)i) * 4;
         uint8_t *dst = fb + (size_t)(y + j) * stride + (size_t)(x + i) * 4;
-        unsigned a = src[3];
+        unsigned a = ((unsigned)src[3] * alpha_scale + 127u) / 255u;
         for (size_t k = 0; k < 3; ++k) dst[k] = (uint8_t)((src[k] * a + dst[k] * (255u - a) + 127u) / 255u);
         dst[3] = 255;
     }
+}
+
+static void blit(uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
+                 const div_sprite_rgba_t *sp, int64_t x, int64_t y)
+{
+    blit_alpha(fb, w, h, stride, sp, x, y, 255u);
 }
 
 static void blit_clipped_center(uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
@@ -1651,6 +1661,39 @@ static void blit_clipped_center(uint8_t *fb, uint32_t w, uint32_t h, size_t stri
         unsigned a = src[3];
         for (size_t k = 0; k < 3; ++k) dst[k] = (uint8_t)((src[k] * a + dst[k] * (255u - a) + 127u) / 255u);
         dst[3] = 255;
+    }
+}
+
+static void blit_fit_box(uint8_t *fb, uint32_t w, uint32_t h, size_t stride,
+                         const div_sprite_rgba_t *sp, int64_t slot_x, int64_t slot_y,
+                         uint32_t box_w, uint32_t box_h)
+{
+    if (!sp || !sp->rgba || !sp->width || !sp->height || !box_w || !box_h ||
+        (size_t)sp->width > sp->rgba_size / 4u / sp->height) return;
+    uint32_t fit_w = box_w, fit_h = box_h;
+    if ((uint64_t)box_w * sp->height <= (uint64_t)box_h * sp->width) {
+        fit_h = (uint32_t)((uint64_t)box_w * sp->height / sp->width);
+        if (!fit_h) fit_h = 1;
+    } else {
+        fit_w = (uint32_t)((uint64_t)box_h * sp->width / sp->height);
+        if (!fit_w) fit_w = 1;
+    }
+    int64_t x = slot_x + (box_w - fit_w) / 2u, y = slot_y + (box_h - fit_h) / 2u;
+    int64_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int64_t x1 = x + fit_w, y1 = y + fit_h;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    for (int64_t j = y0; j < y1; ++j) {
+        size_t sy = (size_t)(((uint64_t)(j - y) * sp->height + sp->height / 2u) / fit_h);
+        for (int64_t i = x0; i < x1; ++i) {
+            size_t sx = (size_t)(((uint64_t)(i - x) * sp->width + sp->width / 2u) / fit_w);
+            const uint8_t *src = sp->rgba + (sy * sp->width + sx) * 4;
+            uint8_t *dst = fb + (size_t)j * stride + (size_t)i * 4;
+            unsigned a = src[3];
+            for (size_t k = 0; k < 3; ++k)
+                dst[k] = (uint8_t)((src[k] * a + dst[k] * (255u - a) + 127u) / 255u);
+            dst[3] = 255;
+        }
     }
 }
 
@@ -1741,11 +1784,17 @@ void div_world_scene_render_hud_vitals_party(div_world_scene_t *scene, uint8_t *
         hud_vital(scene, fb, w, h, stride, 137, x + 31, y + 70, hp0);
         hud_vital(scene, fb, w, h, stride, 138, x + 530, y + 70, mp0);
         hud_vital(scene, fb, w, h, stride, 182, x + 280, y + 86, xp0);
-        static const uint32_t icons[] = {126, 123, 129, 225, 229, 233};
+        static const uint32_t top_icons[6] = {225, 229, 233, 10, 13, 16};
+        static const uint32_t bottom_icons[6] = {221, 129, 217, 239, 126, 123};
         static const int64_t slot_x[6] = {171, 223, 275, 344, 396, 448};
-        for (size_t i = 0; i < 6; ++i)
-            blit_clipped_center(fb, w, h, stride, div_world_scene_sprite(scene, 8, icons[i]),
-                                x + slot_x[i], y + 26);
+        static const int64_t bot_x[6] = {144, 190, 236, 389, 435, 481};
+        for (size_t i = 0; i < 6; ++i) {
+            const div_sprite_rgba_t *icon = div_world_scene_sprite(scene, 8, top_icons[i]);
+            if (i < 3) blit_clipped_center(fb, w, h, stride, icon, x + slot_x[i], y + 26);
+            else blit_fit_box(fb, w, h, stride, icon, x + slot_x[i], y + 26, 42, 35);
+            blit_fit_box(fb, w, h, stride, div_world_scene_sprite(scene, 8, bottom_icons[i]),
+                          x + bot_x[i], y + 66, 36, 30);
+        }
 
         return;
     }
@@ -1802,14 +1851,17 @@ div_status_t div_world_scene_render_px_ex(div_world_scene_t *scene, uint8_t *fb,
                     if (!p) { free(objects); return DIV_ERR_INTERNAL; }
                     objects = p; cap = next;
                 }
-const div_sprite_rgba_t *sp = div_world_scene_sprite(scene, 0, o->sprite_id);
-if (!sp) continue;
-int64_t ox = (int64_t)o->tile_x * 64 + o->local_dx;
-int64_t oy = (int64_t)o->tile_y * 64 + o->local_dy;
-uint32_t flags = o->sprite_id < scene->state->obj_def_count ? scene->state->st_w0[o->sprite_id] : 0;
-objects[count++] = (draw_object){o->sprite_id, 0, flags, ox, oy, o->z,
-    oy + sp->pivot_y, oy + sp->height, (flags & 0x01000000u) ? 0u : 1u, NULL};
-
+                const div_sprite_rgba_t *sp = div_world_scene_sprite(scene, 0, o->sprite_id);
+                if (!sp) continue;
+                int64_t ox = (int64_t)o->tile_x * 64 + o->local_dx;
+                int64_t oy = (int64_t)o->tile_y * 64 + o->local_dy;
+                const struct div_world_scene_state *s = scene->state;
+                bool has_def = o->sprite_id < s->obj_def_count;
+                uint32_t flags = has_def ? s->st_w0[o->sprite_id] : 0;
+                uint8_t alpha_scale = has_def && s->st_w7 && (s->st_w7[o->sprite_id] & 0x2u) ? 115u : 255u;
+                objects[count++] = (draw_object){o->sprite_id, 0, flags, ox, oy, o->z,
+                    oy + sp->pivot_y, oy + sp->height, (flags & 0x01000000u) ? 0u : 1u,
+                    alpha_scale, NULL};
             }
         }
     }
@@ -1826,7 +1878,7 @@ for (size_t i = 0; i < actor_count; ++i) {
     }
     objects[count++] = (draw_object){actors[i].sprite_id, actors[i].bank, 0,
         actors[i].world_x, actors[i].world_y, 0, actors[i].foot_sort_y,
-        bd_actor ? actors[i].foot_sort_y : actors[i].world_y + sp->height, 1, &actors[i]};
+        bd_actor ? actors[i].foot_sort_y : actors[i].world_y + sp->height, 1, 255u, &actors[i]};
 }
     scene_light lights[48], emissive[64]; size_t light_count = 0, emissive_count = 0;
 qsort(objects, count, sizeof(*objects), object_order);
@@ -1862,7 +1914,7 @@ if (objects[i].actor) {
     }
 }
 
-    blit(fb, w, h, stride, sp, x, y);
+    blit_alpha(fb, w, h, stride, sp, x, y, objects[i].alpha_scale);
     if (!objects[i].actor && x < (int64_t)w && y < (int64_t)h &&
         x + sp->width > 0 && y + sp->height > 0) {
         int64_t cx = x + sp->width / 2, cy = y + sp->height / 2;

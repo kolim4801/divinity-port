@@ -1374,7 +1374,7 @@ typedef struct {
     size_t next_anim_evict;
     uint8_t armor_tier, cached_weapon_class;
     div_bd_texture_t armor_textures[BD_HERO_PARTS];
-    div_bd_mesh_t boots_mesh, gloves_mesh, shield_mesh, weapon_mesh;
+    div_bd_mesh_t boots_mesh, gloves_mesh, shield_mesh, weapon_mesh, weapon_hip_mesh;
     div_bd_texture_t boots_tex, gloves_tex, shield_tex, weapon_tex;
     div_bd_mat4_t *world, *skin;
 } bd_real_cache_t;
@@ -1401,6 +1401,7 @@ static void bd_real_cache_clear(void)
     div_bd_gr2_free_mesh(&g_bd_cache.gloves_mesh);
     div_bd_gr2_free_mesh(&g_bd_cache.shield_mesh);
     div_bd_gr2_free_mesh(&g_bd_cache.weapon_mesh);
+    div_bd_gr2_free_mesh(&g_bd_cache.weapon_hip_mesh);
     div_bd_texture_free(&g_bd_cache.boots_tex);
     div_bd_texture_free(&g_bd_cache.gloves_tex);
     div_bd_texture_free(&g_bd_cache.shield_tex);
@@ -1561,10 +1562,14 @@ static div_status_t bd_render_real_actor_locked(const char *data_dir, uint8_t *f
     }
     if (!is_dk && weapon_class != g_bd_cache.cached_weapon_class) {
         div_bd_gr2_free_mesh(&g_bd_cache.weapon_mesh);
+        div_bd_gr2_free_mesh(&g_bd_cache.weapon_hip_mesh);
         div_bd_texture_free(&g_bd_cache.weapon_tex);
         if (weapon_class > 0 && weapon_class < sizeof weapons / sizeof weapons[0]) {
             (void)div_bd_gr2_load_mesh_file(g_bd_cache.mesh_path, weapons[weapon_class].mesh,
                                            &g_bd_cache.weapon_mesh);
+            if (weapon_class == 1)
+                (void)div_bd_gr2_load_mesh_file(g_bd_cache.mesh_path, "Sword Broad01",
+                                               &g_bd_cache.weapon_hip_mesh);
             bd_real_load_texture(data_dir, weapons[weapon_class].texture, weapons[weapon_class].fallback,
                                  &g_bd_cache.weapon_tex);
         }
@@ -1597,8 +1602,12 @@ static div_status_t bd_render_real_actor_locked(const char *data_dir, uint8_t *f
         if (!anim_rel_path || (!strstr(anim_rel_path, "fight") && !strstr(anim_rel_path, "Fight")))
             draw[BD_DK_SWORD].mesh = &g_bd_cache.dk_hip_sword_mesh;
     } else {
-        if (weapon_class > 0)
-            draw[count++] = (struct draw_part){&g_bd_cache.weapon_mesh, &g_bd_cache.weapon_tex, 0xffffffffu};
+        if (weapon_class > 0) {
+            const div_bd_mesh_t *weapon = &g_bd_cache.weapon_mesh;
+            if ((!anim_rel_path || strstr(anim_rel_path, "Still")) && g_bd_cache.weapon_hip_mesh.vertices)
+                weapon = &g_bd_cache.weapon_hip_mesh;
+            draw[count++] = (struct draw_part){weapon, &g_bd_cache.weapon_tex, 0xffffffffu};
+        }
         if (armor_tier > 0) {
             draw[count++] = (struct draw_part){&g_bd_cache.boots_mesh, &g_bd_cache.boots_tex, 0xffffffffu};
             draw[count++] = (struct draw_part){&g_bd_cache.gloves_mesh, &g_bd_cache.gloves_tex, 0xffffffffu};
@@ -1634,7 +1643,7 @@ static div_status_t bd_render_real_actor_locked(const char *data_dir, uint8_t *f
             p.tint_rgba = draw[i].tint;
             const div_bd_texture_t *texture = draw[i].texture;
             bd_blit_textured_mesh_ex(fb_rgba, fb_w, fb_h, fb_stride, depth, draw[i].mesh,
-                                     texture->rgba ? texture : NULL, &p, is_dk ? 0.62f : 0.0f);
+                                     texture->rgba ? texture : NULL, &p, is_dk ? 0.52f : 0.0f);
         }
     }
     for (size_t i = 0; i < count; ++i) div_bd_gr2_free_mesh(&skinned[i]);

@@ -2500,7 +2500,11 @@ static void bd_actor_draw_cb(void *user, int64_t actor_idx, uint8_t *fb, uint32_
     int64_t tx = (int64_t)floor(it->x/64.0), ty = (int64_t)floor(it->y/64.0);
     if (c->p->retail_gfx.has_heightmap && hm->elev && tx >= 0 && ty >= 0 && (uint64_t)tx < hm->width && (uint64_t)ty < hm->height)
         y += fmaxf(-24.0f, fminf(24.0f, -(float)hm->elev[(size_t)ty*hm->width+(size_t)tx]*0.5f));
-    if (it->kind == 0 || it->kind == 1 || it->kind == 3) {
+    if (it->kind == 5) {
+        (void)div_bd_render_real_actor_gear(c->data_dir, fb, w, h, stride, x, y,
+            0.59f, 1.5707963267948966f, "Artwork/Hero/Still_X.gr2", c->p->dk_anim_clock,
+            true, false, 2u, DIV_WPN_SWORD, false, 0x30b850u, c->p->hd2d);
+    } else if (it->kind == 0 || it->kind == 1 || it->kind == 3) {
         bool dk = it->kind == 1, hero = it->kind == 0;
         bool female = hero && (c->p->retail_ui.preset_look_idx & 1u) != 0u;
         uint8_t weapon = dk ? DIV_WPN_SWORD : 0u, armor = dk ? 2u : 0u;
@@ -2516,14 +2520,26 @@ static void bd_actor_draw_cb(void *user, int64_t actor_idx, uint8_t *fb, uint32_
                                 : dk ? (s->party_active == 1 ? 0x3048e8u : 0) : 0x30e860u;
         float anim_clock = hero ? c->p->hero_anim_clock : dk ? c->p->dk_anim_clock : s->anim_time;
         (void)div_bd_render_real_actor_gear(c->data_dir, fb, w, h, stride, x, y,
-            dk ? 0.64f : 0.62f, bd_yaw, anim, anim_clock, dk, female, armor, weapon,
+            dk ? 0.59f : 0.56f, bd_yaw, anim, anim_clock, dk, female, armor, weapon,
             hero ? shield : false, ring_rgb, c->p->hd2d);
     } else if (it->kind == 2) {
         const div_sim_entity_t *v = &s->entities[it->entity_idx];
         float bd_yaw = 1.5707963267948966f - (float)v->dir8 * 0.78539816f;
-        (void)div_bd_render_creature_actor(c->data_dir,fb,w,h,stride,x,y,0.62f,bd_yaw,v->creature_dir[0]?v->creature_dir:"Imp",v->anim_state,v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):s->ent_ext[it->entity_idx].ent_anim_time,v->alive?(v->kind==DIV_ENT_ENEMY?0xd44848u:0x4ec468u):0,c->p->hd2d);
-    } else if (div_bd_render_creature_actor(c->data_dir,fb,w,h,stride,x,y,0.62f,0,"Imp",DIV_ANIM_IDLE,s->anim_time,0x9060e0u,c->p->hd2d) != DIV_OK) {
+        (void)div_bd_render_creature_actor(c->data_dir,fb,w,h,stride,x,y,0.56f,bd_yaw,v->creature_dir[0]?v->creature_dir:"Imp",v->anim_state,v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):s->ent_ext[it->entity_idx].ent_anim_time,v->alive?(v->kind==DIV_ENT_ENEMY?0xd44848u:0x4ec468u):0,c->p->hd2d);
+    } else if (div_bd_render_creature_actor(c->data_dir,fb,w,h,stride,x,y,0.56f,0,"Imp",DIV_ANIM_IDLE,s->anim_time,0x9060e0u,c->p->hd2d) != DIV_OK) {
         for (int dy=-10; dy<=10; ++dy) { int hw=10-abs(dy); fill(&c->p->game,(int)x-hw,(int)y+dy,hw*2+1,1,0x9060e0u,210); }
+    }
+}
+
+static void format_display_name(const char *raw, char *out, size_t cap)
+{
+    const char *suffix = strrchr(raw, '_');
+    bool script_tag = suffix && !raw[strspn(raw, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")];
+    if (!cap) return;
+    (void)snprintf(out, cap, "%s", script_tag ? suffix + 1 : raw);
+    if (script_tag && out[0]) {
+        for (char *p = out + 1; *p; ++p)
+            if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
     }
 }
 
@@ -2551,13 +2567,15 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
     if (bd) {
         bd_items[bd_count++]=(bd_draw_item_t){sim->x,sim->y,0,0};
         if (sim->dk_joined) bd_items[bd_count++]=(bd_draw_item_t){sim->dkx,sim->dky,1,0};
+        else if (sim->current_map_or_act == 1u)
+            bd_items[bd_count++] = (bd_draw_item_t){sim->spawn_x - 165.0, sim->spawn_y + 18.0, 5, 0};
         if (coop->active && coop->p2_visual_active) bd_items[bd_count++]=(bd_draw_item_t){coop->p2_x,coop->p2_y,3,0};
         if (sim->doll_active && sim->doll_hp>0) bd_items[bd_count++]=(bd_draw_item_t){sim->doll_x,sim->doll_y,4,0};
         for (uint32_t i=0;i<sim->entity_count && i<DIV_SIM_MAX_ENTITIES;i++) { const div_sim_entity_t *v=&sim->entities[i]; if ((v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_ENEMY) && (v->alive || v->anim_state==DIV_ANIM_DIE)) bd_items[bd_count++]=(bd_draw_item_t){v->x,v->y,2,i}; }
         for (size_t i=0;i<bd_count;i++) bd_actors[i]=(div_world_actor_overlay_t){.world_x=(int64_t)bd_items[i].x,.world_y=(int64_t)bd_items[i].y,.foot_sort_y=(int64_t)bd_items[i].y,.sprite_id=(uint32_t)i};
         float dusk=0.5f-0.5f*cosf(p->day_phase*6.283185f), light=1.0f-dusk*0.25f, r=light,g=light,b=light;
         if (p->retail_gfx.has_lights && p->retail_gfx.lights.count && p->retail_gfx.lights.defs) { const div_light_def_t *l=&p->retail_gfx.lights.defs[0]; r*=l->r; g*=l->g; b*=l->b; }
-        div_bd_set_scene_light(r,g,b,-0.4f,-0.7f,0.55f);
+        div_bd_set_scene_light(r,g,b,-0.4f,-0.7f,0.45f);
     }
     bd_actor_draw_ctx_t bd_ctx={p,sim,coop,data_dir,bd_items,bd_count};
     if (div_world_scene_render_px_ex(scene,p->game.rgba,p->game.width,p->game.height,p->game.stride_bytes,camx,camy,p->hd2d,false,bd,bd?bd_actors:actors,bd?bd_count:count,bd?bd_actor_draw_cb:NULL,bd?&bd_ctx:NULL)!=DIV_OK) return false;
@@ -2570,12 +2588,12 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
             unsigned a = (unsigned)(dusk * 48.0f);
             fill(&p->game, 0, 0, (int)p->game.width, (int)p->game.height, 0x102048u, a);
         }
-        /* Smooth flickering torchlight radial glow around hero when dusk or BD prison. */
-        if (bd || dusk > 0.2f) {
+        /* DD1 torchlight flickers around the hero at dusk. */
+        if (!bd && dusk > 0.2f) {
             int hx = (int)(sim->x - camx), hy = (int)(sim->y - camy);
             int fl = (int)(sinf(sim->anim_time * 9.0f) * 3.0f);
             if (hx > -48 && hy > -48 && hx < (int)p->game.width + 48 && hy < (int)p->game.height + 48)
-                draw_radial_glow(&p->game, hx, hy, 42 + fl, 0xffa840u, bd ? 30u : 20u);
+                draw_radial_glow(&p->game, hx, hy, 42 + fl, 0xffa840u, 20u);
         }
         /* Ambient weather particles: gentle rain streaks (DD1 outdoor) or drifting embers (BD). */
         int gw = (int)p->game.width, gh = (int)p->game.height;
@@ -2657,8 +2675,14 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
         const div_sim_entity_t *v=&sim->entities[i];
         if (div_world_scene_shroud_vis_at(scene, (int64_t)v->x, (int64_t)v->y) < 32u) continue;
         double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p->game.width+128 || py< -64 || py>=(double)p->game.height+192) continue; int x=(int)px,y=(int)py;
-        if (bd && ((v->kind==DIV_ENT_NPC && v->alive) || (v->kind==DIV_ENT_ENEMY && v->alive) || (v->kind==DIV_ENT_CHEST && v->alive) || (v->kind==DIV_ENT_BARREL && v->alive) || (v->kind==DIV_ENT_LOOT && !v->looted)) && ui_ok && (hypot(ax-v->x,ay-v->y)<=96.0 || sim->target_entity_id==v->id))
-            (void)div_ui_draw_text(&p->game,&ui,x-16,y-24,v->name,0xffffffffu,1);
+        if (bd && ui_ok && sim->target_entity_id == v->id &&
+            ((v->alive && (v->kind == DIV_ENT_NPC || v->kind == DIV_ENT_ENEMY ||
+                          v->kind == DIV_ENT_CHEST || v->kind == DIV_ENT_BARREL)) ||
+             (v->kind == DIV_ENT_LOOT && !v->looted))) {
+            char name[sizeof v->name];
+            format_display_name(v->name, name, sizeof name);
+            (void)div_ui_draw_text(&p->game,&ui,x-16,y-24,name,0xffffffffu,1);
+        }
         if (v->kind==DIV_ENT_ENEMY && v->alive && v->max_hp>0 && (v->hp<v->max_hp || sim->target_entity_id==v->id)) { fill(&p->game,x-16,y-34,32,4,0xa02020u,255); fill(&p->game,x-16,y-34,(int)(32.0*fmax(0,fmin(1,(double)v->hp/v->max_hp))),4,0x30d040u,255); }
     }
     if (sim->is_bd && sim->doll_active && sim->doll_hp>0) {
@@ -2686,7 +2710,14 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
     }
     for (uint32_t i=0;i<DIV_SIM_MAX_PROJ;i++) if (sim->projs[i].active) { const div_sim_proj_t *v=&sim->projs[i]; double px=v->x-camx,py=v->y-camy; if (px<0 || py<0 || px>=p->game.width || py>=p->game.height) continue; int x=(int)px,y=(int)py; if (v->kind==DIV_PROJ_FIREBALL) { draw_radial_glow(&p->game, x, y, 11, 0xff6818u, 185u); draw_radial_glow(&p->game, x, y, 5, 0xffe070u, 240u); } else draw_box(&p->game,x-5,y-5,10,10,0x8a5a2au,0x3a2410u); }
     if (ui_ok) for (uint32_t i=0;i<DIV_SIM_MAX_POPUPS;i++) if (sim->popups[i].active) { const div_sim_popup_t *v=&sim->popups[i]; double px=v->x-camx,py=v->y-camy; if (px>=0 && py>=0 && px<p->game.width && py<p->game.height) (void)div_ui_draw_text(&p->game,&ui,(int)px,(int)py,v->text,0xff000000u|v->rgb,1); }
-    div_world_scene_render_hud_vitals_party(scene,p->game.rgba,p->game.width,p->game.height,p->game.stride_bytes,bd,bd?(two_portraits?0:600):(int32_t)(ay/64),sim->hero.max_hp>0?(float)sim->hero.hp/sim->hero.max_hp:0,sim->hero.max_mp>0?(float)sim->hero.mp/sim->hero.max_mp:0,sim->hero.xp_next>0?(float)sim->hero.xp/sim->hero.xp_next:0,sim->dk_hero.max_hp>0?(float)sim->dk_hero.hp/(float)sim->dk_hero.max_hp:0.0f,sim->dk_hero.max_mp>0?(float)sim->dk_hero.mp/(float)sim->dk_hero.max_mp:0.0f,sim->dk_hero.xp_next>0?(float)sim->dk_hero.xp/(float)sim->dk_hero.xp_next:0.0f);
+    div_world_scene_render_hud_vitals_party(scene, p->game.rgba, p->game.width, p->game.height,
+        p->game.stride_bytes, bd, bd ? (two_portraits ? 0 : 600) : (int32_t)(ay / 64),
+        sim->hero.max_hp > 0 ? (float)sim->hero.hp / (float)sim->hero.max_hp : 0.0f,
+        sim->hero.max_mp > 0 ? (float)sim->hero.mp / (float)sim->hero.max_mp : 0.0f,
+        sim->hero_ext.max_stamina > 0 ? (float)sim->hero.stamina / (float)sim->hero_ext.max_stamina : 1.0f,
+        sim->dk_hero.max_hp > 0 ? (float)sim->dk_hero.hp / (float)sim->dk_hero.max_hp : 0.0f,
+        sim->dk_hero.max_mp > 0 ? (float)sim->dk_hero.mp / (float)sim->dk_hero.max_mp : 0.0f,
+        sim->dk_ext.max_stamina > 0 ? (float)sim->dk_hero.stamina / (float)sim->dk_ext.max_stamina : 1.0f);
     return true;
 }
 
@@ -4186,9 +4217,39 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                         if (!two_portraits && gx>=gw-92) { set_party_active(&p,&sim,0u); continue; }
                     }
                     if (bd && gx>=gw-183 && gx<gw-6 && gy>=107 && gy<171) { int i=(gy<139?0:3)+(gx-(gw-183))/59; static const uint32_t ids[]={1,4,2,3}; if (i<4) open_modal(&p,ids[i]); else if (i==4) { sim.paused=!sim.paused; sync_paused(&p,&sim); } else if (i==5) set_party_active(&p,&sim,sim.party_active^1u); continue; }
-                    static const int slot_x[]={171,223,275,344,396,448}; int bar_x=(gw-660)/2,bar_y=gh-101; bool hit=false;
-                    if (!bd && gy>=bar_y+26 && gy<bar_y+62) for (int i=0;i<6;i++) if (gx>=bar_x+slot_x[i] && gx<bar_x+slot_x[i]+42) { static const uint32_t ids[]={3,1,2,4,2}; if (i==5) { sim.paused=!sim.paused; sync_paused(&p,&sim); } else open_modal(&p,ids[i]); hit=true; break; }
-                    if (hit) continue;
+                    if (!bd) {
+                        static const int slot_x[6] = {171, 223, 275, 344, 396, 448};
+                        static const int bot_x[6] = {144, 190, 236, 389, 435, 481};
+                        static const uint32_t top_ids[6] = {4, 2, 0, 3, 3, 1};
+                        static const uint32_t bottom_ids[6] = {3, 2, 0, 3, 1, 1};
+                        int bar_x = (gw - 660) / 2, bar_y = gh - 101;
+                        bool hit = false;
+                        if (gy >= bar_y + 26 && gy < bar_y + 61) {
+                            for (size_t i = 0; i < 6; ++i) {
+                                int x = bar_x + slot_x[i];
+                                if (gx < x || gx >= x + 42) continue;
+                                if (i == 2) {
+                                    sim.paused = !sim.paused;
+                                    sync_paused(&p, &sim);
+                                } else open_modal(&p, top_ids[i]);
+                                hit = true;
+                                break;
+                            }
+                        } else if (gy >= bar_y + 66 && gy < bar_y + 96) {
+                            for (size_t i = 0; i < 6; ++i) {
+                                int x = bar_x + bot_x[i];
+                                if (gx < x || gx >= x + 36) continue;
+                                if (i == 2)
+                                    handle_retail_ui_action(&p, &sim, &scene, &story, cfg,
+                                        &effective_save_dir, save_path, bd, &stream_x, &stream_y,
+                                        &cam_fx, &cam_fy, DIV_UI_ACT_OPEN_OPTIONS, -1);
+                                else open_modal(&p, bottom_ids[i]);
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if (hit) continue;
+                    }
                     double wx=(double)camx+gx,wy=(double)camy+gy,ax=(sim.dk_joined && sim.party_active)?sim.dkx:sim.x,ay=(sim.dk_joined && sim.party_active)?sim.dky:sim.y;
                     div_sim_entity_t *entity=NULL; double best=44;
                     for (uint32_t i=0;i<sim.entity_count;i++) { div_sim_entity_t *v=&sim.entities[i]; double d=hypot(wx-v->x,wy-v->y); if (d<best && (v->kind!=DIV_ENT_ENEMY || v->alive)) { best=d; entity=v; } }
