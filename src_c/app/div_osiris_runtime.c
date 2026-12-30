@@ -3641,6 +3641,133 @@ static div_osi_query_res_t rel_eval_node(const osi_rel_ctx_t *ctx, uint32_t id,
     return status;
 }
 
+static uint32_t collect_ordered_rule_indices(const div_osiris_story_db_t *db,
+                                             const uint32_t *active_list, uint32_t active_count,
+                                             rete_scratch_t *sc, uint32_t *out_rules)
+{
+    if (!active_count) return 0u;
+    uint32_t *id_keys = sc->phase.ord.id_keys;
+    uint16_t *id_pos = sc->phase.ord.id_pos;
+    uint8_t *id_used = sc->phase.ord.id_used;
+    memset(id_used, 0, sizeof(sc->phase.ord.id_used));
+    for (uint32_t pos = 0u; pos < active_count; ++pos) {
+        uint32_t id = db->rete_graph[active_list[pos]].id;
+        uint32_t slot = idx_hash(id);
+        while (id_used[slot] && id_keys[slot] != id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
+        if (!id_used[slot]) { id_used[slot] = 1u; id_keys[slot] = id; id_pos[slot] = (uint16_t)pos; }
+    }
+    uint32_t *head = sc->phase.ord.head, *next = sc->phase.ord.next, *dst = sc->phase.ord.dst;
+    uint32_t edges = 0u;
+    for (uint32_t pos = 0u; pos < active_count; ++pos) head[pos] = UINT32_MAX;
+    for (uint32_t pos = 0u; pos < active_count; ++pos) {
+        const div_osiris_rete_node_t *n = &db->rete_graph[active_list[pos]];
+        if (n->target_id) {
+            uint32_t slot = idx_hash(n->target_id);
+            while (id_used[slot] && id_keys[slot] != n->target_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
+            if (id_used[slot]) {
+                uint32_t tpos = id_pos[slot];
+                const div_osiris_rete_node_t *tn = &db->rete_graph[active_list[tpos]];
+                if (tpos != pos && !(tn->node_type == 5u && tn->right_id == n->id) && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
+                    dst[edges] = tpos; next[edges] = head[pos]; head[pos] = edges++;
+                }
+            }
+        }
+        if (n->node_type >= 3u && n->node_type <= 7u) {
+            if (n->left_id) {
+                uint32_t slot = idx_hash(n->left_id);
+                while (id_used[slot] && id_keys[slot] != n->left_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
+                if (id_used[slot]) {
+                    uint32_t ppos = id_pos[slot];
+                    if (ppos != pos && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
+                        dst[edges] = pos; next[edges] = head[ppos]; head[ppos] = edges++;
+                    }
+                }
+            }
+            if (n->right_id && positive_parent(n, n->right_id)) {
+                uint32_t slot = idx_hash(n->right_id);
+                while (id_used[slot] && id_keys[slot] != n->right_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
+                if (id_used[slot]) {
+                    uint32_t ppos = id_pos[slot];
+                    if (ppos != pos && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
+                        dst[edges] = pos; next[edges] = head[ppos]; head[ppos] = edges++;
+                    }
+                }
+            }
+        }
+    }
+    uint32_t rule_count = 0u;
+    uint32_t *disc = sc->phase.ord.disc, *low = sc->phase.ord.low, *comp = sc->phase.ord.comp;
+    uint8_t *on_st = sc->phase.ord.on_st;
+    uint32_t *tstack = sc->phase.ord.tstack, *dfs_u = sc->phase.ord.dfs_u, *dfs_e = sc->phase.ord.dfs_e;
+    uint32_t *scc_head = sc->phase.ord.scc_head, *scc_next = sc->phase.ord.scc_next;
+    memset(disc, 0, sizeof(sc->phase.ord.disc));
+    memset(low, 0, sizeof(sc->phase.ord.low));
+    memset(comp, 0, sizeof(sc->phase.ord.comp));
+    memset(on_st, 0, sizeof(sc->phase.ord.on_st));
+    uint32_t timer = 0u, scc_count = 0u, tsp = 0u, sp = 0u;
+    for (uint32_t root = 0u; root < active_count; ++root) {
+        if (disc[root]) continue;
+        disc[root] = low[root] = ++timer;
+        tstack[tsp++] = root; on_st[root] = 1u;
+        dfs_u[sp] = root; dfs_e[sp++] = head[root];
+        while (sp) {
+            uint32_t u = dfs_u[sp - 1u];
+            uint32_t e = dfs_e[sp - 1u];
+            if (e != UINT32_MAX) {
+                dfs_e[sp - 1u] = next[e];
+                uint32_t v = dst[e];
+                if (!disc[v]) {
+                    disc[v] = low[v] = ++timer;
+                    tstack[tsp++] = v; on_st[v] = 1u;
+                    dfs_u[sp] = v; dfs_e[sp++] = head[v];
+                } else if (on_st[v] && disc[v] < low[u]) {
+                    low[u] = disc[v];
+                }
+            } else {
+                --sp;
+                if (sp && low[u] < low[dfs_u[sp - 1u]]) low[dfs_u[sp - 1u]] = low[u];
+                if (low[u] == disc[u]) {
+                    uint32_t w;
+                    do {
+                        w = tstack[--tsp]; on_st[w] = 0u; comp[w] = scc_count;
+                    } while (w != u);
+                    ++scc_count;
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < scc_count; ++i) scc_head[i] = UINT32_MAX;
+    for (uint32_t pos = active_count; pos > 0u; --pos) {
+        uint32_t i = pos - 1u;
+        scc_next[i] = scc_head[comp[i]]; scc_head[comp[i]] = i;
+    }
+    uint32_t *scc_indeg = sc->phase.ord.indeg, *heap = sc->phase.ord.q, qlen = 0u;
+    memset(scc_indeg, 0, (size_t)scc_count * sizeof(*scc_indeg));
+    for (uint32_t u = 0u; u < active_count; ++u) {
+        for (uint32_t e = head[u]; e != UINT32_MAX; e = next[e]) {
+            uint32_t v = dst[e];
+            if (comp[u] != comp[v]) ++scc_indeg[comp[v]];
+        }
+    }
+    for (uint32_t c = 0u; c < scc_count; ++c)
+        if (!scc_indeg[c]) heap_push_pos(heap, &qlen, c, scc_head);
+    while (qlen) {
+        uint32_t c = heap_pop_pos(heap, &qlen, scc_head);
+        for (uint32_t p = scc_head[c]; p != UINT32_MAX; p = scc_next[p]) {
+            if (db->rete_graph[active_list[p]].node_type == 7u)
+                out_rules[rule_count++] = active_list[p];
+        }
+        for (uint32_t p = scc_head[c]; p != UINT32_MAX; p = scc_next[p]) {
+            for (uint32_t e = head[p]; e != UINT32_MAX; e = next[e]) {
+                uint32_t v = dst[e];
+                if (comp[v] != c && --scc_indeg[comp[v]] == 0u)
+                    heap_push_pos(heap, &qlen, comp[v], scc_head);
+            }
+        }
+    }
+    return rule_count;
+}
+
 static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint32_t *steps)
 {
     const div_osiris_story_db_t *db = ctx->db;
@@ -3661,6 +3788,7 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
     rctx.eval_ops = &eval_ops; rctx.max_depth_seen = &max_depth;
     rctx.hint_stack = hint_stack; rctx.hint_depth = &hint_depth;
     uint32_t head = 0u, tail = 0u, fired = 0u;
+    uint32_t *ordered_rules = NULL;
     memset(ctx->rt->active_node_marks, 0, sizeof(ctx->rt->active_node_marks));
     for (uint32_t i = 0u; i < db->parsed_rete_count; ++i) {
         const div_osiris_rete_node_t *n = &db->rete_graph[i];
@@ -3682,14 +3810,11 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
             }
         }
     }
-    uint32_t last = 0u;
-    for (;;) {
-        const div_osiris_rete_node_t *n = NULL;
-        for (uint32_t i = 0u; i < db->parsed_rete_count; ++i)
-            if (seen[i] && db->rete_graph[i].node_type == 7u && db->rete_graph[i].id > last &&
-                (!n || db->rete_graph[i].id < n->id)) n = &db->rete_graph[i];
-        if (!n) break;
-        last = n->id;
+    ordered_rules = tail ? malloc((size_t)tail * sizeof(*ordered_rules)) : NULL;
+    if (tail && !ordered_rules) { fired = DIV_OSI_RT_FIRE_OOM; goto done; }
+    uint32_t rule_count = ordered_rules ? collect_ordered_rule_indices(db, sc->active_list, tail, sc, ordered_rules) : 0u;
+    for (uint32_t ri = 0u; ri < rule_count; ++ri) {
+        const div_osiris_rete_node_t *n = &db->rete_graph[ordered_rules[ri]];
         if (ctx->overflow) *ctx->overflow = false;
         max_depth = 0u;
         div_osi_query_res_t ev = rel_eval_node(&rctx, n->id, 0u, use_delta ? REL_MODE_DELTA : REL_MODE_NEW, NULL, &bag);
@@ -3779,6 +3904,7 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
         }
     }
 done:
+    free(ordered_rules);
     for (size_t i = 0u; i < (size_t)db->parsed_rete_count * memo_stride; ++i) osi_bag_free(&memo[i].bag);
     free(mask_memo);
     free(memo); free(seen); osi_bag_free(&bag); return fired;
@@ -3789,150 +3915,40 @@ static uint32_t order_pending_actions(const div_osiris_story_db_t *db,
                                       rete_scratch_t *sc)
 {
     if (!active_count) return 0u;
-    uint32_t *id_keys = sc->phase.ord.id_keys;
-    uint16_t *id_pos = sc->phase.ord.id_pos;
-    uint8_t *id_used = sc->phase.ord.id_used;
-    memset(id_used, 0, sizeof(sc->phase.ord.id_used));
-    for (uint32_t pos = 0u; pos < active_count; ++pos) {
-        uint32_t id = db->rete_graph[active_list[pos]].id;
-        uint32_t slot = idx_hash(id);
-        while (id_used[slot] && id_keys[slot] != id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
-        if (!id_used[slot]) { id_used[slot] = 1u; id_keys[slot] = id; id_pos[slot] = (uint16_t)pos; }
-    }
-    uint32_t *head = sc->phase.ord.head, *next = sc->phase.ord.next, *dst = sc->phase.ord.dst;
-    uint32_t edges = 0u;
-    for (uint32_t pos = 0u; pos < active_count; ++pos) head[pos] = UINT32_MAX;
-    for (uint32_t pos = 0u; pos < active_count; ++pos) {
-        const div_osiris_rete_node_t *n = &db->rete_graph[active_list[pos]];
-        if (n->target_id) {
-            uint32_t slot = idx_hash(n->target_id);
-            while (id_used[slot] && id_keys[slot] != n->target_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
-            if (id_used[slot]) {
-                uint32_t tpos = id_pos[slot];
-                const div_osiris_rete_node_t *tn = &db->rete_graph[active_list[tpos]];
-                if (tpos != pos && !(tn->node_type == 5u && tn->right_id == n->id) && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
-                    dst[edges] = tpos; next[edges] = head[pos]; head[pos] = edges++;
-                }
-            }
-        }
-        if (n->node_type >= 3u && n->node_type <= 7u) {
-            if (n->left_id) {
-                uint32_t slot = idx_hash(n->left_id);
-                while (id_used[slot] && id_keys[slot] != n->left_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
-                if (id_used[slot]) {
-                    uint32_t ppos = id_pos[slot];
-                    if (ppos != pos && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
-                        dst[edges] = pos; next[edges] = head[ppos]; head[ppos] = edges++;
-                    }
-                }
-            }
-            if (n->right_id && positive_parent(n, n->right_id)) {
-                uint32_t slot = idx_hash(n->right_id);
-                while (id_used[slot] && id_keys[slot] != n->right_id) slot = (slot + 1u) & DIV_OSI_ORD_MASK;
-                if (id_used[slot]) {
-                    uint32_t ppos = id_pos[slot];
-                    if (ppos != pos && edges < DIV_OSI_RT_MAX_STEPS * 3u) {
-                        dst[edges] = pos; next[edges] = head[ppos]; head[ppos] = edges++;
-                    }
-                }
-            }
-        }
-    }
+    uint32_t *rules = malloc((size_t)active_count * sizeof(*rules));
+    if (!rules) return DIV_OSI_RT_FIRE_OOM;
+    uint32_t rule_count = collect_ordered_rule_indices(db, active_list, active_count, sc, rules);
     uint32_t fired = 0u;
-    uint32_t *disc = sc->phase.ord.disc, *low = sc->phase.ord.low, *comp = sc->phase.ord.comp;
-    uint8_t *on_st = sc->phase.ord.on_st;
-    uint32_t *tstack = sc->phase.ord.tstack, *dfs_u = sc->phase.ord.dfs_u, *dfs_e = sc->phase.ord.dfs_e;
-    uint32_t *scc_head = sc->phase.ord.scc_head, *scc_next = sc->phase.ord.scc_next;
-    memset(disc, 0, sizeof(sc->phase.ord.disc));
-    memset(low, 0, sizeof(sc->phase.ord.low));
-    memset(comp, 0, sizeof(sc->phase.ord.comp));
-    memset(on_st, 0, sizeof(sc->phase.ord.on_st));
-    uint32_t timer = 0u, scc_count = 0u, tsp = 0u, sp = 0u;
-    for (uint32_t root = 0u; root < active_count; ++root) {
-        if (disc[root]) continue;
-        disc[root] = low[root] = ++timer;
-        tstack[tsp++] = root; on_st[root] = 1u;
-        dfs_u[sp] = root; dfs_e[sp++] = head[root];
-        while (sp) {
-            uint32_t u = dfs_u[sp - 1u];
-            uint32_t e = dfs_e[sp - 1u];
-            if (e != UINT32_MAX) {
-                dfs_e[sp - 1u] = next[e];
-                uint32_t v = dst[e];
-                if (!disc[v]) {
-                    disc[v] = low[v] = ++timer;
-                    tstack[tsp++] = v; on_st[v] = 1u;
-                    dfs_u[sp] = v; dfs_e[sp++] = head[v];
-                } else if (on_st[v] && disc[v] < low[u]) {
-                    low[u] = disc[v];
-                }
-            } else {
-                --sp;
-                if (sp && low[u] < low[dfs_u[sp - 1u]]) low[dfs_u[sp - 1u]] = low[u];
-                if (low[u] == disc[u]) {
-                    uint32_t w;
-                    do {
-                        w = tstack[--tsp]; on_st[w] = 0u; comp[w] = scc_count;
-                    } while (w != u);
-                    ++scc_count;
-                }
-            }
-        }
-    }
-    for (uint32_t i = 0u; i < scc_count; ++i) scc_head[i] = UINT32_MAX;
-    for (uint32_t pos = active_count; pos > 0u; --pos) {
-        uint32_t i = pos - 1u;
-        scc_next[i] = scc_head[comp[i]]; scc_head[comp[i]] = i;
-    }
-    uint32_t *scc_indeg = sc->phase.ord.indeg, *heap = sc->phase.ord.q, qlen = 0u;
-    memset(scc_indeg, 0, (size_t)scc_count * sizeof(*scc_indeg));
-    for (uint32_t u = 0u; u < active_count; ++u) {
-        for (uint32_t e = head[u]; e != UINT32_MAX; e = next[e]) {
-            uint32_t v = dst[e];
-            if (comp[u] != comp[v]) ++scc_indeg[comp[v]];
-        }
-    }
-    for (uint32_t c = 0u; c < scc_count; ++c)
-        if (!scc_indeg[c]) heap_push_pos(heap, &qlen, c, scc_head);
-    while (qlen) {
-        uint32_t c = heap_pop_pos(heap, &qlen, scc_head);
-        for (uint32_t p = scc_head[c]; p != UINT32_MAX; p = scc_next[p]) {
-            const div_osiris_rete_node_t *nu = &db->rete_graph[active_list[p]];
-            if (nu->node_type == 7u && db->rete_actions && nu->action_count > 0u &&
-                nu->action_offset <= db->rete_action_count &&
-                nu->action_count <= db->rete_action_count - nu->action_offset) {
-                for (uint32_t a = 0u; a < nu->action_count; ++a) {
-                    const div_osiris_rete_action_t *src = &db->rete_actions[nu->action_offset + a];
-                    const char *aname = story_action_str(db, src->name_off);
-                    if (!aname[0]) continue;
-                    div_osi_rt_action_t act = {0};
-                    osi_copy(act.action_name, sizeof(act.action_name), aname);
-                    osi_copy(act.arg0, sizeof(act.arg0), story_action_str(db, src->arg0_off));
-                    osi_copy(act.arg1, sizeof(act.arg1), story_action_str(db, src->arg1_off));
-                    act.iarg = src->iarg;
-                    act.has_iarg = src->has_iarg;
-                    act.rule_node_id = nu->id;
-                    if (!append_pending_action(sc, &fired, &act)) return DIV_OSI_RT_FIRE_OOM;
-                }
-            } else if (nu->node_type == 7u && nu->action_name[0]) {
+    for (uint32_t i = 0u; i < rule_count; ++i) {
+        const div_osiris_rete_node_t *nu = &db->rete_graph[rules[i]];
+        if (nu->node_type == 7u && db->rete_actions && nu->action_count > 0u &&
+            nu->action_offset <= db->rete_action_count &&
+            nu->action_count <= db->rete_action_count - nu->action_offset) {
+            for (uint32_t a = 0u; a < nu->action_count; ++a) {
+                const div_osiris_rete_action_t *src = &db->rete_actions[nu->action_offset + a];
+                const char *aname = story_action_str(db, src->name_off);
+                if (!aname[0]) continue;
                 div_osi_rt_action_t act = {0};
-                osi_copy(act.action_name, sizeof(act.action_name), nu->action_name);
-                osi_copy(act.arg0, sizeof(act.arg0), nu->action_arg0);
-                osi_copy(act.arg1, sizeof(act.arg1), nu->action_arg1);
-                act.iarg = nu->action_iarg;
-                act.has_iarg = nu->action_has_iarg;
+                osi_copy(act.action_name, sizeof(act.action_name), aname);
+                osi_copy(act.arg0, sizeof(act.arg0), story_action_str(db, src->arg0_off));
+                osi_copy(act.arg1, sizeof(act.arg1), story_action_str(db, src->arg1_off));
+                act.iarg = src->iarg;
+                act.has_iarg = src->has_iarg;
                 act.rule_node_id = nu->id;
-                if (!append_pending_action(sc, &fired, &act)) return DIV_OSI_RT_FIRE_OOM;
+                if (!append_pending_action(sc, &fired, &act)) { free(rules); return DIV_OSI_RT_FIRE_OOM; }
             }
-        }
-        for (uint32_t p = scc_head[c]; p != UINT32_MAX; p = scc_next[p]) {
-            for (uint32_t e = head[p]; e != UINT32_MAX; e = next[e]) {
-                uint32_t v = dst[e];
-                if (comp[v] != c && --scc_indeg[comp[v]] == 0u)
-                    heap_push_pos(heap, &qlen, comp[v], scc_head);
-            }
+        } else if (nu->node_type == 7u && nu->action_name[0]) {
+            div_osi_rt_action_t act = {0};
+            osi_copy(act.action_name, sizeof(act.action_name), nu->action_name);
+            osi_copy(act.arg0, sizeof(act.arg0), nu->action_arg0);
+            osi_copy(act.arg1, sizeof(act.arg1), nu->action_arg1);
+            act.iarg = nu->action_iarg;
+            act.has_iarg = nu->action_has_iarg;
+            act.rule_node_id = nu->id;
+            if (!append_pending_action(sc, &fired, &act)) { free(rules); return DIV_OSI_RT_FIRE_OOM; }
         }
     }
+    free(rules);
     return fired;
 }
 

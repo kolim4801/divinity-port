@@ -1631,8 +1631,9 @@ static void test_relational_queries(void)
         CHECK(acts != NULL);
         memset(&rt, 0, sizeof(rt));
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 258u, NULL, NULL) == 258u);
-        CHECK(strcmp(acts[256].action_name, "Joined") == 0);
-        CHECK(strcmp(acts[257].action_name, "Sibling") == 0);
+        CHECK(strcmp(acts[0].action_name, "Sibling") == 0);
+        CHECK(strcmp(acts[1].action_name, "Joined") == 0);
+        CHECK(strcmp(acts[257].action_name, "Joined") == 0);
         free(acts);
 
         /* Disjoint adapter columns make the two 260-row DBs a Cartesian join. */
@@ -4343,6 +4344,27 @@ static void test_relational_queries(void)
         memset(&rt, 0, sizeof(rt));
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", "Hero", 0, out, 1u, NULL, NULL) == 0u);
     }
+{
+    div_osiris_rete_node_t n[] = {
+        { .id = 1u, .node_type = 2u, .name = "NewHour" },
+        { .id = 2u, .node_type = 7u, .left_id = 3u, .action_name = "Downstream" },
+        { .id = 3u, .node_type = 6u, .left_id = 1u, .has_relop = 1u,
+          .relop_lcol = 255u, .relop_rcol = 255u, .relop_op = 4u,
+          .relop_lval = { .kind = DIV_OSI_VAL_INT, .i32 = 1 },
+          .relop_rval = { .kind = DIV_OSI_VAL_INT, .i32 = 1 } },
+        { .id = 4u, .node_type = 1u, .name = "Unused" },
+        { .id = 5u, .node_type = 7u, .left_id = 1u, .target_id = 3u, .action_name = "Upstream" }
+    };
+    div_osiris_adapter_t adapter = { .id = 1u };
+    div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 5u,
+                                .adapters = &adapter, .adapter_count = 1u };
+    div_osi_rt_action_t acts[2];
+    memset(&rt, 0, sizeof(rt));
+    uint32_t fired = div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 2u, NULL, NULL);
+    CHECK(fired == 2u);
+    CHECK(strcmp(acts[0].action_name, "Upstream") == 0);
+    CHECK(strcmp(acts[1].action_name, "Downstream") == 0);
+}
     div_story000_db_free(&parsed); free(story.data);
 }
 
