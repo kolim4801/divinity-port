@@ -200,6 +200,9 @@ void div_cpacked_bank_close(div_cpacked_bank_t *bank);
 /* Borrowed until eviction or close. Returns NULL for missing, invalid, or
  * over-budget sprites. Calls on the same bank must be serialized. */
 const div_sprite_rgba_t *div_cpacked_bank_get(div_cpacked_bank_t *bank, uint32_t index);
+/* Read dimensions from the index. Either output may be NULL. */
+bool div_cpacked_bank_get_dims(const div_cpacked_bank_t *bank, uint32_t index,
+                               uint32_t *out_w, uint32_t *out_h);
 
 typedef struct {
     uint32_t sprite_id;    /* (w1 >> 10) & 0x3FFFu, bank 0 sprite index */
@@ -323,9 +326,14 @@ div_status_t div_dd1_hero_key_parse(div_dd1_hero_bank_t *bank, const char *text,
 div_status_t div_dd1_hero_sprite_load(const char *prefix, char part, uint32_t index, uint8_t record[40], uint8_t **data, size_t *data_size);
 div_status_t div_dd1_hero_decode_frame_rgba(const uint8_t *frame, size_t len, div_sprite_rgba_t *out_sprite);
 const div_sprite_rgba_t *div_world_scene_dd1_hero_sprite(div_world_scene_t *scene, uint8_t hero_class, bool is_female, uint8_t anim_state, uint8_t dir8, float anim_time);
+const div_sprite_rgba_t *div_world_scene_dd1_hero_sprite_ex(
+    div_world_scene_t *scene, uint8_t hero_class, bool is_female,
+    uint8_t anim_state, bool running, float yaw_rad,
+    uint8_t armor_tier, uint8_t weapon_class, bool has_shield, float anim_time);
 bool div_world_scene_is_walkable(div_world_scene_t *scene, int64_t world_x,
                                  int64_t world_y, bool is_bd);
 bool div_world_scene_is_indoor_tile(div_world_scene_t *scene, int64_t wx, int64_t wy);
+uint8_t div_world_scene_shroud_vis_at(const div_world_scene_t *scene, int64_t wx, int64_t wy);
 bool div_world_scene_has_los(div_world_scene_t *scene, int64_t x0, int64_t y0,
                              int64_t x1, int64_t y1, bool is_bd);
 void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb,
@@ -1033,6 +1041,11 @@ div_status_t div_roof_stream_blit(div_roof_stream_t *st, uint32_t roof_id, uint8
                                   uint32_t fb_w, uint32_t fb_h, size_t stride,
                                   int64_t rx0, int64_t ry0, int64_t cam_x, int64_t cam_y, unsigned alpha,
                                   uint32_t max_w, uint32_t max_h);
+div_status_t div_roof_stream_blit_shrouded(div_roof_stream_t *st, uint32_t roof_id, uint8_t *fb,
+                                          uint32_t fb_w, uint32_t fb_h, size_t stride,
+                                          int64_t rx0, int64_t ry0, int64_t cam_x, int64_t cam_y,
+                                          unsigned alpha, uint32_t roof_w, uint32_t roof_h,
+                                          const uint8_t *shroud, size_t shroud_len);
 div_status_t div_roof_decode_entry_rgba(const uint8_t *buf, size_t sz, bool is_bd,
                                         uint32_t *out_w, uint32_t *out_h, uint8_t **out_rgba);
 void div_roof_stream_close(div_roof_stream_t *st);

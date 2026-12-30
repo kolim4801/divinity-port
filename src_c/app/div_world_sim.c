@@ -561,6 +561,8 @@ static void init_default_merchant_stock(div_sim_item_t *items, uint32_t *count) 
 /* Caller must pass uninitialized/zeroed storage; call div_world_sim_free() before re-initializing an active sim. */
 void div_world_sim_init(div_world_sim_t *s,bool bd,bool joined,double x,double y) {
  if(!s){return;} memset(s,0,sizeof *s); s->next_entity_id=1u; s->is_bd=bd;s->dk_joined=joined;s->bd_started_joined=bd && joined;s->x=s->spawn_x=x;s->y=s->spawn_y=y;s->dkx=x-32;s->dky=y;s->rng_state=1;s->hero_dir8=s->dk_dir8=2;
+ s->hero_yaw = (float)(3.14159265358979323846 * 0.5);
+ s->dk_yaw = (float)(3.14159265358979323846 * 0.5);
  s->hero=(div_sim_hero_t){100,100,60,60,100,1,0,200,12,10,10,11,0,120,14,5,10,3,1,1,1,0};
  s->dk_hero=(div_sim_hero_t){115,115,50,50,100,1,0,200,14,9,8,13,0,0,16,7,12,5,0,0,0,0};
  s->hero_ext.max_stamina=s->hero.stamina; s->dk_ext.max_stamina=s->dk_hero.stamina;
@@ -1724,7 +1726,13 @@ void div_world_sim_tick(div_world_sim_t *s,div_world_scene_t *scene,div_story_ru
    div_sim_entity_t *e=&s->entities[i]; double d=dist(s->dkx,s->dky,e->x,e->y);
    if(e->kind==DIV_ENT_ENEMY && e->alive && (s->dk_stance==DIV_DK_STANCE_AGGRESSIVE || e->aggro) && d<=closest) { foe=e; closest=d; }
   }
-  if(foe && dist(s->dkx,s->dky,foe->x,foe->y)<=96.0 && s->dk_attack_cd<=0.0f) { div_world_sim_apply_enemy_damage(s,story,foe,s->dk_hero.atk); s->dk_attack_cd=1.0f; s->dk_anim_state=DIV_ANIM_ATTACK; }
+  if(foe && dist(s->dkx,s->dky,foe->x,foe->y)<=96.0 && s->dk_attack_cd<=0.0f) {
+   s->dk_yaw = (float)atan2(foe->y - s->dky, foe->x - s->dkx);
+   s->dk_dir8 = div_world_sim_dir8_from_vec(foe->x - s->dkx, foe->y - s->dky);
+   div_world_sim_apply_enemy_damage(s,story,foe,s->dk_hero.atk);
+   s->dk_attack_cd=1.0f;
+   s->dk_anim_state=DIV_ANIM_ATTACK;
+  }
  }
  div_sim_entity_t *target = entity(s, s->target_entity_id);
  div_sim_hero_ext_t *att_ext=dk_ctrl?&s->dk_ext:&s->hero_ext;

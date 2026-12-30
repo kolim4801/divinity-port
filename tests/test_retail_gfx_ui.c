@@ -3,12 +3,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
 #define make_dir(path) _mkdir(path)
 #define remove_dir(path) _rmdir(path)
 #else
-#include <sys/stat.h>
 #include <unistd.h>
 #define make_dir(path) mkdir(path, 0700)
 #define remove_dir(path) rmdir(path)
@@ -88,65 +88,55 @@ static void test_partial_roof_coverage(const char *path, div_retail_gfx_t *gfx)
     CHECK(div_world_scene_is_walkable(&scene, far_x + 13, 32, false));
     gfx->has_collide_world = false;
     gfx->collide_world = (div_collide_table_t){0};
+    static uint8_t open_shroud[sizeof shroud];
+    open_shroud[0] = 1u;
+    memset(open_shroud + 1, 0, sizeof open_shroud - 1);
+    CHECK(div_world_scene_set_shroud(&scene, open_shroud, sizeof open_shroud));
     div_roof_entry_t roofs[] = {
         {.id = 42u, .world_x = 128u, .width = 4u, .height = 1u},
-        {.id = 42u, .world_x = 64u, .world_y = 64u, .world_height = 64u, .width = 32u, .height = 64u}
+        {.id = 42u, .world_x = 64u, .world_y = 0u, .world_height = 64u,
+         .offset_x = 8u, .offset_y = 8u, .width = 4u, .height = 1u}
     };
     gfx->roofs = (div_roof_table_t){.entries = roofs, .count = 2u};
     gfx->has_roofs = gfx->has_roof_stream = true;
     div_world_scene_set_retail_gfx(&scene, gfx);
     uint8_t fb[128 * 64 * 4] = {0};
-    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 1.0f);
-    CHECK(fb[3] == 255u);                  /* Uncovered indoor tile gets bricks. */
-    CHECK(fb[64 * 4 + 3] == 0u);           /* Transparent roof pixel stays clear. */
-    CHECK(fb[65 * 4] == 255u);             /* Retail red stays unblended. */
-    CHECK(fb[67 * 4 + 3] == 0u);           /* Last transparent pixel of the 4x1 blob. */
-    for (size_t y = 0; y < 64; ++y) {
-        const uint8_t *row = fb + y * 128 * 4;
-        size_t start = y == 0 ? 4u : 0u;
-        CHECK(memcmp(row + (64 + start) * 4, row + start * 4, (64 - start) * 4) == 0);
-    }
+    static const uint8_t clear[sizeof fb] = {0};
+    static const uint8_t red[] = {255u, 0u, 0u, 255u};
+    CHECK(div_world_scene_is_indoor_tile(&scene, 0, 0));
+    CHECK(div_world_scene_is_indoor_tile(&scene, 68, 32));
+    CHECK(!div_world_scene_is_indoor_tile(&scene, 68, 64));
 
-    /* Two failed placements must get the same single brick layer as the bare tile. */
-    roofs[1].id = 99u;
-    roofs[1].width = 64u;
-    roofs[0] = roofs[1];
-    memset(fb, 0, sizeof fb);
-    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 1.0f);
-    CHECK(fb[3] == 255u);
-    for (size_t y = 0; y < 64; ++y) {
-        const uint8_t *row = fb + y * 128 * 4;
-        CHECK(memcmp(row, row + 64 * 4, 64 * 4) == 0);
-    }
-
-    /* Fully faded placements with no tiles or overlapping spans must still allow indoor bricks. */
-    roofs[0].world_x = 128u;
-    div_world_scene_set_player_pos(&scene, 96, 96);
-    for (uint32_t id = 43u; id <= 45u; ++id) {
-        roofs[1].id = id;
+    /* Indoor outside the placement and outdoor inside it both keep full opacity. */
+    const int player[][2] = {{69, 32}, {68, 64}};
+    for (size_t i = 0; i < sizeof player / sizeof player[0]; ++i) {
+        div_world_scene_set_player_pos(&scene, player[i][0], player[i][1]);
         memset(fb, 0, sizeof fb);
         div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 0.1f);
-        CHECK(fb[64 * 4 + 3] == 255u);
-        CHECK(memcmp(fb, fb + 64 * 4, 64 * 4) == 0);
+        CHECK(memcmp(fb, clear, 65 * 4) == 0);
+        CHECK(memcmp(fb + 65 * 4, red, sizeof red) == 0);
+        CHECK(memcmp(fb + 67 * 4, clear, sizeof fb - 67 * 4) == 0);
     }
 
-    /* A fully faded eight-pixel placement misses the only tile at x=16. */
-    roofs[1].id = 46u;
-    roofs[1].width = 8u;
-    div_world_scene_set_player_pos(&scene, 68, 96);
+    /* The inclusive right edge and the world-height extension are inside. */
+    div_world_scene_set_player_pos(&scene, 68, 32);
     memset(fb, 0, sizeof fb);
     div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 0.1f);
-    CHECK(fb[64 * 4 + 3] == 255u);
-    CHECK(memcmp(fb, fb + 64 * 4, 64 * 4) == 0);
-
-    /* The 2x1 placement overlaps the span bounds but misses both corner pixels. */
-    roofs[1].id = 47u;
-    roofs[1].width = 2u;
-    roofs[1].height = 1u;
+    CHECK(fb[65 * 4] == 26u && fb[65 * 4 + 3] == 255u);
     memset(fb, 0, sizeof fb);
-    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 1.0f);
-    CHECK(fb[64 * 4 + 3] == 255u);
-    CHECK(memcmp(fb, fb + 64 * 4, 2 * 4) == 0);
+    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 0.0f);
+    CHECK(memcmp(fb, clear, sizeof fb) == 0);
+
+    /* Missing, malformed and empty placements leave the framebuffer clear. */
+    const uint32_t invalid_ids[] = {99u, 43u, 44u, 45u, 46u, 47u};
+    roofs[1].width = 8u;
+    for (size_t i = 0; i < sizeof invalid_ids / sizeof invalid_ids[0]; ++i) {
+        roofs[1].id = invalid_ids[i];
+        if (roofs[1].id == 47u) roofs[1].width = 2u;
+        memset(fb, 0, sizeof fb);
+        div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 0.1f);
+        CHECK(memcmp(fb, clear, sizeof fb) == 0);
+    }
 
     /* A missing blob over the outdoor second row must preserve the world pixels. */
     CHECK(!div_world_scene_is_indoor_tile(&scene, 0, 64));
@@ -154,6 +144,12 @@ static void test_partial_roof_coverage(const char *path, div_retail_gfx_t *gfx)
     memset(fb, 0x5a, sizeof fb);
     div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 64, 1.0f);
     for (size_t i = 0; i < sizeof fb; ++i) CHECK(fb[i] == 0x5a);
+
+    gfx->has_roofs = false;
+    memset(fb, 0, sizeof fb);
+    div_world_scene_render_roof_overlay(&scene, fb, 128, 64, 128 * 4, 0, 0, 1.0f);
+    CHECK(fb[3] == 255u && fb[64 * 4 + 3] == 255u);
+    gfx->has_roofs = true;
     div_world_scene_close(&scene);
     CHECK(remove(shroud_path) == 0);
     CHECK(div_world_scene_open(&scene, root, false, root) == DIV_OK);
@@ -429,8 +425,12 @@ static void test_collide_roofs_automap(void)
     put32(sparse + 8, 2);
     CHECK(div_roof_decode_entry_rgba(sparse, sizeof sparse, false, &rw, &rh, &rgba) == DIV_OK);
     free(rgba);
-    put32(sparse + 28 + 20 + 2, 5); /* Empty row starts past the four-byte pixel payload. */
-    CHECK(div_roof_decode_entry_rgba(sparse, sizeof sparse, false, &rw, &rh, &rgba) == DIV_ERR_BOUNDS);
+    put32(sparse + 28 + 20 + 2, 5); /* Retail empty rows may carry an unused pixel offset. */
+    CHECK(div_roof_decode_entry_rgba(sparse, sizeof sparse, false, &rw, &rh, &rgba) == DIV_OK);
+    free(rgba);
+    put32(r0 + 2, 5); /* A non-empty row must stay within its four-byte pixel payload. */
+    CHECK(div_roof_decode_entry_rgba(roof_blob, sizeof roof_blob, false, &rw, &rh, &rgba) == DIV_ERR_BOUNDS);
+    put32(r0 + 2, 0);
     memcpy(bad_roof, roof_blob, sizeof roof_blob);
     put32(bad_roof + 28 + 12, 20); /* tab_end too small for row table + span */
     CHECK(div_roof_decode_entry_rgba(bad_roof, sizeof bad_roof, false, &rw, &rh, &rgba) != DIV_OK);

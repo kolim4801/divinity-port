@@ -57,6 +57,8 @@ typedef struct {
     div_retail_world_pop_t bd_act_pops[6];
     uint8_t shroud[128 * 256];
     float day_phase;
+    float hero_anim_clock, dk_anim_clock;
+    uint8_t prev_hero_anim, prev_dk_anim;
     div_framebuffer_t full, game;
     div_live_audio_t audio;
     div_platform_t platform;
@@ -2455,19 +2457,10 @@ typedef struct {
     const char *data_dir; bd_draw_item_t *items; size_t item_count;
 } bd_actor_draw_ctx_t;
 
-static void bd_actor_draw_cb(void *user, int64_t actor_idx, uint8_t *fb, uint32_t w, uint32_t h, size_t stride, int64_t camx, int64_t camy)
+static void scan_hero_gear(const div_world_sim_t *s, uint8_t *out_weapon, uint8_t *out_armor, bool *out_shield)
 {
-    bd_actor_draw_ctx_t *c = user;
-    if (actor_idx < 0 || (uint64_t)actor_idx >= c->item_count) return;
-    const bd_draw_item_t *it = &c->items[actor_idx];
-    const div_world_sim_t *s = c->sim;
-    float x = (float)(it->x-camx), y = (float)(it->y-camy);
-    const div_height_map_t *hm = &c->p->retail_gfx.heightmap;
-    int64_t tx = (int64_t)floor(it->x/64.0), ty = (int64_t)floor(it->y/64.0);
-    if (c->p->retail_gfx.has_heightmap && hm->elev && tx >= 0 && ty >= 0 && (uint64_t)tx < hm->width && (uint64_t)ty < hm->height)
-        y += fmaxf(-24.0f, fminf(24.0f, -(float)hm->elev[(size_t)ty*hm->width+(size_t)tx]*0.5f));
-    bool female = (c->p->retail_ui.preset_look_idx & 1u) != 0u;
     uint8_t weapon = 0, armor = 0;
+    bool shield = false;
     for (uint32_t i = 0; i < s->item_count && i < DIV_SIM_MAX_ITEMS; ++i) {
         const div_sim_item_t *v = &s->items[i];
         if (!v->equipped) continue;
@@ -2488,16 +2481,47 @@ static void bd_actor_draw_cb(void *user, int64_t actor_idx, uint8_t *fb, uint32_
             }
         }
         if (strstr(name,"plate") || strstr(name,"mail") || strstr(name,"chain")) armor = 2;
-        else if (armor < 1 && (strstr(name,"armor") || strstr(name,"leather"))) armor = 1;
+        else if (armor < 1 && (strstr(name,"armor") || strstr(name,"leather") || strstr(name,"tunic"))) armor = 1;
+        if (strstr(name,"shield") || strstr(name,"buckler")) shield = true;
     }
+    *out_weapon = weapon;
+    *out_armor = armor;
+    *out_shield = shield;
+}
+
+static void bd_actor_draw_cb(void *user, int64_t actor_idx, uint8_t *fb, uint32_t w, uint32_t h, size_t stride, int64_t camx, int64_t camy)
+{
+    bd_actor_draw_ctx_t *c = user;
+    if (actor_idx < 0 || (uint64_t)actor_idx >= c->item_count) return;
+    const bd_draw_item_t *it = &c->items[actor_idx];
+    const div_world_sim_t *s = c->sim;
+    float x = (float)(it->x-camx), y = (float)(it->y-camy);
+    const div_height_map_t *hm = &c->p->retail_gfx.heightmap;
+    int64_t tx = (int64_t)floor(it->x/64.0), ty = (int64_t)floor(it->y/64.0);
+    if (c->p->retail_gfx.has_heightmap && hm->elev && tx >= 0 && ty >= 0 && (uint64_t)tx < hm->width && (uint64_t)ty < hm->height)
+        y += fmaxf(-24.0f, fminf(24.0f, -(float)hm->elev[(size_t)ty*hm->width+(size_t)tx]*0.5f));
     if (it->kind == 0 || it->kind == 1 || it->kind == 3) {
         bool dk = it->kind == 1, hero = it->kind == 0;
+        bool female = hero && (c->p->retail_ui.preset_look_idx & 1u) != 0u;
+        uint8_t weapon = dk ? DIV_WPN_SWORD : 0u, armor = dk ? 2u : 0u;
+        bool shield = false;
+        if (hero) scan_hero_gear(s, &weapon, &armor, &shield);
         uint8_t state = hero ? s->hero_anim_state : dk ? s->dk_anim_state : c->coop->p2_moving ? DIV_ANIM_WALK : DIV_ANIM_IDLE;
-        float yaw = hero ? s->hero_yaw : dk ? s->dk_yaw : (float)c->coop->p2_dir8*0.785398f;
-        (void)div_bd_render_real_actor_ex(c->data_dir,fb,w,h,stride,x,y,dk?0.64f:0.62f,yaw,div_bd_hero_anim_for(state,hero && female,hero?weapon:0),s->anim_time,dk,hero && female,hero?armor:dk?2:0,hero?weapon:0,hero?(s->party_active==0?0x3048e8u:0):dk?(s->party_active==1?0x3048e8u:0):0x30e860u,c->p->hd2d);
+        float sim_yaw = hero ? s->hero_yaw : dk ? s->dk_yaw : (float)c->coop->p2_dir8 * 0.78539816f;
+        float bd_yaw = 1.5707963267948966f - sim_yaw;
+        bool running = hero ? s->hero_ext.running != 0u : dk && s->dk_ext.running != 0u;
+        const char *anim = dk && state == DIV_ANIM_IDLE && s->dk_stance != DIV_DK_STANCE_PASSIVE && s->target_entity_id != 0
+            ? "Artwork/Hero/1HS_fightstillX.gr2" : div_bd_hero_anim_for_ex(state, female, weapon, running);
+        uint32_t ring_rgb = hero ? (s->party_active == 0 ? 0x3048e8u : 0)
+                                : dk ? (s->party_active == 1 ? 0x3048e8u : 0) : 0x30e860u;
+        float anim_clock = hero ? c->p->hero_anim_clock : dk ? c->p->dk_anim_clock : s->anim_time;
+        (void)div_bd_render_real_actor_gear(c->data_dir, fb, w, h, stride, x, y,
+            dk ? 0.64f : 0.62f, bd_yaw, anim, anim_clock, dk, female, armor, weapon,
+            hero ? shield : false, ring_rgb, c->p->hd2d);
     } else if (it->kind == 2) {
         const div_sim_entity_t *v = &s->entities[it->entity_idx];
-        (void)div_bd_render_creature_actor(c->data_dir,fb,w,h,stride,x,y,0.62f,(float)v->dir8*0.785398f,v->creature_dir[0]?v->creature_dir:"Imp",v->anim_state,v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):s->ent_ext[it->entity_idx].ent_anim_time,v->alive?(v->kind==DIV_ENT_ENEMY?0xd44848u:0x4ec468u):0,c->p->hd2d);
+        float bd_yaw = 1.5707963267948966f - (float)v->dir8 * 0.78539816f;
+        (void)div_bd_render_creature_actor(c->data_dir,fb,w,h,stride,x,y,0.62f,bd_yaw,v->creature_dir[0]?v->creature_dir:"Imp",v->anim_state,v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):s->ent_ext[it->entity_idx].ent_anim_time,v->alive?(v->kind==DIV_ENT_ENEMY?0xd44848u:0x4ec468u):0,c->p->hd2d);
     } else if (div_bd_render_creature_actor(c->data_dir,fb,w,h,stride,x,y,0.62f,0,"Imp",DIV_ANIM_IDLE,s->anim_time,0x9060e0u,c->p->hd2d) != DIV_OK) {
         for (int dy=-10; dy<=10; ++dy) { int hw=10-abs(dy); fill(&c->p->game,(int)x-hw,(int)y+dy,hw*2+1,1,0x9060e0u,210); }
     }
@@ -2508,10 +2532,20 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
                                   double ax, double ay, uint32_t frame, const coop_state_t *coop)
 {
     div_world_actor_overlay_t actors[128]; size_t count=0;
-    if (!bd) { const div_sprite_rgba_t *hsp=div_world_scene_dd1_hero_sprite(scene,(uint8_t)(p->retail_ui.preset_stat_idx%3u),(p->retail_ui.preset_look_idx&1u)!=0u,sim->hero_anim_state,sim->hero_dir8,sim->anim_time);
-        actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)sim->x,.world_y=(int64_t)sim->y,.foot_sort_y=(int64_t)sim->y,.bank=1,.sprite_id=hsp ? 24000 : div_world_scene_dd1_anim_sprite(scene,24000,sim->hero_dir8,sim->hero_anim_state,sim->anim_time),.custom_sprite=hsp,.draw_ring=true,.ring_rgb=0x3048e8u};
-        if (coop->active && coop->p2_visual_active && count < 128)
-            actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)coop->p2_x,.world_y=(int64_t)coop->p2_y,.foot_sort_y=(int64_t)coop->p2_y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(scene,24000,coop->p2_dir8,coop->p2_moving?DIV_ANIM_WALK:DIV_ANIM_IDLE,sim->anim_time),.draw_ring=true,.ring_rgb=0x30e860u};
+    if (!bd) {
+        uint8_t weapon, armor;
+        bool shield;
+        scan_hero_gear(sim, &weapon, &armor, &shield);
+        const div_sprite_rgba_t *hsp = div_world_scene_dd1_hero_sprite_ex(scene,
+            (uint8_t)(p->retail_ui.preset_stat_idx % 3u), (p->retail_ui.preset_look_idx & 1u) != 0u,
+            sim->hero_anim_state, sim->hero_ext.running != 0u, sim->hero_yaw, armor, weapon, shield, p->hero_anim_clock);
+        actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)sim->x,.world_y=(int64_t)sim->y,.foot_sort_y=(int64_t)sim->y,.bank=1,.sprite_id=hsp ? 24000 : div_world_scene_dd1_anim_sprite(scene,24000,sim->hero_dir8,sim->hero_anim_state,p->hero_anim_clock),.custom_sprite=hsp,.draw_ring=true,.ring_rgb=0x3048e8u};
+        if (coop->active && coop->p2_visual_active && count < 128) {
+            uint8_t state = coop->p2_moving ? DIV_ANIM_WALK : DIV_ANIM_IDLE;
+            const div_sprite_rgba_t *p2sp = div_world_scene_dd1_hero_sprite_ex(scene, 0u, false, state, false,
+                (float)coop->p2_dir8 * 0.78539816f, 1u, 1u, false, sim->anim_time);
+            actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)coop->p2_x,.world_y=(int64_t)coop->p2_y,.foot_sort_y=(int64_t)coop->p2_y,.bank=1,.sprite_id=p2sp ? 24000 : div_world_scene_dd1_anim_sprite(scene,24000,coop->p2_dir8,state,sim->anim_time),.custom_sprite=p2sp,.draw_ring=true,.ring_rgb=0x30e860u};
+        }
         for (uint32_t i=0;i<sim->entity_count && count<128;i++) { const div_sim_entity_t *v=&sim->entities[i]; if ((v->kind==DIV_ENT_NPC || v->kind==DIV_ENT_ENEMY) && (v->alive || v->anim_state==DIV_ANIM_DIE) && v->x>=camx-128 && v->x<camx+(int64_t)p->game.width+128 && v->y>=camy-64 && v->y<camy+(int64_t)p->game.height+192) actors[count++]=(div_world_actor_overlay_t){.world_x=(int64_t)v->x,.world_y=(int64_t)v->y,.foot_sort_y=(int64_t)v->y,.bank=1,.sprite_id=div_world_scene_dd1_anim_sprite(scene,v->sprite_id,v->dir8,v->anim_state,(v->anim_state==DIV_ANIM_DIE?fmaxf(0.0f,1.5f-v->anim_timer):sim->ent_ext[i].ent_anim_time))}; } }
     bd_draw_item_t bd_items[DIV_SIM_MAX_ENTITIES+4]; div_world_actor_overlay_t bd_actors[DIV_SIM_MAX_ENTITIES+4]; size_t bd_count=0;
     if (bd) {
@@ -2549,44 +2583,52 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
             uint32_t seed = pi * 2654435761u + frame * (bd ? 3u : 7u);
             int px = (int)((seed >> 8) % (uint32_t)(gw > 0 ? gw : 1));
             int py = (int)(((seed >> 16) + frame * (bd ? 1u : 5u)) % (uint32_t)(gh > 0 ? gh : 1));
+            if (div_world_scene_shroud_vis_at(scene, camx + px, camy + py) < 48u) continue;
             if (bd) fill(&p->game, px, py, 2, 2, 0xffb860u, 90u);
             else if (dusk > 0.35f) fill(&p->game, px, py, 1, 7, 0x90b0d8u, 70u);
         }
     }
     div_ui_layout_t ui; bool ui_ok=div_ui_layout_init(&ui,p->game.width,p->game.height,1.0f)==DIV_OK;
     bool two_portraits=bd && sim->dk_joined;
-    for (uint32_t i=0;i<sim->entity_count;i++) { const div_sim_entity_t *v=&sim->entities[i]; double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p->game.width+128 || py< -64 || py>=(double)p->game.height+192) continue; int x=(int)px,y=(int)py;
+    for (uint32_t i=0;i<sim->entity_count;i++) {
+        const div_sim_entity_t *v=&sim->entities[i];
+        if (div_world_scene_shroud_vis_at(scene, (int64_t)v->x, (int64_t)v->y) < 32u) continue;
+        double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p->game.width+128 || py< -64 || py>=(double)p->game.height+192) continue; int x=(int)px,y=(int)py;
         if (!v->alive && (v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_SWITCH || v->kind==DIV_ENT_PORTAL)) continue;
         bool prop = v->kind==DIV_ENT_DOOR || v->kind==DIV_ENT_CHEST || v->kind==DIV_ENT_BARREL || v->kind==DIV_ENT_LEVER || v->kind==DIV_ENT_SWITCH || v->kind==DIV_ENT_TRAP || v->kind==DIV_ENT_PORTAL;
-        const div_sprite_rgba_t *sp = prop && v->sprite_id ? div_world_scene_sprite(scene,0,v->sprite_id) : NULL;
+        bool streamed = v->world_instance_id != 0;
+        bool draw_prop = prop && !streamed && (bd || sim->roof_alpha <= 0.5f ||
+            !div_world_scene_is_indoor_tile(scene, (int64_t)v->x, (int64_t)v->y));
+        const div_sprite_rgba_t *sp = draw_prop && v->sprite_id ? div_world_scene_sprite(scene,0,v->sprite_id) : NULL;
         if (sp && (v->kind!=DIV_ENT_TRAP || v->alive) && (v->kind!=DIV_ENT_BARREL || v->alive)) {
             div_ui_blit_sprite_fit(sp,&p->game,x-(int)sp->width/2,y-(int)sp->height/2,(int)sp->width,(int)sp->height);
             if (v->open) fill(&p->game,x-2,y-2,4,4,0x68c870u,180);
         }
-        if (!sp && (v->kind==DIV_ENT_CHEST || (v->kind==DIV_ENT_BARREL && v->alive))) draw_box(&p->game,x-8,y-7,16,14,0x604020u,0xb08848u);
-        if (!sp && v->kind==DIV_ENT_DOOR) {
+        if (streamed && v->kind==DIV_ENT_DOOR && v->open) fill(&p->game,x-2,y-2,4,4,0x68c870u,180);
+        if (draw_prop && !sp && (v->kind==DIV_ENT_CHEST || (v->kind==DIV_ENT_BARREL && v->alive))) draw_box(&p->game,x-8,y-7,16,14,0x604020u,0xb08848u);
+        if (draw_prop && !sp && v->kind==DIV_ENT_DOOR) {
             fill(&p->game,x-14,y+3,28,3,0x080604u,90);
             if (!v->open) draw_box(&p->game,x-14,y-4,28,8,0x6b4423u,0xa88242u);
             else { fill(&p->game,x-14,y-6,4,12,0xa88242u,255); fill(&p->game,x+10,y-6,4,12,0xa88242u,255); }
         }
-        if (!sp && v->kind==DIV_ENT_LEVER) {
+        if (draw_prop && !sp && v->kind==DIV_ENT_LEVER) {
             fill(&p->game,x-6,y+2,12,3,0x080604u,100);
             draw_box(&p->game,x-5,y-2,10,5,0x3f3020u,0x907040u);
             fill(&p->game,x+(v->open?2:-3),y-9,2,8,0xb89650u,255);
             fill(&p->game,x+(v->open?1:-4),y-10,4,2,0xd8be78u,255);
         }
-        if (!sp && v->kind==DIV_ENT_SWITCH) {
+        if (draw_prop && !sp && v->kind==DIV_ENT_SWITCH) {
             draw_box(&p->game,x-5,y-6,10,10,v->open?0x3a3228u:0x544838u,v->open?0x8a7040u:0xd8b460u);
             fill(&p->game,x-2,y-(v->open?1:3),4,3,v->open?0x68c870u:0xe8c878u,255);
         }
-        if (!sp && v->kind==DIV_ENT_TRAP && v->alive) {
+        if (draw_prop && !sp && v->kind==DIV_ENT_TRAP && v->alive) {
             draw_box(&p->game,x-8,y-4,16,8,0x1d1915u,0x4a4238u);
             fill(&p->game,x-5,y-2,2,2,0xa8a4a0u,190);
             fill(&p->game,x+3,y-2,2,2,0xa8a4a0u,190);
             fill(&p->game,x-5,y+1,2,2,0x888480u,180);
             fill(&p->game,x+3,y+1,2,2,0x888480u,180);
         }
-        if (!sp && v->kind==DIV_ENT_PORTAL) {
+        if (v->kind==DIV_ENT_PORTAL && !sp && (streamed || draw_prop)) {
             float pulse = 0.85f + 0.15f * sinf(sim->anim_time * 3.5f);
             for (int ry=-8;ry<=8;ry++) for (int rx=-14;rx<=14;rx++) {
                 int d = rx*rx*36 + ry*ry*110;
@@ -2597,11 +2639,10 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
             int sx = (int)(cosf(sim->anim_time * 2.8f) * 9.0f), sy = (int)(sinf(sim->anim_time * 2.8f) * 4.0f);
             fill(&p->game,x+sx-1,y+sy-1,2,2,0xe8f8ffu,210);
         }
-        if (bd && ((v->kind==DIV_ENT_NPC && v->alive) || (v->kind==DIV_ENT_ENEMY && v->alive) || v->kind==DIV_ENT_CHEST || (v->kind==DIV_ENT_BARREL && v->alive) || (v->kind==DIV_ENT_LOOT && !v->looted))) {
-            uint32_t color=v->kind==DIV_ENT_ENEMY?0xd44848u:v->kind==DIV_ENT_NPC?0x4ec468u:0xd4a448u;
+        if (bd && (v->kind==DIV_ENT_CHEST || (v->kind==DIV_ENT_BARREL && v->alive) || (v->kind==DIV_ENT_LOOT && !v->looted))) {
             for (int ry=-6;ry<=6;ry++) for (int rx=-14;rx<=14;rx++) {
                 int d=rx*rx*36+ry*ry*196;
-                if (d>=5500 && d<=7056) fill(&p->game,x+rx,y+ry,1,1,color,120);
+                if (d>=5500 && d<=7056) fill(&p->game,x+rx,y+ry,1,1,0xd4a448u,120);
             }
         }
     }
@@ -2612,7 +2653,10 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
             (void)div_ui_draw_text(&p->game,&ui,p2sx-6,p2sy, "P2", 0xff80ff98u, 1);
         }
     }
-    for (uint32_t i=0;i<sim->entity_count;i++) { const div_sim_entity_t *v=&sim->entities[i]; double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p->game.width+128 || py< -64 || py>=(double)p->game.height+192) continue; int x=(int)px,y=(int)py;
+    for (uint32_t i=0;i<sim->entity_count;i++) {
+        const div_sim_entity_t *v=&sim->entities[i];
+        if (div_world_scene_shroud_vis_at(scene, (int64_t)v->x, (int64_t)v->y) < 32u) continue;
+        double px=v->x-camx,py=v->y-camy; if (px< -128 || px>=(double)p->game.width+128 || py< -64 || py>=(double)p->game.height+192) continue; int x=(int)px,y=(int)py;
         if (bd && ((v->kind==DIV_ENT_NPC && v->alive) || (v->kind==DIV_ENT_ENEMY && v->alive) || (v->kind==DIV_ENT_CHEST && v->alive) || (v->kind==DIV_ENT_BARREL && v->alive) || (v->kind==DIV_ENT_LOOT && !v->looted)) && ui_ok && (hypot(ax-v->x,ay-v->y)<=96.0 || sim->target_entity_id==v->id))
             (void)div_ui_draw_text(&p->game,&ui,x-16,y-24,v->name,0xffffffffu,1);
         if (v->kind==DIV_ENT_ENEMY && v->alive && v->max_hp>0 && (v->hp<v->max_hp || sim->target_entity_id==v->id)) { fill(&p->game,x-16,y-34,32,4,0xa02020u,255); fill(&p->game,x-16,y-34,(int)(32.0*fmax(0,fmin(1,(double)v->hp/v->max_hp))),4,0x30d040u,255); }
@@ -2640,7 +2684,7 @@ static bool render_gameplay_scene(play_t *p, div_world_scene_t *scene, const div
             fill(&p->game,px-1,py-1,3,3,fx->rgb,alpha);
         }
     }
-    for (uint32_t i=0;i<DIV_SIM_MAX_PROJ;i++) if (sim->projs[i].active) { const div_sim_proj_t *v=&sim->projs[i]; double px=v->x-camx,py=v->y-camy; if (px<0 || py<0 || px>=p->game.width || py>=p->game.height) continue; int x=(int)px,y=(int)py; if (v->kind==DIV_PROJ_FIREBALL) { fill(&p->game,x-5,y-5,10,10,0xff8020u,220); fill(&p->game,x-2,y-2,4,4,0xffd060u,255); } else draw_box(&p->game,x-5,y-5,10,10,0x8a5a2au,0x3a2410u); }
+    for (uint32_t i=0;i<DIV_SIM_MAX_PROJ;i++) if (sim->projs[i].active) { const div_sim_proj_t *v=&sim->projs[i]; double px=v->x-camx,py=v->y-camy; if (px<0 || py<0 || px>=p->game.width || py>=p->game.height) continue; int x=(int)px,y=(int)py; if (v->kind==DIV_PROJ_FIREBALL) { draw_radial_glow(&p->game, x, y, 11, 0xff6818u, 185u); draw_radial_glow(&p->game, x, y, 5, 0xffe070u, 240u); } else draw_box(&p->game,x-5,y-5,10,10,0x8a5a2au,0x3a2410u); }
     if (ui_ok) for (uint32_t i=0;i<DIV_SIM_MAX_POPUPS;i++) if (sim->popups[i].active) { const div_sim_popup_t *v=&sim->popups[i]; double px=v->x-camx,py=v->y-camy; if (px>=0 && py>=0 && px<p->game.width && py<p->game.height) (void)div_ui_draw_text(&p->game,&ui,(int)px,(int)py,v->text,0xff000000u|v->rgb,1); }
     div_world_scene_render_hud_vitals_party(scene,p->game.rgba,p->game.width,p->game.height,p->game.stride_bytes,bd,bd?(two_portraits?0:600):(int32_t)(ay/64),sim->hero.max_hp>0?(float)sim->hero.hp/sim->hero.max_hp:0,sim->hero.max_mp>0?(float)sim->hero.mp/sim->hero.max_mp:0,sim->hero.xp_next>0?(float)sim->hero.xp/sim->hero.xp_next:0,sim->dk_hero.max_hp>0?(float)sim->dk_hero.hp/(float)sim->dk_hero.max_hp:0.0f,sim->dk_hero.max_mp>0?(float)sim->dk_hero.mp/(float)sim->dk_hero.max_mp:0.0f,sim->dk_hero.xp_next>0?(float)sim->dk_hero.xp/(float)sim->dk_hero.xp_next:0.0f);
     return true;
@@ -3176,6 +3220,10 @@ static void reset_play_session(play_t *p, div_world_sim_t *sim)
 {
     memset(p->shroud, 0, sizeof p->shroud);
     p->day_phase = sim->day_phase;
+    p->hero_anim_clock = 0.0f;
+    p->dk_anim_clock = 0.0f;
+    p->prev_hero_anim = sim->hero_anim_state;
+    p->prev_dk_anim = sim->dk_anim_state;
     p->last_region_name[0] = '\0';
     p->last_game_hour = -1;
     p->reputation = 0;
@@ -4241,7 +4289,20 @@ int div_play_run_interactive(const div_play_config_t *cfg)
             uint32_t old_pyr_map=sim.pyr_map[0];
             bool old_pyramid_placed=sim.pyramid_placed;
             int32_t old_level = sim.hero.level; uint32_t old_kills = sim.kills;
-            div_world_sim_tick(&sim,&scene,&story,(float)fixed_dt,dx,dy,&step_foot,&step_hit);
+            const float dt = (float)fixed_dt;
+            div_world_sim_tick(&sim,&scene,&story,dt,dx,dy,&step_foot,&step_hit);
+            if (sim.hero_anim_state != p.prev_hero_anim) {
+                p.prev_hero_anim = sim.hero_anim_state;
+                p.hero_anim_clock = 0.0f;
+            } else {
+                p.hero_anim_clock += dt;
+            }
+            if (sim.dk_anim_state != p.prev_dk_anim) {
+                p.prev_dk_anim = sim.dk_anim_state;
+                p.dk_anim_clock = 0.0f;
+            } else {
+                p.dk_anim_clock += dt;
+            }
             if (sim.hero.level > old_level) div_live_audio_play_event(&p.audio, DIV_SFX_LEVEL_UP, sfx_gain(&p, 0.4f));
             if (sim.kills > old_kills) div_live_audio_play_event(&p.audio, DIV_SFX_ENEMY_DIE, sfx_gain(&p, 0.4f));
             story_cb_ctx_t tick_ctx = {&p, &sim, &story, 0};
@@ -4746,9 +4807,20 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                 int left=8, top=8, cx=left+52, cy=top+52;
                 draw_panel(&p.game,left,top,104,104,0x101820u,0x907040u,220);
                 const div_automap_img_t *am=&p.retail_gfx.automap_img;
+                size_t scene_shroud_len = 0;
+                const uint8_t *scene_shroud = div_world_scene_get_shroud(&scene, &scene_shroud_len);
+                bool live_shroud = scene_shroud && scene_shroud_len > 0;
+                int hero_gx = (int)floor(sim.x/256.0), hero_gy = (int)floor(sim.y/256.0);
                 for (int py=-48;py<48;++py) for (int px=-48;px<48;++px) {
-                    int gx=(int)floor(sim.x/256.0)+px, gy=(int)floor(sim.y/256.0)+py;
-                    if (gx<0 || gy<0 || gx>=128 || gy>=256 || !p.shroud[gy*128+gx]) continue;
+                    int gx=hero_gx+px, gy=hero_gy+py;
+                    if (gx<0 || gy<0 || gx>=128 || gy>=256) continue;
+                    int64_t wx=(int64_t)gx*256, wy=(int64_t)gy*256;
+                    bool explored = live_shroud
+                        ? (div_world_scene_shroud_vis_at(&scene, wx+128, wy+128) >= 16u ||
+                           div_world_scene_shroud_vis_at(&scene, wx+64, wy+64) >= 16u ||
+                           div_world_scene_shroud_vis_at(&scene, wx+192, wy+192) >= 16u)
+                        : p.shroud[gy*128+gx] != 0u;
+                    if (!explored) continue;
                     uint32_t color=0x46525au;
                     if (p.retail_gfx.has_automap_img && am->rgb565 && am->width && am->height) {
                         uint32_t mx=(uint32_t)gx*am->width/128u, my=(uint32_t)gy*am->height/256u;
@@ -4761,8 +4833,12 @@ int div_play_run_interactive(const div_play_config_t *cfg)
                     const div_sim_entity_t *v=&sim.entities[i];
                     if (!v->alive || (v->kind!=DIV_ENT_NPC && v->kind!=DIV_ENT_ENEMY)) continue;
                     int gx=(int)floor(v->x/256.0), gy=(int)floor(v->y/256.0);
-                    if (gx<0 || gy<0 || gx>=128 || gy>=256 || !p.shroud[gy*128+gx]) continue;
-                    int x=gx-(int)floor(sim.x/256.0), y=gy-(int)floor(sim.y/256.0);
+                    if (gx<0 || gy<0 || gx>=128 || gy>=256) continue;
+                    bool visible = live_shroud
+                        ? div_world_scene_shroud_vis_at(&scene, (int64_t)v->x, (int64_t)v->y) >= 32u
+                        : p.shroud[gy*128+gx] != 0u;
+                    if (!visible) continue;
+                    int x=gx-hero_gx, y=gy-hero_gy;
                     if (abs(x)<47 && abs(y)<47) fill(&p.game,cx+x,cy+y,2,2,v->kind==DIV_ENT_ENEMY?0xe04040u:0x40d060u,255);
                 }
                 if (sim.dk_joined) { int x=(int)floor(sim.dkx/256.0)-(int)floor(sim.x/256.0), y=(int)floor(sim.dky/256.0)-(int)floor(sim.y/256.0); if (abs(x)<47 && abs(y)<47) fill(&p.game,cx+x,cy+y,3,3,0x40e8e8u,255); }

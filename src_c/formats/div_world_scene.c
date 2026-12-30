@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "divinity/formats.h"
+#include "../app/div_world_sim.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -24,9 +25,32 @@
 enum { WORLD_WIDTH = 512 * 64, WORLD_HEIGHT = 1024 * 64 };
 enum { STATIC_GROUND_LAYER = 0x01000000u, WORLD_OBJECT_HIDDEN = 0x20000000u };
 enum layer_kind { LAYER_WORLD, LAYER_SHROUD, LAYER_OBJECTS };
+enum { HERO_BIC_SLOTS = 16, HERO_SPRITE_SLOTS = 64, HERO_PARTS = 5, HERO_DIRECTIONS = 20 };
+#define HERO_IDC_RECORD_SIZE 40u
+#define HERO_MAX_UNPACKED (64u * 1024u * 1024u)
+#define HERO_MAX_COMPRESSED (32u * 1024u * 1024u)
 
 /* Seven little-endian words, decoded independently of host layout. */
 typedef struct { uint8_t words[7][4]; } world_object_disk_t;
+
+typedef struct {
+    uint8_t cls, female;
+    char part;
+    uint32_t start, end;
+    uint8_t *unpacked;
+    size_t unpacked_len;
+    uint32_t *frame_offs, *frame_sizes;
+    uint16_t *rx, *ry;
+    uint64_t age;
+} hero_bic_block_t;
+
+typedef struct {
+    div_sprite_rgba_t sprite;
+    uint8_t cls, female, anim_state, running, armor_tier, weapon_class, has_shield;
+    char anim_code;
+    uint32_t dir20, step;
+    uint64_t age;
+} hero_sprite_slot_t;
 
 struct div_world_scene_state {
     uint8_t *world;
@@ -45,9 +69,6 @@ struct div_world_scene_state {
     bool bank_tried[14];
     char data_dir[PATH_CAP];
     div_retail_gfx_t *retail_gfx;
-    uint8_t *roof_cov_bits;
-    size_t roof_cov_bytes;
-    uint32_t roof_cov_count;
     int32_t collide_max_x, collide_max_y;
     int64_t player_wx, player_wy;
     bool has_player_pos;
@@ -55,7 +76,12 @@ struct div_world_scene_state {
     size_t obj_def_count;
     div_world_sector_t sectors[12];
     uint64_t ages[12], clock;
-    struct { div_sprite_rgba_t sprite; uint8_t cls, female, anim, dir; uint32_t frame; uint64_t age; } hero[16];
+    bool hero_key_valid;
+    uint8_t hero_key_cls, hero_key_female;
+    div_dd1_hero_bank_t hero_key_bank;
+    hero_bic_block_t hero_bic[HERO_BIC_SLOTS];
+    uint64_t hero_bic_clock;
+    hero_sprite_slot_t hero[HERO_SPRITE_SLOTS];
     uint64_t hero_clock;
     bool dense_scanned, dense_valid;
     uint32_t dense_x, dense_y, dense_count;
@@ -138,6 +164,43 @@ static bool hero_path(char out[PATH_CAP], const char *prefix, const char *suffix
     return resolve(out, dir, name);
 }
 
+static div_status_t hero_bic_unpack(const char *prefix, char part, uint32_t offset,
+                                   size_t total, uint8_t **out)
+{
+#if LONG_MAX < UINT32_MAX
+    if (offset > (uint32_t)LONG_MAX) return DIV_ERR_BOUNDS;
+#endif
+    char path[PATH_CAP], suffix[8];
+    snprintf(suffix, sizeof suffix, "%c.bic", part);
+    if (!hero_path(path, prefix, suffix)) return DIV_ERR_INVALID;
+    FILE *f = fopen(path, "rb");
+    if (!f) return DIV_ERR_INVALID;
+    uint8_t header[4];
+    bool ok = fseek(f, (long)offset, SEEK_SET) == 0 &&
+              fread(header, 1, sizeof header, f) == sizeof header;
+    uint32_t comp_size = ok ? u32(header) : 0;
+    if (!comp_size || comp_size > HERO_MAX_COMPRESSED) {
+        fclose(f);
+        return DIV_ERR_BOUNDS;
+    }
+
+    uint8_t *compressed = malloc(comp_size), *unpacked = malloc(total);
+    div_status_t status = DIV_ERR_INTERNAL;
+    if (compressed && unpacked) {
+        status = DIV_ERR_BOUNDS;
+        if (fread(compressed, 1, comp_size, f) == comp_size) {
+            size_t written = 0;
+            status = div_lzo1x_decompress(compressed, comp_size, unpacked, total, &written);
+            if (status == DIV_OK && written != total) status = DIV_ERR_INVALID;
+        }
+    }
+    fclose(f);
+    free(compressed);
+    if (status == DIV_OK) *out = unpacked;
+    else free(unpacked);
+    return status;
+}
+
 div_status_t div_dd1_hero_sprite_load(const char *prefix, char part, uint32_t index,
                                        uint8_t record[40], uint8_t **data, size_t *data_size)
 {
@@ -145,7 +208,7 @@ div_status_t div_dd1_hero_sprite_load(const char *prefix, char part, uint32_t in
     if (data_size) *data_size = 0;
     if (!prefix || !record || !data || !data_size || part < 'A' || part > 'E') return DIV_ERR_INVALID;
     memset(record, 0, 40);
-    char path[PATH_CAP], suffix[8]; uint8_t *key = NULL, *compressed = NULL, *unpacked = NULL;
+    char path[PATH_CAP], suffix[8]; uint8_t *key = NULL, *unpacked = NULL;
     size_t key_len = 0, total = 0, frame_off = 0, frame_size = 0;
     div_status_t status = DIV_ERR_INVALID;
     div_dd1_hero_bank_t bank;
@@ -158,48 +221,32 @@ div_status_t div_dd1_hero_sprite_load(const char *prefix, char part, uint32_t in
         if (current == part && index >= bank.keys[k].start && index < bank.keys[k].end) { entry = &bank.keys[k]; break; }
     }
     status = DIV_ERR_INVALID;
-    if (!entry || (uint64_t)entry->start * 40u > LONG_MAX ||
-        (uint64_t)entry->end - entry->start > (64u * 1024u * 1024u) / 40u) goto done;
+    if (!entry || (uint64_t)entry->start * HERO_IDC_RECORD_SIZE > LONG_MAX ||
+        entry->end - entry->start > HERO_MAX_UNPACKED / HERO_IDC_RECORD_SIZE) goto done;
     snprintf(suffix, sizeof suffix, "%c.idc", part);
     if (!hero_path(path, prefix, suffix)) goto done;
     FILE *f = fopen(path, "rb"); if (!f) goto done;
-    bool ok = fseek(f, (long)((uint64_t)entry->start * 40u), SEEK_SET) == 0;
-    uint32_t offset = 0; uint8_t rec[40];
+    bool ok = fseek(f, (long)((uint64_t)entry->start * HERO_IDC_RECORD_SIZE), SEEK_SET) == 0;
+    uint32_t offset = 0; uint8_t rec[HERO_IDC_RECORD_SIZE];
     for (uint32_t i = entry->start; ok && i < entry->end; ++i) {
         if (fread(rec, 1, sizeof rec, f) != sizeof rec) { ok = false; break; }
         if (i == entry->start) offset = u32(rec);
-        size_t size = u32(rec + 4);
-        if (size > 64u * 1024u * 1024u - total) { ok = false; break; }
-        if (i == index) { memcpy(record, rec, 40); frame_off = total; frame_size = size; }
+        uint32_t size = u32(rec + 4);
+        if (size > HERO_MAX_UNPACKED - total) { ok = false; break; }
+        if (i == index) { memcpy(record, rec, sizeof rec); frame_off = total; frame_size = size; }
         total += size;
     }
     fclose(f);
     status = DIV_ERR_BOUNDS;
     if (!ok || !total || !frame_size) goto done;
-#if LONG_MAX < UINT32_MAX
-    if (offset > (uint32_t)LONG_MAX) goto done;
-#endif
-    snprintf(suffix, sizeof suffix, "%c.bic", part);
-    status = DIV_ERR_INVALID;
-    if (!hero_path(path, prefix, suffix) || !(f = fopen(path, "rb"))) goto done;
-    uint8_t header[4];
-    ok = fseek(f, (long)offset, SEEK_SET) == 0 && fread(header, 1, 4, f) == 4;
-    size_t comp_size = ok ? u32(header) : 0;
-    if (!comp_size || comp_size > 32u * 1024u * 1024u) { fclose(f); status = DIV_ERR_BOUNDS; goto done; }
-    compressed = malloc(comp_size); unpacked = malloc(total);
-    if (!compressed || !unpacked) { fclose(f); status = DIV_ERR_INTERNAL; goto done; }
-    ok = fread(compressed, 1, comp_size, f) == comp_size; fclose(f);
-    if (!ok) { status = DIV_ERR_BOUNDS; goto done; }
-    size_t written = 0;
-    status = div_lzo1x_decompress(compressed, comp_size, unpacked, total, &written);
+    status = hero_bic_unpack(prefix, part, offset, total, &unpacked);
     if (status != DIV_OK) goto done;
-    if (written != total) { status = DIV_ERR_INVALID; goto done; }
     *data = malloc(frame_size);
     if (!*data) { status = DIV_ERR_INTERNAL; goto done; }
     memcpy(*data, unpacked + frame_off, frame_size); *data_size = frame_size;
     status = DIV_OK;
 done:
-    free(key); free(compressed); free(unpacked);
+    free(key); free(unpacked);
     if (status != DIV_OK) memset(record, 0, 40);
     return status;
 }
@@ -347,68 +394,327 @@ static bool read_file(const char *path, uint8_t **out, size_t *len, uint64_t max
     *out = p; *len = (size_t)size; return true;
 }
 
+static const div_dd1_hero_bank_t *hero_get_key_bank(struct div_world_scene_state *s,
+                                                   uint8_t cls, bool is_female, const char *prefix)
+{
+    if (s->hero_key_valid && s->hero_key_cls == cls && s->hero_key_female == is_female)
+        return &s->hero_key_bank;
+
+    char path[PATH_CAP];
+    if (!hero_path(path, prefix, ".key")) return NULL;
+    uint8_t *text = NULL;
+    size_t len = 0;
+    if (!read_file(path, &text, &len, 256u * 1024u)) return NULL;
+    s->hero_key_valid = false;
+    div_status_t status = div_dd1_hero_key_parse(&s->hero_key_bank, (const char *)text, len);
+    free(text);
+    if (status != DIV_OK) return NULL;
+
+    s->hero_key_cls = cls;
+    s->hero_key_female = is_female;
+    s->hero_key_valid = true;
+    return &s->hero_key_bank;
+}
+
+static void hero_bic_clear(hero_bic_block_t *block)
+{
+    free(block->unpacked);
+    free(block->frame_offs);
+    free(block->frame_sizes);
+    free(block->rx);
+    free(block->ry);
+    *block = (hero_bic_block_t){0};
+}
+
+static hero_bic_block_t *hero_load_bic_block(struct div_world_scene_state *s, const char *prefix,
+                                            uint8_t cls, bool is_female, char part,
+                                            uint32_t start, uint32_t end)
+{
+    hero_bic_block_t *slot = &s->hero_bic[0];
+    for (size_t i = 0; i < HERO_BIC_SLOTS; ++i) {
+        hero_bic_block_t *block = &s->hero_bic[i];
+        if (block->unpacked && block->cls == cls && block->female == is_female &&
+            block->part == part && block->start == start && block->end == end) {
+            block->age = ++s->hero_bic_clock;
+            return block;
+        }
+        if (block->age < slot->age) slot = block;
+    }
+    hero_bic_clear(slot);
+
+    uint64_t idc_offset = (uint64_t)start * HERO_IDC_RECORD_SIZE;
+    if (end <= start || end - start > HERO_MAX_UNPACKED / HERO_IDC_RECORD_SIZE ||
+        idc_offset > LONG_MAX) return NULL;
+    size_t count = end - start;
+    char path[PATH_CAP], suffix[8];
+    snprintf(suffix, sizeof suffix, "%c.idc", part);
+    if (!hero_path(path, prefix, suffix)) return NULL;
+
+    slot->frame_offs = malloc(count * sizeof *slot->frame_offs);
+    slot->frame_sizes = malloc(count * sizeof *slot->frame_sizes);
+    slot->rx = malloc(count * sizeof *slot->rx);
+    slot->ry = malloc(count * sizeof *slot->ry);
+    if (!slot->frame_offs || !slot->frame_sizes || !slot->rx || !slot->ry) goto fail;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) goto fail;
+    bool ok = fseek(f, (long)idc_offset, SEEK_SET) == 0;
+    size_t total = 0;
+    uint32_t offset = 0;
+    for (size_t i = 0; ok && i < count; ++i) {
+        uint8_t record[HERO_IDC_RECORD_SIZE];
+        if (fread(record, 1, sizeof record, f) != sizeof record) {
+            ok = false;
+            break;
+        }
+        if (i == 0) offset = u32(record);
+        uint32_t size = u32(record + 4);
+        if (size > HERO_MAX_UNPACKED - total) {
+            ok = false;
+            break;
+        }
+        slot->frame_offs[i] = (uint32_t)total;
+        slot->frame_sizes[i] = size;
+        slot->rx[i] = u16(record + 8);
+        slot->ry[i] = u16(record + 10);
+        total += size;
+    }
+    fclose(f);
+    if (!ok || !total || hero_bic_unpack(prefix, part, offset, total, &slot->unpacked) != DIV_OK)
+        goto fail;
+
+    slot->cls = cls;
+    slot->female = is_female;
+    slot->part = part;
+    slot->start = start;
+    slot->end = end;
+    slot->unpacked_len = total;
+    slot->age = ++s->hero_bic_clock;
+    return slot;
+
+fail:
+    hero_bic_clear(slot);
+    return NULL;
+}
+
+static const div_dd1_hero_key_t *hero_find_key_entry(const div_dd1_hero_bank_t *bank,
+                                                   char part, char anim_code, char pref_var)
+{
+    const div_dd1_hero_key_t *first = NULL;
+    int current_part = 'A';
+    for (size_t k = 0; k < bank->count; ++k) {
+        const div_dd1_hero_key_t *entry = &bank->keys[k];
+        if (k > 0 && entry->start == 0) ++current_part;
+        if (current_part > part) break;
+        if (current_part != part || entry->end <= entry->start ||
+            toupper((unsigned char)entry->tag[1]) != anim_code ||
+            toupper((unsigned char)entry->tag[2]) != part) continue;
+        if (!pref_var || toupper((unsigned char)entry->tag[3]) == toupper((unsigned char)pref_var))
+            return entry;
+        if (!first) first = entry;
+    }
+    return first;
+}
+
+static int16_t hero_pivot(int32_t value)
+{
+    if (value < INT16_MIN) return INT16_MIN;
+    if (value > INT16_MAX) return INT16_MAX;
+    return (int16_t)value;
+}
+
+const div_sprite_rgba_t *div_world_scene_dd1_hero_sprite_ex(
+    div_world_scene_t *scene, uint8_t hero_class, bool is_female,
+    uint8_t anim_state, bool running, float yaw_rad,
+    uint8_t armor_tier, uint8_t weapon_class, bool has_shield, float anim_time)
+{
+    if (!scene || !scene->state || scene->state->is_bd) return NULL;
+    struct div_world_scene_state *s = scene->state;
+    static const char *const classes[] = {"war", "wiz", "sur"};
+    static const int16_t feet[][2][2] = {
+        {{114, 153}, {108, 146}},
+        {{113, 194}, {108, 179}},
+        {{113, 153}, {108, 146}},
+    };
+    static const char weapon_variants[] = {
+        [DIV_WPN_SWORD] = 'B', [DIV_WPN_AXE] = 'G', [DIV_WPN_SPEAR] = 'A',
+        [DIV_WPN_BOW] = 'N', [DIV_WPN_CROSSBOW] = 'O', [DIV_WPN_STAFF] = 'I',
+        [DIV_WPN_DAGGER] = 'D', [DIV_WPN_CLUB] = 'M',
+    };
+    uint8_t cls = hero_class == 1 ? 1 : hero_class == 2 ? 2 : 0;
+    if (armor_tier > 3) armor_tier = 3;
+    char prefix[PATH_CAP];
+    int n = snprintf(prefix, sizeof prefix, "%s/static/heroes/%s%c",
+                     s->data_dir, classes[cls], is_female ? 'f' : 'm');
+    if (n < 0 || (size_t)n >= sizeof prefix) return NULL;
+    const div_dd1_hero_bank_t *bank = hero_get_key_bank(s, cls, is_female, prefix);
+    if (!bank) return NULL;
+
+    char anim_code;
+    double fps = 10.0;
+    switch (anim_state) {
+    case 1:
+        anim_code = running ? 'C' : 'A';
+        fps = running ? 28.0 : 24.0;
+        break;
+    case 2:
+        switch (weapon_class) {
+        case DIV_WPN_UNARMED: anim_code = 'Q'; break;
+        case DIV_WPN_BOW: anim_code = 'W'; break;
+        case DIV_WPN_CROSSBOW: anim_code = 'Y'; break;
+        case DIV_WPN_SPEAR: anim_code = 'I'; break;
+        case DIV_WPN_STAFF: anim_code = 'S'; break;
+        case DIV_WPN_SWORD:
+        case DIV_WPN_AXE:
+        case DIV_WPN_DAGGER:
+        case DIV_WPN_CLUB: anim_code = 'K'; break;
+        default: anim_code = 'I'; break;
+        }
+        fps = 24.0;
+        break;
+    case 3: anim_code = 'E'; break;
+    case 4: anim_code = 'D'; break;
+    case 5: anim_code = 'F'; break;
+    default: anim_code = 'B'; break;
+    }
+
+    double y = isfinite(yaw_rad) ? (double)yaw_rad : 1.5707963267948966;
+    double ang = atan2(-cos(y), -sin(y)); /* 0=N, +pi/2=W, pi=S, -pi/2=E */
+    int direction = (int)floor(ang * (10.0 / 3.14159265358979323846) + 0.5);
+    uint32_t dir20 = (uint32_t)((direction + HERO_DIRECTIONS) % HERO_DIRECTIONS);
+    const char variants[HERO_PARTS] = {
+        (char)('0' + (armor_tier > 2 ? 2 : armor_tier)),
+        (char)('0' + armor_tier),
+        weapon_class < sizeof weapon_variants ? weapon_variants[weapon_class] : 0,
+        (char)('0' + armor_tier),
+        armor_tier >= 2 ? '2' : '1',
+    };
+    bool show_shield = has_shield && anim_code != 'E' &&
+        (weapon_class == DIV_WPN_SWORD || weapon_class == DIV_WPN_AXE ||
+         weapon_class == DIV_WPN_DAGGER || weapon_class == DIV_WPN_CLUB);
+    const div_dd1_hero_key_t *entries[HERO_PARTS] = {0};
+    for (size_t i = 0; i < HERO_PARTS; ++i) {
+        char part = (char)('A' + i);
+        if (part == 'C' && (anim_code == 'E' || weapon_class == DIV_WPN_UNARMED)) continue;
+        if (part == 'E' && !show_shield) continue;
+        entries[i] = hero_find_key_entry(bank, part, anim_code, variants[i]);
+        if (!entries[i] && anim_code == 'Y')
+            entries[i] = hero_find_key_entry(bank, part, 'W', variants[i]);
+        if (!entries[i] && (part == 'A' || part == 'B' || part == 'D'))
+            entries[i] = hero_find_key_entry(bank, part, 'B', variants[i]);
+    }
+    const div_dd1_hero_key_t *base_entry = entries[0] ? entries[0] :
+                                          entries[1] ? entries[1] : entries[3];
+    if (!base_entry) return NULL;
+
+    uint32_t base_count = base_entry->end - base_entry->start;
+    uint32_t per_dir = base_count / HERO_DIRECTIONS;
+    if (!per_dir) per_dir = 1;
+    double ticks = isfinite(anim_time) && anim_time > 0.0f ? floor((double)anim_time * fps) : 0.0;
+    uint32_t step = anim_state == 3
+        ? (ticks >= (double)(per_dir - 1u) ? per_dir - 1u : (uint32_t)ticks)
+        : (uint32_t)fmod(ticks, (double)per_dir);
+    hero_sprite_slot_t *slot = &s->hero[0];
+    for (size_t i = 0; i < HERO_SPRITE_SLOTS; ++i) {
+        hero_sprite_slot_t *frame = &s->hero[i];
+        if (frame->sprite.rgba && frame->cls == cls && frame->female == is_female &&
+            frame->anim_state == anim_state && frame->running == running &&
+            frame->armor_tier == armor_tier && frame->weapon_class == weapon_class &&
+            frame->has_shield == has_shield && frame->anim_code == anim_code &&
+            frame->dir20 == dir20 && frame->step == step) {
+            frame->age = ++s->hero_clock;
+            return &frame->sprite;
+        }
+        if (frame->age < slot->age) slot = frame;
+    }
+
+    div_sprite_rgba_t part_sp[HERO_PARTS] = {0};
+    uint16_t part_rx[HERO_PARTS] = {0}, part_ry[HERO_PARTS] = {0};
+    int32_t min_x = INT32_MAX, min_y = INT32_MAX, max_x = 0, max_y = 0;
+    for (size_t i = 0; i < HERO_PARTS; ++i) {
+        const div_dd1_hero_key_t *entry = entries[i];
+        if (!entry) continue;
+        const hero_bic_block_t *block = hero_load_bic_block(
+            s, prefix, cls, is_female, (char)('A' + i), entry->start, entry->end);
+        if (!block) continue;
+
+        uint32_t count = entry->end - entry->start;
+        uint32_t part_per_dir = count / HERO_DIRECTIONS;
+        if (!part_per_dir) part_per_dir = 1;
+        uint32_t part_step = anim_state == 3u && step + 1u >= per_dir ? part_per_dir - 1u : (uint32_t)((uint64_t)step * part_per_dir / per_dir);
+        if (part_step >= part_per_dir) part_step = part_per_dir - 1u;
+        uint64_t rel = (uint64_t)dir20 * part_per_dir + part_step;
+        if (rel >= count) rel = count - 1u;
+        if (div_dd1_hero_decode_frame_rgba(block->unpacked + block->frame_offs[rel],
+                                         block->frame_sizes[rel], &part_sp[i]) != DIV_OK) continue;
+
+        part_rx[i] = block->rx[rel];
+        part_ry[i] = block->ry[rel];
+        int32_t left = part_rx[i], top = part_ry[i];
+        int32_t right = left + (int32_t)part_sp[i].width, bottom = top + (int32_t)part_sp[i].height;
+        if (left < min_x) min_x = left;
+        if (top < min_y) min_y = top;
+        if (right > max_x) max_x = right;
+        if (bottom > max_y) max_y = bottom;
+    }
+
+    div_sprite_rgba_t sprite = {0};
+    if (!part_sp[0].rgba && !part_sp[1].rgba && !part_sp[3].rgba)
+        goto done;
+    if (max_x <= min_x || max_y <= min_y || max_x - min_x > 512 || max_y - min_y > 512)
+        goto done;
+    uint32_t cw = (uint32_t)(max_x - min_x), ch = (uint32_t)(max_y - min_y);
+    uint8_t *rgba = calloc((size_t)cw * ch, 4u);
+    if (!rgba) goto done;
+    sprite = (div_sprite_rgba_t){
+        .width = cw, .height = ch,
+        .pivot_x = hero_pivot(feet[cls][is_female][0] - min_x),
+        .pivot_y = hero_pivot(feet[cls][is_female][1] - min_y),
+        .rgba = rgba, .rgba_size = (size_t)cw * ch * 4u,
+    };
+    for (size_t i = 0; i < HERO_PARTS; ++i) {
+        const div_sprite_rgba_t *part = &part_sp[i];
+        if (!part->rgba) continue;
+        size_t dx = (size_t)(part_rx[i] - min_x), dy = (size_t)(part_ry[i] - min_y);
+        for (size_t row = 0; row < part->height; ++row) {
+            const uint8_t *src = part->rgba + row * part->width * 4u;
+            uint8_t *dst = rgba + ((dy + row) * cw + dx) * 4u;
+            for (size_t col = 0; col < part->width; ++col, src += 4, dst += 4) {
+                if (src[3] > 0) memcpy(dst, src, 4u);
+            }
+        }
+    }
+
+done:
+    for (size_t i = 0; i < HERO_PARTS; ++i) div_sprite_free(&part_sp[i]);
+    if (!sprite.rgba) return NULL;
+    div_sprite_free(&slot->sprite);
+    *slot = (hero_sprite_slot_t){
+        .sprite = sprite, .cls = cls, .female = is_female, .anim_state = anim_state,
+        .running = running, .armor_tier = armor_tier, .weapon_class = weapon_class,
+        .has_shield = has_shield, .anim_code = anim_code, .dir20 = dir20, .step = step,
+        .age = ++s->hero_clock,
+    };
+    return &slot->sprite;
+}
+
 const div_sprite_rgba_t *div_world_scene_dd1_hero_sprite(div_world_scene_t *scene, uint8_t hero_class,
                                                         bool is_female, uint8_t anim_state,
                                                         uint8_t dir8, float anim_time)
 {
-    if (!scene || !scene->state || scene->state->is_bd) return NULL;
-    struct div_world_scene_state *s = scene->state;
-    const char *cls = hero_class == 1 ? "wiz" : hero_class == 2 ? "sur" : "war";
-    char prefix[PATH_CAP], path[PATH_CAP];
-    int n = snprintf(prefix, sizeof prefix, "%s/static/heroes/%s%c", s->data_dir, cls, is_female ? 'f' : 'm');
-    if (n < 0 || (size_t)n >= sizeof prefix || !hero_path(path, prefix, ".key")) return NULL;
-    uint8_t *text = NULL; size_t len = 0;
-    if (!read_file(path, &text, &len, 256u * 1024u)) return NULL;
-    div_dd1_hero_bank_t bank;
-    div_status_t status = div_dd1_hero_key_parse(&bank, (const char *)text, len);
-    free(text);
-    if (status != DIV_OK) return NULL;
-    const div_dd1_hero_key_t *first = NULL, *chosen = NULL;
-    unsigned wanted = anim_state == 1 ? 1u : anim_state == 2 ? 2u : 0u, ordinal = 0;
-    for (size_t i = 0; i < bank.count; ++i) {
-        if (i && bank.keys[i].start == 0) break;
-        if (bank.keys[i].end <= bank.keys[i].start) continue;
-        if (!first) first = &bank.keys[i];
-        if (ordinal++ == wanted) { chosen = &bank.keys[i]; break; }
-    }
-    if (!chosen) chosen = first;
-    if (!chosen) return NULL;
-    uint32_t count = chosen->end - chosen->start, per_dir = count / 8u;
-    if (!per_dir) per_dir = 1;
-    double ticks = isfinite(anim_time) && anim_time > 0 ? floor((double)anim_time * 10.0) : 0;
-    uint32_t step = anim_state == 3 ? per_dir - 1u : (uint32_t)fmod(ticks, (double)per_dir);
-    uint64_t relative = (uint64_t)(dir8 % 8u) * per_dir + step;
-    if (relative >= count) relative = count - 1u;
-    uint32_t index = chosen->start + (uint32_t)relative;
-    for (size_t i = 0; i < 16; ++i) {
-        if (s->hero[i].sprite.rgba && s->hero[i].cls == hero_class && s->hero[i].female == (uint8_t)is_female &&
-            s->hero[i].anim == anim_state && s->hero[i].dir == dir8 % 8u && s->hero[i].frame == index) {
-            s->hero[i].age = ++s->hero_clock; return &s->hero[i].sprite;
-        }
-    }
-    uint8_t record[40], *data = NULL; size_t size = 0;
-    if (div_dd1_hero_sprite_load(prefix, 'A', index, record, &data, &size) != DIV_OK) return NULL;
-    div_sprite_rgba_t sprite;
-    status = div_dd1_hero_decode_frame_rgba(data, size, &sprite); free(data);
-    if (status != DIV_OK) return NULL;
-    size_t slot = 0;
-    for (size_t i = 1; i < 16; ++i) if (s->hero[i].age < s->hero[slot].age) slot = i;
-    div_sprite_free(&s->hero[slot].sprite);
-    s->hero[slot].sprite = sprite; s->hero[slot].cls = hero_class;
-    s->hero[slot].female = (uint8_t)is_female; s->hero[slot].anim = anim_state;
-    s->hero[slot].dir = dir8 % 8u; s->hero[slot].frame = index; s->hero[slot].age = ++s->hero_clock;
-    return &s->hero[slot].sprite;
+    return div_world_scene_dd1_hero_sprite_ex(scene, hero_class, is_female, anim_state, false,
+        (float)(dir8 & 7u) * 0.7853981633974483f, 1u, 1u, true, anim_time);
 }
 
 void div_world_scene_close(div_world_scene_t *scene)
 {
     if (!scene || !scene->state) return;
     struct div_world_scene_state *s = scene->state;
-    for (size_t i = 0; i < 16; ++i) div_sprite_free(&s->hero[i].sprite);
+    for (size_t i = 0; i < HERO_SPRITE_SLOTS; ++i) div_sprite_free(&s->hero[i].sprite);
+    for (size_t i = 0; i < HERO_BIC_SLOTS; ++i) hero_bic_clear(&s->hero_bic[i]);
     for (size_t i = 0; i < 12; ++i) free(s->sectors[i].obj_pool);
     for (size_t i = 0; i < 14; ++i) div_cpacked_bank_close(&s->banks[i]);
     free(s->objects_seen); free(s->objects_raw);
-    free(s->roof_cov_bits);
     free(s->st_w0); free(s->st_w1); free(s->shroud_orig); free(s->shroud); free(s->world); free(s); scene->state = NULL;
 }
 
@@ -887,10 +1193,6 @@ void div_world_scene_set_retail_gfx(div_world_scene_t *scene, div_retail_gfx_t *
     if (!scene || !scene->state) return;
     struct div_world_scene_state *s = scene->state;
     s->retail_gfx = gfx;
-    free(s->roof_cov_bits);
-    s->roof_cov_count = gfx ? gfx->roofs.count : 0u;
-    s->roof_cov_bytes = s->roof_cov_count / 8u + (s->roof_cov_count % 8u != 0u);
-    s->roof_cov_bits = s->roof_cov_bytes ? malloc(s->roof_cov_bytes) : NULL;
     s->collide_max_x = s->collide_max_y = 0;
     if (!gfx || !gfx->has_collide_world) return;
     for (uint32_t i = 0u; i < gfx->collide_world.count; ++i) {
@@ -910,34 +1212,138 @@ void div_world_scene_set_player_pos(div_world_scene_t *scene, int64_t wx, int64_
     }
 }
 
+static uint32_t dd1_scan_dir_block(const div_cpacked_bank_t *bank, uint32_t start_id,
+                                   uint32_t ref_h, uint32_t min_h_num, uint32_t min_h_den,
+                                   bool allow_uniform,
+                                   uint32_t dir_start[20], uint32_t dir_len[20], uint32_t *out_end)
+{
+    uint64_t min_height = (uint64_t)ref_h * min_h_num / min_h_den;
+    uint64_t max_height = (uint64_t)ref_h * 4u / 3u;
+    uint32_t num_dirs = 0u, first_len = 0u;
+    uint32_t start = start_id, w, h;
+    *out_end = start_id;
+    if (!div_cpacked_bank_get_dims(bank, start, &w, &h)) return 0u;
+
+    while (num_dirs < 20u && w && h && h >= min_height && h <= max_height) {
+        uint32_t end = start, next_w, next_h;
+        bool have_next;
+        do {
+            if (end - start == 32u && num_dirs == 0u && allow_uniform) break;
+            if (end == UINT32_MAX || end - start == 32u) return num_dirs;
+            ++end;
+            have_next = div_cpacked_bank_get_dims(bank, end, &next_w, &next_h);
+        } while (have_next && next_w == w && next_h == h);
+
+        uint32_t len = end - start;
+        if (num_dirs == 0u) first_len = len;
+        uint32_t min_len = first_len > 2u ? first_len - 2u : 1u;
+        if (len < min_len || len > first_len + 2u) break;
+        dir_start[num_dirs] = start;
+        dir_len[num_dirs] = len;
+        ++num_dirs;
+        *out_end = end;
+
+        if (len == 32u && have_next && next_w == w && next_h == h) break;
+        if (!have_next) break;
+        start = end;
+        w = next_w;
+        h = next_h;
+    }
+    return num_dirs;
+}
+
 uint32_t div_world_scene_dd1_anim_sprite(div_world_scene_t *scene, uint32_t base_sprite_id,
                                         uint8_t dir8, uint8_t anim_state, float anim_time)
 {
+    if (!scene || !scene->state || !div_world_scene_sprite(scene, 1, base_sprite_id))
+        return base_sprite_id;
+    const div_cpacked_bank_t *bank = &scene->state->banks[1];
+    uint32_t w0, h0;
+    if (!div_cpacked_bank_get_dims(bank, base_sprite_id, &w0, &h0) || !w0 || !h0)
+        return base_sprite_id;
+
+    uint32_t run_start = base_sprite_id;
+
+    uint32_t primary_start[20], primary_len[20], block_end;
+    uint32_t num_dirs = dd1_scan_dir_block(bank, run_start, h0, 2u, 3u, true,
+                                           primary_start, primary_len, &block_end);
+    if (num_dirs == 0u) return base_sprite_id;
+    uint32_t run_len = primary_len[0], nw, nh;
     dir8 &= 7u;
     double time = isfinite(anim_time) && anim_time > 0.0f ? anim_time : 0.0;
-    uint32_t offset = dir8 * 5u;
-    if (anim_state == 1u || anim_state == 2u) {
-        double frames = time * (anim_state == 1u ? 8.0 : 12.0);
-        offset += (uint32_t)fmod(frames, 5.0);
-        if (anim_state == 2u && base_sprite_id <= UINT32_MAX - offset - 43u) {
-            uint32_t candidate = base_sprite_id + offset + 43u;
-            const div_sprite_rgba_t *sprite = div_world_scene_sprite(scene, 1, candidate);
-            if (sprite && sprite->width && sprite->height) return candidate;
+    if (num_dirs == 1u && run_len == 32u && run_start <= UINT32_MAX - 32u &&
+        div_cpacked_bank_get_dims(bank, run_start + 32u, &nw, &nh) && nw == w0 && nh == h0) {
+        uint32_t offset = dir8 * 5u;
+        if (anim_state == DIV_ANIM_WALK || anim_state == DIV_ANIM_ATTACK) {
+            double fps = anim_state == DIV_ANIM_WALK ? 8.0 : 12.0;
+            offset += (uint32_t)fmod(floor(time * fps), 5.0);
+            if (anim_state == DIV_ANIM_ATTACK && base_sprite_id <= UINT32_MAX - offset - 43u) {
+                uint32_t candidate = base_sprite_id + offset + 43u;
+                const div_sprite_rgba_t *sp = div_world_scene_sprite(scene, 1, candidate);
+                if (sp && sp->width && sp->height) return candidate;
+            }
+        } else if (anim_state == DIV_ANIM_DIE) {
+            double frame = floor(time * 10.0);
+            offset = 40u + (frame >= 2.0 ? 2u : (uint32_t)frame);
         }
-    } else if (anim_state == 3u) {
-        double frames = time * 10.0;
-        offset = 40u + (frames >= 2.0 ? 2u : (uint32_t)frames);
+        if (base_sprite_id <= UINT32_MAX - offset) {
+            uint32_t candidate = base_sprite_id + offset;
+            const div_sprite_rgba_t *sp = div_world_scene_sprite(scene, 1, candidate);
+            if (sp && sp->width && sp->height) return candidate;
+        }
+        return base_sprite_id;
     }
-    if (base_sprite_id <= UINT32_MAX - offset) {
-        uint32_t candidate = base_sprite_id + offset;
-        const div_sprite_rgba_t *sprite = div_world_scene_sprite(scene, 1, candidate);
-        if (sprite && sprite->width && sprite->height) return candidate;
+    const uint32_t *dir_start = primary_start, *dir_len = primary_len;
+
+    uint32_t follow_start[20], follow_len[20], die_start[20], die_len[20];
+    if (anim_state == DIV_ANIM_ATTACK || anim_state == DIV_ANIM_DIE) {
+        uint32_t follow_end;
+        uint32_t min_h_num = anim_state == DIV_ANIM_DIE ? 1u : 2u;
+        uint32_t follow_dirs = dd1_scan_dir_block(bank, block_end, h0, min_h_num, 3u, false,
+                                                  follow_start, follow_len, &follow_end);
+        if (follow_dirs >= 1u && follow_len[0] >= 2u) {
+            dir_start = follow_start;
+            dir_len = follow_len;
+            num_dirs = follow_dirs;
+            if (anim_state == DIV_ANIM_DIE && follow_dirs >= 4u) {
+                uint32_t die_end;
+                uint32_t die_dirs = dd1_scan_dir_block(bank, follow_end, h0, 1u, 3u, false,
+                                                        die_start, die_len, &die_end);
+                if (die_dirs >= 1u && die_len[0] >= 2u) {
+                    dir_start = die_start;
+                    dir_len = die_len;
+                    num_dirs = die_dirs;
+                }
+            }
+        }
     }
-    if (base_sprite_id <= UINT32_MAX - dir8) {
-        uint32_t candidate = base_sprite_id + dir8;
-        const div_sprite_rgba_t *sprite = div_world_scene_sprite(scene, 1, candidate);
-        if (sprite && sprite->width && sprite->height) return candidate;
+
+    uint32_t dir_idx = num_dirs >= 4u ? dir8 * num_dirs / 8u : 0u;
+    if (dir_idx >= num_dirs) dir_idx = num_dirs - 1u;
+    uint32_t dlen = dir_len[dir_idx];
+    uint32_t step = 0u;
+    switch (anim_state) {
+    case DIV_ANIM_IDLE:
+        if (dlen > 2u)
+            step = (uint32_t)fmod(floor(time * 2.5), (double)(dlen < 4u ? dlen : 4u));
+        break;
+    case DIV_ANIM_WALK:
+        step = (uint32_t)fmod(floor(time * 9.0), (double)dlen);
+        break;
+    case DIV_ANIM_ATTACK:
+        step = (uint32_t)fmod(floor(time * 12.0), (double)dlen);
+        break;
+    case DIV_ANIM_DIE: {
+        double frame = floor(time * 8.0);
+        step = frame >= dlen ? dlen - 1u : (uint32_t)frame;
+        break;
     }
+    default:
+        break;
+    }
+    uint32_t candidate = dir_start[dir_idx] + step;
+    const div_sprite_rgba_t *cand_sp = div_world_scene_sprite(scene, 1, candidate);
+    if (cand_sp && cand_sp->width && cand_sp->height) return candidate;
     return base_sprite_id;
 }
 
@@ -1432,8 +1838,7 @@ qsort(objects, count, sizeof(*objects), object_order);
         }
         const div_sprite_rgba_t *sp = objects[i].actor && objects[i].actor->custom_sprite ? objects[i].actor->custom_sprite : div_world_scene_sprite(scene, objects[i].bank, objects[i].id);
         if (!sp) continue;
-        /* World coordinates are the sprite's screen-aligned top-left.
-         * The pivot is its foot/sort anchor, not a draw-origin offset. */
+        /* World objects use sprite top-left coordinates. Actors use foot coordinates. */
         int64_t x = objects[i].x - cam_x;
         int64_t y = objects[i].y - objects[i].z - cam_y;
 if (objects[i].actor) {
@@ -1448,7 +1853,13 @@ if (objects[i].actor) {
             else for (unsigned k = 0; k < 3; ++k) p[k] /= 2;
         }
     }
-    x -= sp->width / 2; y = a->world_y - cam_y - sp->height + 6;
+    if (a->custom_sprite && (sp->pivot_x != 0 || sp->pivot_y != 0)) {
+        x = a->world_x - cam_x - sp->pivot_x;
+        y = a->world_y - cam_y - sp->pivot_y;
+    } else {
+        x -= sp->width / 2;
+        y = a->world_y - cam_y - sp->height + 6;
+    }
 }
 
     blit(fb, w, h, stride, sp, x, y);
@@ -1489,15 +1900,6 @@ for (size_t i = 0; i < emissive_count; ++i) {
 unsigned boost = (unsigned)(nearby * (p[0] > 90 && p[0] > p[1] ? 235.0f : 72.0f));
 if (boost > vis) vis = boost;
 for (size_t k = 0; k < 3; ++k) p[k] = (uint8_t)(p[k] * vis / 255u);
-if (is_bd && (cam_y + (int64_t)h / 2) / 64 <= 300 &&
-    x > w * 28u / 100u && x < w * 75u / 100u && y < h * 62u / 100u) {
-    float nx = (float)x / (float)w, ny = (float)y / (float)h;
-    float envelope = (nx - 0.28f) * (0.75f - nx) * (0.62f - ny);
-    float ray = (float)((x + y / 2u) % 120u) / 120.0f;
-    ray = ray < 0.5f ? ray * 2.0f : (1.0f - ray) * 2.0f;
-    float add = envelope * ray * (float)vis / 255.0f * 90.0f;
-    p[0] = channel(p[0] + add); p[1] = channel(p[1] + add); p[2] = channel(p[2] + add * 0.9f);
-}
 
     }
 free(objects);
@@ -1510,6 +1912,8 @@ if (hd2d) for (uint32_t by = 0; by < h; by += 4) for (uint32_t bx = 0; bx < w; b
     for (uint32_t dy = 0; dy < 4 && by + dy < h; ++dy) for (uint32_t dx = 0; dx < 4 && bx + dx < w; ++dx) {
         uint32_t x = bx + dx, y = by + dy;
         uint8_t *p = fb + (size_t)y * stride + (size_t)x * 4;
+        if (scene->state->shroud && p[0] == 0 && p[1] == 0 && p[2] == 0 &&
+            div_world_scene_shroud_vis_at(scene, cam_x + x, cam_y + y) == 0u) continue;
         float fx = (float)dx / 4.0f, fy = (float)dy / 4.0f;
         float edge_x = (float)x / (float)w - 0.5f, edge_y = (float)y / (float)h - 0.5f;
         float vignette = 1.0f - 0.22f * (edge_x * edge_x + edge_y * edge_y);
@@ -1556,6 +1960,22 @@ bool div_world_scene_is_indoor_tile(div_world_scene_t *scene, int64_t wx, int64_
     return tile && (tile->flags1 & 0x04u) != 0;
 }
 
+uint8_t div_world_scene_shroud_vis_at(const div_world_scene_t *scene, int64_t wx, int64_t wy)
+{
+    if (!scene || !scene->state || !scene->state->shroud ||
+        scene->state->shroud_len < SHROUD_SIZE || scene->state->shroud[0] != 1u) return 255u;
+    if (wx < 0 || wx >= WORLD_WIDTH || wy < 0 || wy >= WORLD_HEIGHT) return 0u;
+    int64_t tx = wx / 64, ty = wy / 64;
+    unsigned fx = (unsigned)(wx - tx * 64), fy = (unsigned)(wy - ty * 64);
+    const uint8_t *p = scene->state->shroud + 1u + (size_t)ty * 513u + (size_t)tx;
+    unsigned b00 = (15u - (p[0] & 15u)) * 255u / 15u;
+    unsigned b10 = (15u - (p[1] & 15u)) * 255u / 15u;
+    unsigned b01 = (15u - (p[513] & 15u)) * 255u / 15u;
+    unsigned b11 = (15u - (p[514] & 15u)) * 255u / 15u;
+    return (uint8_t)((b00 * (64u - fx) * (64u - fy) + b10 * fx * (64u - fy) +
+                      b01 * (64u - fx) * fy + b11 * fx * fy) / 4096u);
+}
+
 static void draw_roof_bricks(uint8_t *fb, size_t stride, int64_t cam_x, int64_t cam_y,
                              int64_t x0, int64_t y0, int64_t x1, int64_t y1, unsigned alpha)
 {
@@ -1571,67 +1991,6 @@ static void draw_roof_bricks(uint8_t *fb, size_t stride, int64_t cam_x, int64_t 
     }
 }
 
-static void draw_uncovered_bricks(const div_retail_gfx_t *gfx, uint32_t want_map,
-                                  const uint8_t *cov_bits,
-                                  uint8_t *fb, size_t stride, int64_t cam_x, int64_t cam_y,
-                                  int64_t x0, int64_t y0, int64_t x1, int64_t y1, unsigned alpha)
-{
-    unsigned tw = (unsigned)(x1 - x0), th = (unsigned)(y1 - y0);
-    uint64_t cov[64] = {0};
-    uint64_t full = tw == 64u ? UINT64_MAX : (1ULL << tw) - 1ULL;
-    bool any_cov = false;
-    for (uint32_t i = 0u; cov_bits && i < gfx->roofs.count; ++i) {
-        if (!(cov_bits[i >> 3] & (1u << (i & 7u)))) continue;
-        const div_roof_entry_t *r = &gfx->roofs.entries[i];
-        if (r->map_id != want_map || !r->width || !r->height) continue;
-        int64_t rx0 = (int64_t)r->world_x - (int64_t)r->offset_x;
-        int64_t ry0 = (int64_t)r->world_y - (int64_t)r->offset_y - (int64_t)r->world_height;
-        if (rx0 >= x1 || ry0 >= y1 || rx0 + r->width <= x0 || ry0 + r->height <= y0) continue;
-        uint32_t bw, bh;
-        if (!div_roof_stream_get_dims(&gfx->roof_stream, r->id, &bw, &bh)) continue;
-        uint32_t rw = bw && bw < r->width ? bw : r->width;
-        uint32_t rh = bh && bh < r->height ? bh : r->height;
-        int64_t rx1 = rx0 + rw;
-        int64_t ry1 = ry0 + rh;
-        int64_t ix0 = rx0 > x0 ? rx0 : x0, iy0 = ry0 > y0 ? ry0 : y0;
-        int64_t ix1 = rx1 < x1 ? rx1 : x1, iy1 = ry1 < y1 ? ry1 : y1;
-        if (ix0 >= ix1 || iy0 >= iy1) continue;
-        unsigned lx0 = (unsigned)(ix0 - x0), lw = (unsigned)(ix1 - ix0);
-        uint64_t mask = lw == 64u ? UINT64_MAX : ((1ULL << lw) - 1ULL) << lx0;
-        for (int64_t y = iy0; y < iy1; ++y) cov[y - y0] |= mask;
-        any_cov = true;
-    }
-    if (!any_cov) {
-        draw_roof_bricks(fb, stride, cam_x, cam_y, x0, y0, x1, y1, alpha);
-        return;
-    }
-    bool all_cov = true;
-    for (unsigned dy = 0; dy < th; ++dy) {
-        if (cov[dy] != full) {
-            all_cov = false;
-            break;
-        }
-    }
-    if (all_cov) return;
-    for (unsigned dy = 0; dy < th; ++dy) {
-        uint64_t rem = ~cov[dy] & full;
-        unsigned ex = 0;
-        while (rem) {
-            while (!(rem & 1u)) {
-                rem >>= 1;
-                ++ex;
-            }
-            unsigned sx = ex;
-            while (rem & 1u) {
-                rem >>= 1;
-                ++ex;
-            }
-            draw_roof_bricks(fb, stride, cam_x, cam_y, x0 + sx, y0 + dy,
-                             x0 + ex, y0 + dy + 1, alpha);
-        }
-    }
-}
-
 void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb, uint32_t w, uint32_t h,
                                          size_t stride, int64_t cam_x, int64_t cam_y, float roof_alpha)
 {
@@ -1641,49 +2000,34 @@ void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb, 
     if (cam_x >= 512 * 64 || cam_y >= 1024 * 64 ||
         cam_x <= -(int64_t)w || cam_y <= -(int64_t)h) return;
     struct div_world_scene_state *s = scene->state;
-    /* Real retail roofs.000 streaming renderer with per-building proximity fade. */
-    uint32_t want_map = s->is_bd ? 0u : s->current_map_or_act;
     bool has_retail_roofs = s->retail_gfx && s->retail_gfx->has_roofs && s->retail_gfx->has_roof_stream;
-    uint8_t stack_bits[64] = {0};
-    uint8_t *cov_bits = NULL;
-    if (has_retail_roofs && !s->is_bd) {
-        uint32_t count = s->retail_gfx->roofs.count;
-        if (s->roof_cov_bits && s->roof_cov_count == count) {
-            cov_bits = s->roof_cov_bits;
-            memset(cov_bits, 0, s->roof_cov_bytes);
-        } else if (count <= sizeof stack_bits * 8u) {
-            cov_bits = stack_bits;
-        }
-    }
-    bool render_retail = has_retail_roofs && (s->is_bd || cov_bits != NULL);
-    if (render_retail) {
+    if (has_retail_roofs) {
+        uint32_t want_map = s->is_bd ? 0u : s->current_map_or_act;
         for (uint32_t i = 0u; i < s->retail_gfx->roofs.count; ++i) {
             const div_roof_entry_t *r = &s->retail_gfx->roofs.entries[i];
             if (r->map_id != want_map || r->width == 0u || r->height == 0u) continue;
-            int64_t rx0 = (int64_t)r->world_x - (int64_t)r->offset_x;
-            int64_t ry0 = (int64_t)r->world_y - (int64_t)r->offset_y - (int64_t)r->world_height;
+            int64_t rx0 = (int64_t)r->world_x;
+            int64_t ry0 = (int64_t)r->world_y;
             int64_t rx1 = rx0 + (int64_t)r->width;
             int64_t ry1 = ry0 + (int64_t)r->height;
             if (rx1 <= cam_x || ry1 <= cam_y || rx0 >= cam_x + (int64_t)w || ry0 >= cam_y + (int64_t)h)
                 continue;
-            /* Fade only the specific building roof whose footprint contains the player. */
-            int64_t fy0 = (int64_t)r->world_y - (int64_t)r->offset_y;
-            int64_t fy1 = fy0 + (int64_t)r->height;
-            float alpha_f = s->has_player_pos ? 1.0f : unit_ratio(roof_alpha);
-            int64_t px = s->player_wx, py = s->player_wy;
-            if (s->has_player_pos && px >= rx0 && px <= rx1 && py >= fy0 && py <= fy1) {
-                float dx = fminf((float)(px - rx0), (float)(rx1 - px));
-                float dy = fminf((float)(py - fy0), (float)(fy1 - py));
-                float half_min_dim = 0.5f * fminf((float)r->width, (float)r->height);
-                float t = unit_ratio(fminf(dx, dy) / fminf(48.0f, half_min_dim));
-                alpha_f = 1.0f - t * (1.0f - unit_ratio(roof_alpha) * 0.18f);
+            float alpha_f = 1.0f;
+            if (!s->has_player_pos) {
+                alpha_f = unit_ratio(roof_alpha);
+            } else {
+                int64_t px = s->player_wx, py = s->player_wy;
+                bool player_under = div_world_scene_is_indoor_tile(scene, px, py) &&
+                                    px >= rx0 && px <= rx1 &&
+                                    py >= ry0 && py <= ry1 + (int64_t)r->world_height;
+                if (player_under) alpha_f = unit_ratio(roof_alpha);
             }
             unsigned alpha = alpha_f > 0.02f ? (unsigned)(alpha_f * 255.0f + 0.5f) : 0u;
-            if (div_roof_stream_blit(&s->retail_gfx->roof_stream, r->id, fb, w, h, stride,
-                                     rx0, ry0, cam_x, cam_y, alpha, r->width, r->height) != DIV_OK)
-                continue;
-            if (cov_bits) cov_bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
+            div_roof_stream_blit_shrouded(&s->retail_gfx->roof_stream, r->id, fb, w, h, stride,
+                                          rx0, ry0, cam_x, cam_y, alpha, r->width, r->height,
+                                          s->shroud, s->shroud_len);
         }
+        return;
     }
     if (s->is_bd) return;
     if (!(roof_alpha > 0.02f)) return;
@@ -1699,12 +2043,7 @@ void div_world_scene_render_roof_overlay(div_world_scene_t *scene, uint8_t *fb, 
             int64_t y0 = ty * 64 > top ? ty * 64 : top;
             int64_t x1 = tx * 64 + 64 < right ? tx * 64 + 64 : right;
             int64_t y1 = ty * 64 + 64 < bottom ? ty * 64 + 64 : bottom;
-            if (!has_retail_roofs) {
-                draw_roof_bricks(fb, stride, cam_x, cam_y, x0, y0, x1, y1, alpha);
-                continue;
-            }
-            draw_uncovered_bricks(s->retail_gfx, want_map, cov_bits, fb, stride, cam_x, cam_y,
-                                  x0, y0, x1, y1, alpha);
+            draw_roof_bricks(fb, stride, cam_x, cam_y, x0, y0, x1, y1, alpha);
         }
     }
 }

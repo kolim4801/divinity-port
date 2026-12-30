@@ -100,6 +100,120 @@ static void draw_actor(void *user, int64_t actor, uint8_t *fb, uint32_t w, uint3
     ++*(unsigned *)user;
 }
 
+static int dd1_roofs(const char *path)
+{
+    char rpath[4096];
+    int n = snprintf(rpath, sizeof rpath, "%s/static/imagelists/roofs.000", path);
+    CHECK(n >= 0 && (size_t)n < sizeof rpath);
+    div_roof_stream_t st = {0};
+    CHECK(div_roof_stream_open(&st, rpath, false) == DIV_OK);
+    uint32_t count = st.count, i = 0;
+    uint8_t fb[16 * 16 * 4] = {0};
+    for (; count == 131 && i < count; ++i) {
+        uint32_t rw = 0, rh = 0;
+        if (div_roof_stream_blit(&st, st.dir[i].id, fb, 16, 16, 64, 100000, 100000, 0, 0, 255, 8192, 8192) != DIV_OK ||
+            !div_roof_stream_get_dims(&st, st.dir[i].id, &rw, &rh) || rw == 0 || rh == 0) {
+            fprintf(stderr, "DD1 roof entry %u (id=%u) failed stream index\n", (unsigned)i, (unsigned)st.dir[i].id);
+            break;
+        }
+    }
+    div_roof_stream_close(&st);
+    CHECK(count == 131 && i == count);
+    return 0;
+}
+
+typedef struct {
+    uint8_t state;
+    bool running;
+    float yaw;
+} dd1_pose_t;
+
+static int dd1_distinct_poses(div_world_scene_t *scene, const dd1_pose_t *poses, size_t count)
+{
+    div_sprite_rgba_t snapshots[5] = {0};
+    CHECK(count <= sizeof snapshots / sizeof snapshots[0]);
+    bool distinct = true;
+    size_t i = 0;
+    for (; i < count && distinct; ++i) {
+        const div_sprite_rgba_t *sp = div_world_scene_dd1_hero_sprite_ex(scene, 0, false,
+            poses[i].state, poses[i].running, poses[i].yaw, 1, 1, true, 0.25f);
+        if (!sp || !sp->rgba || !sp->rgba_size) break;
+        uint8_t *rgba = malloc(sp->rgba_size);
+        if (!rgba) break;
+        memcpy(rgba, sp->rgba, sp->rgba_size);
+        snapshots[i] = *sp;
+        snapshots[i].rgba = rgba;
+        for (size_t j = 0; j < i; ++j) {
+            const div_sprite_rgba_t *prev = &snapshots[j];
+            if (sp->width == prev->width && sp->height == prev->height &&
+                sp->rgba_size == prev->rgba_size && memcmp(rgba, prev->rgba, sp->rgba_size) == 0) {
+                distinct = false;
+                break;
+            }
+        }
+    }
+    for (size_t j = 0; j < count; ++j) free(snapshots[j].rgba);
+    CHECK(i == count && distinct);
+    return 0;
+}
+
+static int dd1_heroes(div_world_scene_t *scene)
+{
+    for (uint8_t cls = 0; cls < 3; ++cls) for (unsigned fem = 0; fem < 2; ++fem) {
+        const div_sprite_rgba_t *sp = div_world_scene_dd1_hero_sprite_ex(scene, cls, fem != 0,
+            0, false, 1.5707963f, 1, 1, true, 0.25f);
+        CHECK(sp && sp->rgba && sp->width > 0 && sp->height > 70);
+        CHECK(sp->pivot_x > 0 && sp->pivot_y > 0);
+        size_t opaque = 0;
+        for (size_t i = 3; i < sp->rgba_size; i += 4) if (sp->rgba[i]) ++opaque;
+        CHECK(opaque > 0);
+    }
+    const dd1_pose_t animations[] = {
+        {0, false, 1.5707963f}, {1, false, 1.5707963f}, {1, true, 1.5707963f},
+        {2, false, 1.5707963f}, {3, false, 1.5707963f},
+    };
+    const dd1_pose_t directions[] = {
+        {1, false, -1.5707963f}, {1, false, 0.0f},
+        {1, false, 1.5707963f}, {1, false, 3.1415926f},
+    };
+    CHECK(dd1_distinct_poses(scene, animations, sizeof animations / sizeof animations[0]) == 0);
+    CHECK(dd1_distinct_poses(scene, directions, sizeof directions / sizeof directions[0]) == 0);
+    return 0;
+}
+
+static int bd_heroes(const char *path)
+{
+    enum { width = 256, height = 256, stride = width * 4, frame_size = height * stride };
+    const float yaws[] = {3.1415926f, 1.5707963f, 0.0f, -1.5707963f};
+    uint8_t *frames = malloc(4u * frame_size);
+    CHECK(frames != NULL);
+    unsigned i = 0;
+    bool distinct = true;
+    for (; i < 6 && distinct; ++i) {
+        bool is_dk = i == 5, is_female = i == 4;
+        uint8_t *fb = frames + (i < 4 ? i : 0) * frame_size;
+        memset(fb, 0, frame_size);
+        if (div_bd_render_real_actor_ex(path, fb, width, height, stride, 128.0f, 200.0f,
+                0.65f, i < 4 ? yaws[i] : 0.0f, NULL, 0.0f,
+                is_dk, is_female, is_dk ? 2 : 1, 1, 0u, false) != DIV_OK) break;
+        size_t opaque = 0;
+        size_t first = is_dk ? 132 * stride : 0;
+        size_t end = is_dk ? 166 * stride : frame_size;
+        for (size_t p = first + 3; p < end; p += 4) if (fb[p] == 255) ++opaque;
+        if (opaque <= (is_dk ? 100u : 500u)) break;
+        for (unsigned j = 0; i < 4 && j < i; ++j) {
+            if (memcmp(fb, frames + j * frame_size, frame_size) == 0) {
+                distinct = false;
+                break;
+            }
+        }
+    }
+    free(frames);
+    if (i < 6) fprintf(stderr, "BD actor render check failed at case %u\n", distinct ? i : i - 1);
+    CHECK(i == 6 && distinct);
+    return 0;
+}
+
 static int retail(const char *path, bool bd)
 {
     if (!present(path)) { printf("SKIP retail data: %s\n", path && *path ? path : "(unset)"); return 0; }
@@ -108,23 +222,21 @@ static int retail(const char *path, bool bd)
     if (bd) CHECK(d.locations.count > 0 && d.regions.count > 0 && d.modifiers.count > 0 && d.bf_config.dungeon_count > 0);
     else CHECK(d.locations.count >= 2000 && d.regions.count >= 400 && d.treasure.count > 0);
     div_retail_data_free(&d);
+    if (bd) CHECK(bd_heroes(path) == 0);
+    else CHECK(dd1_roofs(path) == 0);
     div_world_scene_t scene = {0};
     CHECK(div_world_scene_open_map(&scene, path, bd, bd ? 1u : 0u, NULL) == DIV_OK);
     if (!bd) {
-        for (uint8_t cls = 0; cls < 3; ++cls) for (unsigned fem = 0; fem < 2; ++fem) {
-            const div_sprite_rgba_t *sp = div_world_scene_dd1_hero_sprite(&scene, cls, fem != 0, 0, 2, 0.25f);
-            CHECK(sp && sp->width && sp->height && sp->rgba);
-            size_t opaque = 0;
-            for (size_t i = 3; i < sp->rgba_size; i += 4) if (sp->rgba[i]) ++opaque;
-            CHECK(opaque > 0);
-        }
+        int result = dd1_heroes(&scene);
+        div_world_scene_close(&scene);
+        CHECK(result == 0);
     } else {
         uint8_t fb[128 * 128 * 4]; unsigned calls = 0;
         div_world_actor_overlay_t actor = {0};
         CHECK(div_world_scene_render_px_ex(&scene, fb, 128, 128, 128 * 4, 0, 0, false, false, true, &actor, 1, draw_actor, &calls) == DIV_OK);
         CHECK(calls > 0);
+        div_world_scene_close(&scene);
     }
-    div_world_scene_close(&scene);
     if (bd) {
         const char *files[] = {"nvidialogo.GR2", "Artwork/Raan/Raan_Child_Armed.gr2"};
         for (unsigned i = 0; i < 2; ++i) {

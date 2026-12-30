@@ -483,7 +483,7 @@ static bool validate_roof_tile_spans(const uint8_t *raw, div_roof_tile_desc_t *t
         uint16_t sc = rd_u16(raw + rp);
         size_t ppos = rd_u32(raw + rp + 2u);
         rp += 6u;
-        if (sc > td->tw || sc > (pbase - rp - 2u) / 4u || ppos > pixel_bytes) return false;
+        if (sc > td->tw || sc > (pbase - rp - 2u) / 4u || (sc > 0u && ppos > pixel_bytes)) return false;
         uint32_t prev_end = 0u;
         for (uint16_t sp = 0u; sp < sc; ++sp, rp += 4u) {
             uint32_t sx = rd_u16(raw + rp);
@@ -628,11 +628,29 @@ static const uint8_t *load_roof_tile_raw(div_roof_stream_t *st, uint32_t roof_id
     return raw;
 }
 
+#define ROOF_SHROUD_SIZE (1u + 513u * 1025u)
+
+static uint8_t roof_shroud_vis(const uint8_t *shroud, size_t shroud_len, int64_t wx, int64_t wy)
+{
+    if (!shroud || shroud_len < ROOF_SHROUD_SIZE || shroud[0] != 1u) return 255u;
+    if (wx < 0 || wx >= 512 * 64 || wy < 0 || wy >= 1024 * 64) return 0u;
+    int64_t tx = wx / 64, ty = wy / 64;
+    unsigned fx = (unsigned)(wx - tx * 64), fy = (unsigned)(wy - ty * 64);
+    const uint8_t *p = shroud + 1u + (size_t)ty * 513u + (size_t)tx;
+    unsigned b00 = (15u - (p[0] & 15u)) * 255u / 15u;
+    unsigned b10 = (15u - (p[1] & 15u)) * 255u / 15u;
+    unsigned b01 = (15u - (p[513] & 15u)) * 255u / 15u;
+    unsigned b11 = (15u - (p[514] & 15u)) * 255u / 15u;
+    return (uint8_t)((b00 * (64u - fx) * (64u - fy) + b10 * fx * (64u - fy) +
+                      b01 * (64u - fx) * fy + b11 * fx * fy) / 4096u);
+}
+
 static div_status_t blit_tile_spans(div_roof_stream_t *st, div_roof_blob_dir_t *dir,
                                     uint8_t *fb, uint32_t fb_w, uint32_t fb_h, size_t stride,
                                     int64_t rx0, int64_t ry0, int64_t cam_x, int64_t cam_y,
-                                    unsigned alpha)
+                                    unsigned alpha, const uint8_t *shroud, size_t shroud_len)
 {
+    bool has_shroud = shroud && shroud_len >= ROOF_SHROUD_SIZE && shroud[0] == 1u;
     uint8_t *temp = NULL;
     uint8_t *written = NULL;
     if (alpha < 254u) {
@@ -689,9 +707,15 @@ static div_status_t blit_tile_spans(div_roof_stream_t *st, div_roof_blob_dir_t *
                         if (written[bit / 8u] & mask) continue;
                         written[bit / 8u] |= mask;
                     }
-                    uint8_t *dst = fb + (size_t)(dy - cam_y) * stride + (size_t)(dx - cam_x) * 4u;
+                    unsigned vis = has_shroud ? roof_shroud_vis(shroud, shroud_len, dx, dy) : 255u;
+                    if (vis == 0u) continue;
                     uint8_t px[4];
                     put_rgb16(px, rd_u16(pixels + (x - sx) * 2u), st->is_bd);
+                    if (vis < 255u) {
+                        for (size_t k = 0u; k < 3u; ++k)
+                            px[k] = (uint8_t)(px[k] * vis / 255u);
+                    }
+                    uint8_t *dst = fb + (size_t)(dy - cam_y) * stride + (size_t)(dx - cam_x) * 4u;
                     if (alpha >= 254u) {
                         memcpy(dst, px, sizeof px);
                     } else {
@@ -759,6 +783,16 @@ div_status_t div_roof_stream_blit(div_roof_stream_t *st, uint32_t roof_id, uint8
                                   uint32_t fb_w, uint32_t fb_h, size_t stride,
                                   int64_t rx0, int64_t ry0, int64_t cam_x, int64_t cam_y, unsigned alpha,
                                   uint32_t max_w, uint32_t max_h)
+{
+    return div_roof_stream_blit_shrouded(st, roof_id, fb, fb_w, fb_h, stride,
+                                        rx0, ry0, cam_x, cam_y, alpha, max_w, max_h, NULL, 0u);
+}
+
+div_status_t div_roof_stream_blit_shrouded(div_roof_stream_t *st, uint32_t roof_id, uint8_t *fb,
+                                          uint32_t fb_w, uint32_t fb_h, size_t stride,
+                                          int64_t rx0, int64_t ry0, int64_t cam_x, int64_t cam_y,
+                                          unsigned alpha, uint32_t max_w, uint32_t max_h,
+                                          const uint8_t *shroud, size_t shroud_len)
 {
     if (!st || !st->dir || !st->tile_cache || !st->fp || !fb || !fb_w || !fb_h ||
         (uint64_t)fb_w * 4u > SIZE_MAX || stride < (size_t)fb_w * 4u ||
@@ -829,7 +863,7 @@ div_status_t div_roof_stream_blit(div_roof_stream_t *st, uint32_t roof_id, uint8
     }
     if (!any_missing)
         return blit_tile_spans(st, dir, dst, width, height, stride,
-                               rx0, ry0, left, top, alpha);
+                               rx0, ry0, left, top, alpha, shroud, shroud_len);
 
     /* A load or validation failure must leave the entire destination untouched. */
     size_t row_bytes = (size_t)width * 4u;
@@ -838,7 +872,7 @@ div_status_t div_roof_stream_blit(div_roof_stream_t *st, uint32_t roof_id, uint8
     for (uint32_t y = 0u; y < height; ++y)
         memcpy(scratch + y * row_bytes, dst + y * stride, row_bytes);
     div_status_t bs = blit_tile_spans(st, dir, scratch, width, height, row_bytes,
-                                     rx0, ry0, left, top, alpha);
+                                     rx0, ry0, left, top, alpha, shroud, shroud_len);
     if (bs != DIV_OK) {
         free(scratch);
         return bs;

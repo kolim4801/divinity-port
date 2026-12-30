@@ -603,6 +603,17 @@ fail:
     return status;
 }
 
+bool div_cpacked_bank_get_dims(const div_cpacked_bank_t *bank, uint32_t index,
+                               uint32_t *out_w, uint32_t *out_h)
+{
+    if (!bank || !bank->state || !bank->state->records || index >= bank->state->count)
+        return false;
+    const div_cpacked_record_t *rec = &bank->state->records[index];
+    if (out_w) *out_w = rec->width;
+    if (out_h) *out_h = rec->height;
+    return true;
+}
+
 const div_sprite_rgba_t *div_cpacked_bank_get(div_cpacked_bank_t *bank, uint32_t index)
 {
     if (bank == NULL || bank->state == NULL || index >= bank->state->count) return NULL;
