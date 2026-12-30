@@ -1553,6 +1553,13 @@ typedef struct { char **items; uint32_t count, cap; } osi_str_arena_t;
 typedef struct { uint32_t present_mask; osi_val_t cols[DIV_OSI_BAG_MAX_COLS]; } osi_row_t;
 typedef struct { osi_row_t *rows; uint32_t count, cap; osi_row_t *unk_rows; uint32_t unk_count, unk_cap; uint32_t schema_mask; bool has_schema; bool partial; uint32_t row_cap; } osi_bag_t;
 typedef struct { uint8_t state; uint8_t status; uint32_t max_sub_depth; osi_bag_t bag; } rel_memo_t;
+typedef struct {
+    uint32_t mask;
+    uint8_t state;         /* 0=empty, 1=visiting, 2=known, 3=unknown, 4=depth-limited unknown */
+    uint8_t fail_depth;    /* for state==4: failed due to depth at >= fail_depth */
+    uint8_t max_sub_depth; /* for state==2: max unadapted descent depth below this node */
+    uint8_t pad;
+} rel_mask_memo_t;
 static void osi_bag_free(osi_bag_t *b) { free(b->rows); free(b->unk_rows); *b = (osi_bag_t){0}; }
 static void osi_bag_clear(osi_bag_t *b) { b->count = 0u; b->unk_count = 0u; b->schema_mask = 0u; b->has_schema = false; b->partial = false; }
 static bool bag_has_unk(const osi_bag_t *b) { return b->partial || b->unk_count > 0u; }
@@ -1608,6 +1615,7 @@ typedef struct {
     uint32_t inserted_slot;
     div_osi_rt_fact_t inserted_prev_fact;
     rel_memo_t *memo;
+    rel_mask_memo_t *mask_memo;
     uint32_t memo_stride;
     uint32_t *eval_ops;
     uint32_t *max_depth_seen;
@@ -2809,58 +2817,125 @@ static uint32_t rel_math_builtin_cols(const char *name)
     return 0u;
 }
 
-static uint32_t rel_node_static_mask(const div_osiris_story_db_t *db, uint32_t node_id,
-                                     uint32_t adapter_id, uint32_t peer_adapter_id,
-                                     const osi_row_t *hint, uint32_t depth, bool *out_ok)
+static uint32_t rel_node_static_mask(const osi_rel_ctx_t *ctx, const div_osiris_story_db_t *db,
+                                     uint32_t node_id, uint32_t adapter_id, uint32_t peer_adapter_id,
+                                     const osi_row_t *hint, uint32_t depth,
+                                     bool *out_ok, bool *out_hit_depth, uint32_t *out_sub_depth)
 {
     if (adapter_id) {
         *out_ok = rel_adapter_valid(db, adapter_id);
         return *out_ok ? rel_adapter_out_mask(db, adapter_id) : 0u;
     }
-    if (depth > DIV_OSI_REL_MAX_DEPTH) { *out_ok = false; return 0u; }
-    if (node_id >= 1u && node_id <= db->parsed_rete_count) {
-        const div_osiris_rete_node_t *n = &db->rete_graph[node_id - 1u];
-        if (n->id == node_id) {
-            if (n->node_type == 1u || n->node_type == 2u) {
-                if (n->arity_kind == 1u) { *out_ok = true; return 0u; }
-                if (n->node_arity > 0u && n->node_arity <= DIV_OSI_BAG_MAX_COLS) {
-                    *out_ok = true;
-                    return rel_dense_mask(n->node_arity);
-                }
-                if (n->node_type == 1u && n->ref >= 1u && n->ref <= db->init_db_count && db->init_dbs &&
-                    db->init_dbs[n->ref - 1u].id == n->ref && db->init_dbs[n->ref - 1u].arity <= DIV_OSI_BAG_MAX_COLS) {
-                    *out_ok = true;
-                    return rel_dense_mask(db->init_dbs[n->ref - 1u].arity);
-                }
-            } else if (n->node_type == 3u) {
-                uint32_t cols = rel_math_builtin_cols(n->name);
-                if (cols > 0u) {
-                    int state = rel_adapter_col0_math_state(db, peer_adapter_id);
-                    if (state >= 0) {
-                        *out_ok = true;
-                        return rel_dense_mask(cols + (uint32_t)state);
-                    }
-                    if (hint && (hint->present_mask & 1u)) {
-                        bool math_tag = (hint->cols[0].kind == DIV_OSI_VAL_STR &&
-                                         osi_ci_eq(hint->cols[0].str, "FUNCTION_Math"));
-                        *out_ok = true;
-                        return rel_dense_mask(cols + (math_tag ? 1u : 0u));
-                    }
-                }
-            } else if (n->node_type == 5u || n->node_type == 6u) {
-                bool l_ok = false;
-                uint32_t lm = rel_node_static_mask(db, n->left_id, n->left_adapter_id, 0u, NULL, depth + 1u, &l_ok);
-                if (l_ok) { *out_ok = true; return rel_compact_mask(lm); }
-            } else if (n->node_type == 4u) {
-                bool l_ok = false, r_ok = false;
-                uint32_t lm = rel_node_static_mask(db, n->left_id, n->left_adapter_id, n->right_adapter_id, NULL, depth + 1u, &l_ok);
-                uint32_t rm = rel_node_static_mask(db, n->right_id, n->right_adapter_id, n->left_adapter_id, NULL, depth + 1u, &r_ok);
-                if (l_ok && r_ok) { *out_ok = true; return rel_compact_mask(lm | rm); }
+    if (depth > DIV_OSI_REL_MAX_DEPTH) {
+        if (out_hit_depth) *out_hit_depth = true;
+        *out_ok = false;
+        return 0u;
+    }
+    const div_osiris_rete_node_t *n = (node_id >= 1u && node_id <= db->parsed_rete_count &&
+                                       db->rete_graph[node_id - 1u].id == node_id)
+        ? &db->rete_graph[node_id - 1u] : NULL;
+    if (!n) { *out_ok = false; return 0u; }
+    if (n->node_type == 1u || n->node_type == 2u) {
+        if (n->arity_kind == 1u) { *out_ok = true; return 0u; }
+        if (n->node_arity > 0u && n->node_arity <= DIV_OSI_BAG_MAX_COLS) {
+            *out_ok = true; return rel_dense_mask(n->node_arity);
+        }
+        if (n->node_type == 1u && n->ref >= 1u && n->ref <= db->init_db_count && db->init_dbs &&
+            db->init_dbs[n->ref - 1u].id == n->ref &&
+            db->init_dbs[n->ref - 1u].arity <= DIV_OSI_BAG_MAX_COLS) {
+            *out_ok = true; return rel_dense_mask(db->init_dbs[n->ref - 1u].arity);
+        }
+        *out_ok = false; return 0u;
+    }
+    if (n->node_type == 3u) {
+        uint32_t cols = rel_math_builtin_cols(n->name);
+        if (cols > 0u) {
+            int state = rel_adapter_col0_math_state(db, peer_adapter_id);
+            if (state >= 0) { *out_ok = true; return rel_dense_mask(cols + (uint32_t)state); }
+            if (hint && (hint->present_mask & 1u)) {
+                bool math_tag = (hint->cols[0].kind == DIV_OSI_VAL_STR &&
+                                 osi_ci_eq(hint->cols[0].str, "FUNCTION_Math"));
+                *out_ok = true; return rel_dense_mask(cols + (math_tag ? 1u : 0u));
+            }
+        }
+        *out_ok = false; return 0u;
+    }
+    if (n->node_type != 4u && n->node_type != 5u && n->node_type != 6u) {
+        *out_ok = false; return 0u;
+    }
+    rel_mask_memo_t *entry = (ctx && ctx->mask_memo) ? &ctx->mask_memo[node_id - 1u] : NULL;
+    if (entry) {
+        if (entry->state == 1u) { *out_ok = false; return 0u; }
+        if (entry->state == 2u) {
+            if (entry->max_sub_depth > DIV_OSI_REL_MAX_DEPTH - depth) {
+                if (out_hit_depth) *out_hit_depth = true;
+                *out_ok = false;
+                return 0u;
+            }
+            if (out_sub_depth) *out_sub_depth = entry->max_sub_depth;
+            *out_ok = true;
+            return entry->mask;
+        }
+        if (entry->state == 3u) { *out_ok = false; return 0u; }
+        if (entry->state == 4u && depth >= entry->fail_depth) {
+            if (out_hit_depth) *out_hit_depth = true;
+            *out_ok = false;
+            return 0u;
+        }
+    }
+    if (ctx && !rel_charge_op(ctx)) { *out_ok = false; return 0u; }
+    uint8_t prev_state = entry ? entry->state : 0u;
+    uint8_t prev_fail_depth = entry ? entry->fail_depth : 0u;
+    if (entry) entry->state = 1u;
+    bool ok = false, hit_depth = false;
+    uint32_t mask = 0u, sub_depth = 0u;
+    if (n->node_type == 5u || n->node_type == 6u) {
+        bool l_ok = false, l_hit = false;
+        uint32_t l_sub = 0u;
+        uint32_t lm = rel_node_static_mask(ctx, db, n->left_id, n->left_adapter_id, 0u,
+                                           NULL, depth + 1u, &l_ok, &l_hit, &l_sub);
+        if (l_ok) {
+            ok = true; mask = rel_compact_mask(lm);
+            sub_depth = n->left_adapter_id ? 0u : (l_sub + 1u);
+        } else if (l_hit) {
+            hit_depth = true;
+        }
+    } else {
+        bool l_ok = false, l_hit = false, r_ok = false, r_hit = false;
+        uint32_t l_sub = 0u, r_sub = 0u;
+        uint32_t lm = rel_node_static_mask(ctx, db, n->left_id, n->left_adapter_id,
+                                           n->right_adapter_id, NULL, depth + 1u, &l_ok, &l_hit, &l_sub);
+        if (l_ok || l_hit) {
+            uint32_t rm = rel_node_static_mask(ctx, db, n->right_id, n->right_adapter_id,
+                                               n->left_adapter_id, NULL, depth + 1u, &r_ok, &r_hit, &r_sub);
+            if (l_ok && r_ok) {
+                ok = true; mask = rel_compact_mask(lm | rm);
+                uint32_t ld = n->left_adapter_id ? 0u : (l_sub + 1u);
+                uint32_t rd = n->right_adapter_id ? 0u : (r_sub + 1u);
+                sub_depth = ld > rd ? ld : rd;
+            } else if (r_ok || r_hit) {
+                hit_depth = true;
             }
         }
     }
-    *out_ok = false;
-    return 0u;
+    if (entry) {
+        if (ok) {
+            entry->state = 2u; entry->mask = mask;
+            entry->max_sub_depth = (uint8_t)sub_depth; entry->fail_depth = 0u;
+        } else if (ctx && ctx->overflow && *ctx->overflow) {
+            entry->state = prev_state; entry->fail_depth = prev_fail_depth;
+        } else if (hit_depth) {
+            entry->state = 4u; entry->mask = 0u;
+            entry->max_sub_depth = 0u; entry->fail_depth = (uint8_t)depth;
+        } else {
+            entry->state = 3u; entry->mask = 0u;
+            entry->max_sub_depth = 0u; entry->fail_depth = 0u;
+        }
+    }
+    if (hit_depth && out_hit_depth) *out_hit_depth = true;
+    if (ok && out_sub_depth) *out_sub_depth = sub_depth;
+    *out_ok = ok;
+    return mask;
 }
 
 static div_osi_query_res_t rel_eval_adapted_node(const osi_rel_ctx_t *ctx, uint32_t id, uint32_t depth,
@@ -2910,8 +2985,11 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
                 rel_uncompact_hint_by_mask(&uncomp_hint, hint, rel_adapter_out_mask(db, n->left_adapter_id));
         } else {
             bool l_ok = false, r_ok = false;
-            uint32_t lm = rel_node_static_mask(db, n->left_id, n->left_adapter_id, n->right_adapter_id, hint, 0u, &l_ok);
-            uint32_t rm = rel_node_static_mask(db, n->right_id, n->right_adapter_id, n->left_adapter_id, hint, 0u, &r_ok);
+            uint32_t lm = rel_node_static_mask(ctx, db, n->left_id, n->left_adapter_id,
+                                               n->right_adapter_id, hint, 0u, &l_ok, NULL, NULL);
+            uint32_t rm = rel_node_static_mask(ctx, db, n->right_id, n->right_adapter_id,
+                                               n->left_adapter_id, hint, 0u, &r_ok, NULL, NULL);
+            if (ctx->overflow && *ctx->overflow) goto done;
             if (l_ok && r_ok) {
                 uint32_t mask = lm | rm;
                 if ((mask & (mask + 1u)) == 0u &&
@@ -3573,10 +3651,13 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
     if (!seen) return DIV_OSI_RT_FIRE_OOM;
     rel_memo_t *memo = calloc((size_t)db->parsed_rete_count * memo_stride, sizeof(*memo));
     if (!memo) { free(seen); return DIV_OSI_RT_FIRE_OOM; }
+    rel_mask_memo_t *mask_memo = calloc(db->parsed_rete_count, sizeof(*mask_memo));
+    if (!mask_memo) { free(memo); free(seen); return DIV_OSI_RT_FIRE_OOM; }
     uint32_t eval_ops = 0u, max_depth = 0u;
     uint32_t hint_stack[DIV_OSI_REL_MAX_DEPTH + 2u]; uint32_t hint_depth = 0u;
     osi_rel_ctx_t rctx = *ctx;
     rctx.seen = seen; rctx.memo = memo; rctx.memo_stride = memo_stride;
+    rctx.mask_memo = mask_memo;
     rctx.eval_ops = &eval_ops; rctx.max_depth_seen = &max_depth;
     rctx.hint_stack = hint_stack; rctx.hint_depth = &hint_depth;
     uint32_t head = 0u, tail = 0u, fired = 0u;
@@ -3699,6 +3780,7 @@ static uint32_t rel_dispatch(const osi_rel_ctx_t *ctx, rete_scratch_t *sc, uint3
     }
 done:
     for (size_t i = 0u; i < (size_t)db->parsed_rete_count * memo_stride; ++i) osi_bag_free(&memo[i].bag);
+    free(mask_memo);
     free(memo); free(seen); osi_bag_free(&bag); return fired;
 }
 
