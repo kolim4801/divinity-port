@@ -206,6 +206,26 @@ int main(void)
     div_world_sim_queue_cmd(&loaded, DIV_CMD_USE_ITEM, 0, 0, 0);
     CHECK(loaded.cmd_queue_len == 0);
 
+    loaded.dk_joined = true; loaded.party_active = 1;
+    loaded.x = 100; loaded.y = 100; loaded.dkx = 300; loaded.dky = 400;
+    loaded.hero.gold = 31;
+    loaded.dk_item_count = 2;
+    loaded.dk_items[0] = (div_sim_item_t){.kind = DIV_ITEM_WEAPON, .qty = 1, .equipped = true,
+                                         .durability = 9, .max_durability = 10};
+    loaded.dk_items[1] = (div_sim_item_t){.kind = DIV_ITEM_MISC, .qty = 1, .name = "Charm Stone"};
+    uint32_t fx = loaded.fx_head;
+    CHECK(div_world_sim_socket_charm(&loaded, 0, 1, NULL, 0));
+    CHECK(loaded.fx[fx].active && loaded.fx[fx].kind == DIV_FX_SPARK &&
+          loaded.fx[fx].x == loaded.dkx && loaded.fx[fx].y == loaded.dky);
+    fx = loaded.fx_head;
+    CHECK(div_world_sim_enchant(&loaded, NULL, 0));
+    CHECK(loaded.fx[fx].active && loaded.fx[fx].kind == DIV_FX_SPARK &&
+          loaded.fx[fx].x == loaded.dkx && loaded.fx[fx].y == loaded.dky);
+    fx = loaded.fx_head;
+    CHECK(div_world_sim_repair_all(&loaded, NULL, 0));
+    CHECK(loaded.fx[fx].active && loaded.fx[fx].kind == DIV_FX_SPARK &&
+          loaded.fx[fx].x == loaded.dkx && loaded.fx[fx].y == loaded.dky);
+
     uint32_t hero_items = sim.item_count + sim.extra_item_count;
     sim.dk_joined = true;
     sim.party_active = 1;
@@ -214,7 +234,7 @@ int main(void)
     CHECK(sim.dk_item_count == 3u);
     sim.dk_hero.hp = 1;
     sim.dk_hero.max_hp = 100;
-    uint32_t fx = sim.fx_head;
+    fx = sim.fx_head;
     CHECK(div_world_sim_use_item(&sim, 2, NULL, 0) && sim.dk_hero.hp > 1);
     CHECK(sim.item_count + sim.extra_item_count == hero_items);
     CHECK(sim.fx[fx].active && sim.fx[fx].x == sim.dkx && sim.fx[fx].y == sim.dky);

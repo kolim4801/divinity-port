@@ -598,7 +598,8 @@ bool div_world_sim_repair_all(div_world_sim_t *s,char *out,size_t cap){
   if(it->max_durability>0) it->durability=it->max_durability;
  }
  div_world_sim_recalc_stats(s);
- div_world_sim_spawn_fx(s,DIV_FX_SPARK,s->x,s->y,0xffe070u,0.6f);
+ party_position_t active = party_position(s, dk_controlled(s));
+ div_world_sim_spawn_fx(s,DIV_FX_SPARK,*active.x,*active.y,0xffe070u,0.6f);
  msg(out,cap,"Equipment repaired"); return true;
 }
 static int find_item_named(const div_world_sim_t *s, uint32_t kind, const char *name) {
@@ -673,7 +674,8 @@ bool div_world_sim_socket_charm(div_world_sim_t *s,uint32_t gear_idx,uint32_t ch
  if(g->charm_bonus>=20u){ msg(out,cap,"All charm sockets full"); return false; }
  c->qty--; if(c->qty<=0) drop_queued_item_slot(s,dk_controlled(s),charm_idx); g->charm_bonus = g->charm_bonus > 15u ? 20u : (uint8_t)(g->charm_bonus + 5u);
  div_world_sim_recalc_stats(s);
- div_world_sim_spawn_fx(s,DIV_FX_SPARK,s->x,s->y,0x80e0ffu,0.8f);
+ party_position_t active = party_position(s, dk_controlled(s));
+ div_world_sim_spawn_fx(s,DIV_FX_SPARK,*active.x,*active.y,0x80e0ffu,0.8f);
  msg(out,cap,"Charm socketed (+5 bonus)"); return true;
 }
 bool div_world_sim_learn_skill(div_world_sim_t *s,uint32_t skill_id,char *out,size_t cap){
@@ -826,7 +828,8 @@ bool div_world_sim_enchant(div_world_sim_t *s,char *out,size_t cap){
  div_sim_item_t *weapon = div_world_sim_item_at(s, widx);
  weapon->charm_bonus = weapon->charm_bonus > 18u ? 20u : (uint8_t)(weapon->charm_bonus + 2u);
  div_world_sim_recalc_stats(s);
- div_world_sim_spawn_fx(s,DIV_FX_SPARK,s->x,s->y,0x80d0ffu,0.9f);
+ party_position_t active = party_position(s, dk_controlled(s));
+ div_world_sim_spawn_fx(s,DIV_FX_SPARK,*active.x,*active.y,0x80d0ffu,0.9f);
  msg(out,cap,"Enchanted weapon (+2 charm)"); return true;
 }
 static bool lockpick_for(div_world_sim_t *s,uint32_t entity_id,bool dk,char *out,size_t cap){
