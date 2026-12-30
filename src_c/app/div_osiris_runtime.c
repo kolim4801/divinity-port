@@ -866,19 +866,32 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
         bool f_has_zero = (f->sarg0_len == 0u &&
             (f->sarg0_off == 0u || f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO));
         bool empty_kind_match = (slen != 0u) || (is_empty_str ? f_has_empty_str : f_has_zero) ||
-            (active_kind == FACT_LEGACY && f->active == FACT_LEGACY && iarg0 == 0) ||
-            (active_kind == FACT_LEGACY && !is_empty_str && f->active == FACT_PARAM);
+            (iarg0 == 0 && (active_kind == FACT_LEGACY || active_kind == FACT_PARAM) &&
+             (f->active == FACT_LEGACY || f->active == FACT_PARAM));
         bool tuple_match = f->sarg0_len == (uint64_t)slen && f->iarg0 == iarg0 &&
                            !memcmp(f->sarg0_sha256, sdigest, 32u) && empty_kind_match;
         if (active_kind == FACT_LEGACY) {
             if (!tuple_match) continue;
             if (f->active == FACT_LEGACY) legacy_idx = i;
             else if (f->active == FACT_NULLARY) nullary_idx = i;
-            else if (f->active == FACT_PARAM && (param_idx == UINT32_MAX || is_empty_str || f_has_zero)) param_idx = i;
+            else if (f->active == FACT_PARAM &&
+                     (param_idx == UINT32_MAX || (is_empty_str ? f_has_empty_str : f_has_zero)))
+                param_idx = i;
         } else if ((active_kind == FACT_NULLARY &&
                     (f->active == FACT_NULLARY || (f->active == FACT_LEGACY &&
                      ((f->sarg0_len == 0u && f->iarg0 == 0) || nullary_only)))) ||
                    (active_kind == FACT_PARAM && (f->active == FACT_PARAM || f->active == FACT_LEGACY) && tuple_match)) {
+            if (active_kind == FACT_PARAM && slen == 0u && iarg0 == 0 &&
+                ((!is_empty_str && f->sarg0_off == FACT_SARG0_EMPTY_STR) ||
+                 (is_empty_str && f->sarg0_off == 0u))) {
+                if (has_other_empty_variant(rt, i, plen, pdigest, is_empty_str)) continue;
+                if (!rt_serial_budget_fits(rt, 0u, 0u, 0u, 0u, NULL, NULL)) return -1;
+                if (!fact_save_slot(rt, i, NULL, 0u, out_rollback_slot, out_saved, out_saved_sarg0,
+                                    out_saved_pool_bytes, out_saved_pool_off, out_saved_pool_len)) return -1;
+                rt->facts[i].sarg0_off = FACT_SARG0_EMPTY_AND_ZERO;
+                if (out_inserted) *out_inserted = true;
+                return 1;
+            }
             return fact_enrich_duplicate(rt, i, store_str ? sarg0 : NULL, slen,
                                          allow_long_digest_fallback,
                                          out_rollback_slot, out_saved, out_saved_sarg0,
@@ -893,12 +906,13 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
             if (slen == 0u && iarg0 == 0 &&
                 ((!is_empty_str && off == FACT_SARG0_EMPTY_STR &&
                   !has_other_empty_variant(rt, idx, plen, pdigest, false)) ||
-                 (is_empty_str && legacy_idx != UINT32_MAX && off == 0u &&
+                 (is_empty_str && off == 0u &&
                   !has_other_empty_variant(rt, idx, plen, pdigest, true)))) {
                 if (!rt_serial_budget_fits(rt, 0u, 0u, 0u, 0u, NULL, NULL)) return -1;
                 if (!fact_save_slot(rt, idx, NULL, 0u, out_rollback_slot, out_saved, out_saved_sarg0,
                                     out_saved_pool_bytes, out_saved_pool_off, out_saved_pool_len)) return -1;
                 rt->facts[idx].sarg0_off = FACT_SARG0_EMPTY_AND_ZERO;
+                if (out_inserted) *out_inserted = true;
                 return 1;
             }
             return fact_enrich_duplicate(rt, idx, store_str ? sarg0 : NULL, slen,
@@ -909,7 +923,13 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
         uint32_t idx = nullary_idx != UINT32_MAX ? nullary_idx : param_idx;
         if (idx != UINT32_MAX) {
             div_osi_rt_fact_t *changed = &rt->facts[idx];
-            const char *str = !changed->sarg0_off && (store_str || is_empty_str) ? sarg0 : NULL;
+            bool upgraded_nullary = (changed->active == FACT_NULLARY);
+            bool upgrade_to_both = (slen == 0u && iarg0 == 0 && !upgraded_nullary &&
+                ((!is_empty_str && changed->sarg0_off == FACT_SARG0_EMPTY_STR &&
+                  !has_other_empty_variant(rt, idx, plen, pdigest, false)) ||
+                 (is_empty_str && changed->sarg0_off == 0u &&
+                  !has_other_empty_variant(rt, idx, plen, pdigest, true))));
+            const char *str = (!upgrade_to_both && !changed->sarg0_off && (store_str || is_empty_str)) ? sarg0 : NULL;
             if (str && slen > 0u && !fact_prepare_sarg0(rt, 0u, str, slen)) {
                 if (!allow_long_digest_fallback || slen < DIV_OSI_RT_FACT_STR_CAP) return -1;
                 str = NULL;
@@ -917,10 +937,9 @@ static int assert_fact_slot(div_osiris_runtime_t *rt, const char *pred, const ch
             if (!fact_save_slot(rt, idx, str, str ? slen : 0u, out_rollback_slot, out_saved, out_saved_sarg0,
                                 out_saved_pool_bytes, out_saved_pool_off, out_saved_pool_len)) return -1;
             changed->active = FACT_LEGACY;
-            if (!is_empty_str && slen == 0u && changed->sarg0_off == FACT_SARG0_EMPTY_STR &&
-                !has_other_empty_variant(rt, idx, plen, pdigest, false))
-                changed->sarg0_off = FACT_SARG0_EMPTY_AND_ZERO;
+            if (upgrade_to_both) changed->sarg0_off = FACT_SARG0_EMPTY_AND_ZERO;
             if (str) fact_write_sarg0(rt, idx, str, slen);
+            if (out_inserted && (upgraded_nullary || upgrade_to_both)) *out_inserted = true;
             return 1;
         }
     }
@@ -1587,6 +1606,7 @@ typedef struct {
     bool *overflow;
     const uint8_t *seen;
     uint32_t inserted_slot;
+    div_osi_rt_fact_t inserted_prev_fact;
     rel_memo_t *memo;
     uint32_t memo_stride;
     uint32_t *eval_ops;
@@ -2306,14 +2326,18 @@ static int rel_delta_tuple_exists_in_old(const osi_rel_ctx_t *ctx, const div_osi
     int in_init = rel_tuple_in_init_db(ctx, n, target);
     if (in_init != 0) return in_init;
     for (uint32_t j = 0u; j < ctx->rt->fact_count; ++j) {
-        if (j == skip_slot) continue;
-        if (!rel_charge_op(ctx)) return -1;
         const div_osi_rt_fact_t *f = &ctx->rt->facts[j];
+        if (j == skip_slot) {
+            if (ctx->inserted_prev_fact.active == FACT_INACTIVE) continue;
+            f = &ctx->inserted_prev_fact;
+        }
+        if (!rel_charge_op(ctx)) return -1;
         if (!rel_fact_matches_node(db, n, f, plen, pdigest)) continue;
         osi_row_t prev = {0};
         bool empty_str_pooled = (f->sarg0_len == 0u && (f->sarg0_off == FACT_SARG0_EMPTY_STR || f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO));
         bool dual_zero = (f->sarg0_len == 0u && f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO &&
-                          f->iarg0 == 0 && n->node_arity == 1u && n->arity_kind != 1u);
+                          f->iarg0 == 0 && f->active != FACT_NULLARY &&
+                          n->node_arity <= 1u && n->arity_kind != 1u);
         if (f->active == FACT_NULLARY || n->arity_kind == 1u || (f->sarg0_len == 0u && !empty_str_pooled && f->iarg0 == 0 && n->node_arity == 0u)) {
             /* Empty tuple. */
         } else if (f->sarg0_len == 0u && n->node_arity >= 2u) {
@@ -2329,7 +2353,7 @@ static int rel_delta_tuple_exists_in_old(const osi_rel_ctx_t *ctx, const div_osi
         } else if (f->sarg0_len == 0u && (n->node_arity == 1u || (n->node_arity == 0u && f->iarg0 != 0))) {
             prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = f->iarg0 }; prev.present_mask = 1u;
         } else {
-            const char *prev_str = fact_stored_str(ctx->rt, j);
+            const char *prev_str = (f == &ctx->rt->facts[j]) ? fact_stored_str(ctx->rt, j) : NULL;
             if (prev_str) {
                 prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_STR, .str = prev_str };
             } else {
@@ -2342,7 +2366,11 @@ static int rel_delta_tuple_exists_in_old(const osi_rel_ctx_t *ctx, const div_osi
         }
         if (rel_rows_equal_exact(&prev, target)) return 1;
         if (dual_zero) {
-            prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 0 }; prev.present_mask = 1u;
+            prev = (osi_row_t){0};
+            if (n->node_arity == 1u) {
+                prev.cols[0] = (osi_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 0 };
+                prev.present_mask = 1u;
+            }
             if (rel_rows_equal_exact(&prev, target)) return 1;
         }
     }
@@ -2457,11 +2485,14 @@ static div_osi_query_res_t rel_eval_db_filtered(const osi_rel_ctx_t *ctx, const 
             }
         }
         for (uint32_t i = start_i; i < end_i; ++i) {
-            if (mode == REL_MODE_OLD && i == ctx->inserted_slot) continue;
-            if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
             const div_osi_rt_fact_t *f = &ctx->rt->facts[i];
+            if (mode == REL_MODE_OLD && i == ctx->inserted_slot) {
+                if (ctx->inserted_prev_fact.active == FACT_INACTIVE) continue;
+                f = &ctx->inserted_prev_fact;
+            }
+            if (ctx->eval_ops && ++(*ctx->eval_ops) > DIV_OSI_REL_MAX_OPS) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; }
             if (!rel_fact_matches_node(db, n, f, plen, pdigest)) continue;
-            const char *stored_str = fact_stored_str(ctx->rt, i);
+            const char *stored_str = (f == &ctx->rt->facts[i]) ? fact_stored_str(ctx->rt, i) : NULL;
             const char *digest_str = NULL;
             if (f->sarg0_off == 0u && f->sarg0_len > 0u) {
                 if (delta_len && f->sarg0_len == delta_len &&
@@ -2472,7 +2503,8 @@ static div_osi_query_res_t rel_eval_db_filtered(const osi_rel_ctx_t *ctx, const 
             *tmp = (osi_row_t){0};
             bool empty_str_pooled = (f->sarg0_len == 0u && (f->sarg0_off == FACT_SARG0_EMPTY_STR || f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO));
             bool dual_empty_zero = (f->sarg0_len == 0u && f->sarg0_off == FACT_SARG0_EMPTY_AND_ZERO &&
-                                    f->iarg0 == 0 && n->node_arity == 1u && n->arity_kind != 1u);
+                                    f->iarg0 == 0 && f->active != FACT_NULLARY &&
+                                    n->node_arity <= 1u && n->arity_kind != 1u);
             if (f->active == FACT_NULLARY || n->arity_kind == 1u || (f->sarg0_len == 0u && !empty_str_pooled && f->iarg0 == 0 && n->node_arity == 0u)) {
                 /* Empty tuple. */
             } else if (f->sarg0_len == 0u && n->node_arity >= 2u) {
@@ -2529,9 +2561,13 @@ static div_osi_query_res_t rel_eval_db_filtered(const osi_rel_ctx_t *ctx, const 
                 se->bag_idx = UINT32_MAX; str_entry = se;
             }
             if (pass == 1) {
-                if (!seen_iarg) { seen_iarg = calloc(2048u, sizeof(*seen_iarg)); if (!seen_iarg) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; } }
-                if (!osi_iarg_seen_add(seen_iarg, 0)) continue;
-                tmp->cols[0].kind = DIV_OSI_VAL_INT; tmp->cols[0].i32 = 0;
+                *tmp = (osi_row_t){0};
+                if (n->node_arity == 1u) {
+                    if (!seen_iarg) { seen_iarg = calloc(2048u, sizeof(*seen_iarg)); if (!seen_iarg) { if (ctx->overflow) *ctx->overflow = true; status = DIV_OSI_Q_UNKNOWN; goto done; } }
+                    if (!osi_iarg_seen_add(seen_iarg, 0)) continue;
+                    tmp->cols[0].kind = DIV_OSI_VAL_INT; tmp->cols[0].i32 = 0;
+                    tmp->present_mask = 1u;
+                }
             }
             if (high_col_used && f->active != FACT_NULLARY && n->arity_kind != 1u) {
                 int m = rel_apply_adapter_row_unk(ctx, a, tmp, mapped);
@@ -3795,6 +3831,7 @@ uint32_t div_osiris_rt_fire_event_with_arity_cb_q(div_osiris_runtime_t *rt, cons
             .rt = rt, .sc = sc, .db = db, .event_name = event_name,
             .sarg0 = sarg0, .iarg0 = iarg0,
             .inserted_slot = (inserted_new && sc->ev_fk_mask != 0u) ? rollback_slot : UINT32_MAX,
+            .inserted_prev_fact = (inserted_new && sc->ev_fk_mask != 0u) ? saved_fact : (div_osi_rt_fact_t){ .active = FACT_INACTIVE },
             .rng_seed = &rng_seed, .arena = &arena,
             .query_cb = query_cb, .query_user = query_user, .overflow = &overflow
         };

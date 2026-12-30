@@ -3427,9 +3427,9 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_assert_fact(&rt, "DB_DupEmpty", NULL, 0));
         CHECK(rt.fact_count == 1u && rt.facts[0].active == 1u && rt.facts[0].sarg0_off == 0u);
         CHECK(div_osiris_rt_fire_event_with_arity(&rt, &g, "DB_DupEmpty", 2u, "", 0, acts, 1u) == 0u);
-        CHECK(rt.fact_count == 2u && rt.facts[1].active == 3u && rt.facts[1].sarg0_off == UINT32_MAX);
+        CHECK(rt.fact_count == 1u && rt.facts[0].active == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
         CHECK(!div_osiris_rt_assert_fact(&rt, "DB_DupEmpty", "", 0));
-        CHECK(rt.fact_count == 2u && rt.facts[0].sarg0_off == 0u);
+        CHECK(rt.fact_count == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
     }
     {
         div_osiris_rete_node_t n[] = {
@@ -3441,9 +3441,9 @@ static void test_relational_queries(void)
         CHECK(div_osiris_rt_assert_fact(&rt, "DB_DupZero", "", 0));
         CHECK(rt.fact_count == 1u && rt.facts[0].active == 1u && rt.facts[0].sarg0_off == UINT32_MAX);
         CHECK(div_osiris_rt_fire_event_with_arity(&rt, &g, "DB_DupZero", 2u, NULL, 0, acts, 1u) == 0u);
-        CHECK(rt.fact_count == 2u && rt.facts[1].active == 3u && rt.facts[1].sarg0_off == 0u);
+        CHECK(rt.fact_count == 1u && rt.facts[0].active == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
         CHECK(!div_osiris_rt_assert_fact(&rt, "DB_DupZero", NULL, 0));
-        CHECK(rt.fact_count == 2u && rt.facts[0].sarg0_off == UINT32_MAX);
+        CHECK(rt.fact_count == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
     }
     {
         div_osiris_rete_node_t n[] = {
@@ -3682,6 +3682,44 @@ static void test_relational_queries(void)
     }
     {
         div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 1u, .node_arity = 1u, .arity_kind = 0u, .name = "DB_LegacyEmpty" },
+            { .id = 2u, .node_type = 7u, .left_id = 1u, .left_adapter_id = 1u, .action_count = 1u }
+        };
+        uint8_t map[] = { 0u };
+        div_osiris_adapter_t adapter = { .id = 1u, .o2i_len = 1u };
+        char strings[] = "\0Action";
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 1u };
+        div_osiris_rete_action_arg_t arg = { .is_var = 1u, .var_slot = 0u };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 2u,
+            .adapters = &adapter, .adapter_count = 1u, .adapter_o2i = map, .adapter_o2i_count = 1u,
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = &arg,
+            .rete_action_arg_count = 1u, .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
+        div_osi_rt_action_t acts[4];
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacyEmpty", "", 0, acts, 4u, NULL, NULL) == 1u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_STR && acts[0].args[0].str[0] == '\0');
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacyEmpty", NULL, 0, acts, 4u, NULL, NULL) == 1u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_INT && acts[0].args[0].i32 == 0);
+        CHECK(rt.fact_count == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacyEmpty", NULL, 0, acts, 4u, NULL, NULL) == 0u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacyEmpty", "", 0, acts, 4u, NULL, NULL) == 0u);
+        uint8_t buf[4096];
+        size_t written = 0u;
+        CHECK(div_osiris_rt_serialize(&rt, buf, sizeof(buf), &written) == DIV_OK);
+        CHECK(div_osiris_rt_deserialize_v3(&rt, buf, written) == DIV_OK);
+        CHECK(rt.fact_count == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
+
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacyEmpty", NULL, 0, acts, 4u, NULL, NULL) == 1u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_INT && acts[0].args[0].i32 == 0);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacyEmpty", "", 0, acts, 4u, NULL, NULL) == 1u);
+        CHECK(acts[0].args[0].kind == DIV_OSI_VAL_STR && acts[0].args[0].str[0] == '\0');
+        CHECK(rt.fact_count == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacyEmpty", NULL, 0, acts, 4u, NULL, NULL) == 0u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacyEmpty", "", 0, acts, 4u, NULL, NULL) == 0u);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
             { .id = 1u, .node_type = 1u, .node_arity = 1u, .arity_kind = 2u, .name = "DB_Self" },
             { .id = 2u, .node_type = 1u, .node_arity = 1u, .arity_kind = 2u, .name = "DB_Self" },
             { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u, .left_adapter_id = 1u, .right_adapter_id = 2u },
@@ -3710,6 +3748,36 @@ static void test_relational_queries(void)
             CHECK(strcmp(acts[i].arg0, "A") != 0 || strcmp(acts[i].arg1, "A") != 0);
         }
         CHECK(ba && bb && ab);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 1u, .node_arity = 1u, .arity_kind = 0u, .name = "DB_LegacySelf" },
+            { .id = 2u, .node_type = 1u, .node_arity = 1u, .arity_kind = 0u, .name = "DB_LegacySelf" },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u, .left_adapter_id = 1u, .right_adapter_id = 2u },
+            { .id = 4u, .node_type = 7u, .left_id = 3u, .action_count = 1u }
+        };
+        uint8_t map[] = { 0u, 1u };
+        div_osiris_adapter_t adapters[] = { { .id = 1u, .o2i_len = 1u },
+            { .id = 2u, .o2i_offset = 1u, .o2i_len = 1u } };
+        char strings[] = "\0Pair";
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 2u };
+        div_osiris_rete_action_arg_t args[] = { { .is_var = 1u, .var_slot = 0u }, { .is_var = 1u, .var_slot = 1u } };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 4u,
+            .adapters = adapters, .adapter_count = 2u, .adapter_o2i = map, .adapter_o2i_count = 2u,
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = args,
+            .rete_action_arg_count = 2u, .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
+        div_osi_rt_action_t acts[4];
+        memset(&rt, 0, sizeof(rt));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacySelf", "", 0, acts, 4u, NULL, NULL) == 1u);
+        uint32_t fired = div_osiris_rt_fire_event_q(&rt, &g, "DB_LegacySelf", NULL, 0, acts, 4u, NULL, NULL);
+        CHECK(fired == 3u);
+        CHECK(rt.fact_count == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
+        bool old_empty_delta_zero = false;
+        for (uint32_t i = 0u; i < fired; ++i) {
+            old_empty_delta_zero |= acts[i].args[0].kind == DIV_OSI_VAL_STR && acts[i].args[0].str[0] == '\0' &&
+                acts[i].args[1].kind == DIV_OSI_VAL_INT && acts[i].args[1].i32 == 0;
+        }
+        CHECK(old_empty_delta_zero);
     }
     {
         div_osiris_rete_node_t n[] = {
@@ -3773,8 +3841,15 @@ static void test_relational_queries(void)
         memset(&rt, 0, sizeof(rt));
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_UnDupTrigger", "Hero", 1, acts, 4u, NULL, NULL) == 1u);
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_UnDupTrigger", "Hero", 2, acts, 4u, NULL, NULL) == 0u);
+        memset(&rt, 0, sizeof(rt));
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_UnDupTrigger", NULL, 0, acts, 4u, NULL, NULL) == 1u);
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_UnDupTrigger", "", 0, acts, 4u, NULL, NULL) == 1u);
+        CHECK(rt.fact_count == 1u && rt.facts[0].sarg0_off == UINT32_MAX - 1u);
+        uint8_t buf[4096];
+        size_t written = 0u;
+        CHECK(div_osiris_rt_serialize(&rt, buf, sizeof(buf), &written) == DIV_OK);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_UnDupTrigger", NULL, 0, acts, 4u, NULL, NULL) == 0u);
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "DB_UnDupTrigger", "", 0, acts, 4u, NULL, NULL) == 0u);
     }
     {
         div_osiris_rete_node_t n[26] = {0};
