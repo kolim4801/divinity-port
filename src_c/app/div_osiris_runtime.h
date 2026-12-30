@@ -56,7 +56,9 @@ typedef enum { DIV_OSI_Q_FALSE = 0, DIV_OSI_Q_TRUE = 1, DIV_OSI_Q_UNKNOWN = 2 } 
  * or digest-only asserted facts) or bound strings emitted by relational actions
  * that are at least sizeof(val.str) bytes (512 or more). Carries the case-folded
  * SHA-256 digest and exact byte length (digest_len), preserving argument slot
- * alignment without truncating identifiers. */
+ * alignment without truncating identifiers. Also used when passing digest-only
+ * facts or bound strings >= sizeof(val.str) (512+ bytes) into
+ * div_osi_rt_builtin_query_fn. */
 #define DIV_OSI_RT_VAL_DIGEST 250u
 typedef struct {
     uint8_t kind;
@@ -129,6 +131,8 @@ bool div_osiris_rt_reserve_flag(div_osiris_runtime_t *rt, const char *key);
 bool div_osiris_rt_reserve_default_dialog(div_osiris_runtime_t *rt, const char *npc);
 bool div_osiris_rt_set_flag(div_osiris_runtime_t *rt, const char *key, int32_t value);
 bool div_osiris_rt_get_flag(const div_osiris_runtime_t *rt, const char *key, int32_t *out_val);
+bool div_osiris_rt_get_flag_digest(const div_osiris_runtime_t *rt, const uint8_t digest[32],
+                                   uint64_t key_len, int32_t *out_val);
 bool div_osiris_rt_set_default_dialog(div_osiris_runtime_t *rt, const char *npc, const char *dlg);
 /* Returned pointer remains valid across subsequent insertions. */
 const char *div_osiris_rt_get_default_dialog(const div_osiris_runtime_t *rt, const char *npc);

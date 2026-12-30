@@ -825,6 +825,38 @@ static div_osi_query_res_t relational_string_flag(void *user, const char *name,
     return DIV_OSI_Q_TRUE;
 }
 
+typedef struct {
+    const div_osiris_runtime_t *rt;
+    uint8_t last_kind;
+    uint64_t last_digest_len;
+    uint8_t last_digest[32];
+    uint32_t calls;
+} rt_flag_cb_ctx_t;
+
+static div_osi_query_res_t rt_global_flag_cb(void *user, const char *name,
+                                             const div_osi_rt_val_t *args, uint8_t argc,
+                                             div_osi_rt_val_t *out, uint8_t *count)
+{
+    rt_flag_cb_ctx_t *ctx = (rt_flag_cb_ctx_t *)user;
+    if (!ctx || strcmp(name, "GlobalGetFlag") != 0 || argc != 1u || *count < 1u) return DIV_OSI_Q_UNKNOWN;
+    ctx->calls++;
+    ctx->last_kind = args[0].kind;
+    ctx->last_digest_len = args[0].digest_len;
+    memcpy(ctx->last_digest, args[0].digest, 32u);
+    int32_t val = 0;
+    bool found = false;
+    if (args[0].kind == DIV_OSI_VAL_STR)
+        found = div_osiris_rt_get_flag(ctx->rt, args[0].str, &val);
+    else if (args[0].kind == DIV_OSI_RT_VAL_DIGEST)
+        found = div_osiris_rt_get_flag_digest(ctx->rt, args[0].digest, args[0].digest_len, &val);
+    else
+        return DIV_OSI_Q_UNKNOWN;
+    if (!found) { *count = 0u; return DIV_OSI_Q_FALSE; }
+    out[0] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = val };
+    *count = 1u;
+    return DIV_OSI_Q_TRUE;
+}
+
 static div_osi_query_res_t relational_digest(void *user, const char *name,
                                              const div_osi_rt_val_t *args, uint8_t argc,
                                              div_osi_rt_val_t *out, uint8_t *count)
@@ -1893,6 +1925,43 @@ static void test_relational_queries(void)
         CHECK(acts[0].args[2].kind == DIV_OSI_RT_VAL_DIGEST && acts[0].args[2].digest_len == strlen(s512));
         CHECK(memcmp(acts[0].args[2].digest, fact_digest, 32u) == 0);
         CHECK(acts[0].extra_arg_count == 1u);
+    }
+    {
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 2u, .node_type = 1u, .node_arity = 1u, .name = "DB_FlagName" },
+            { .id = 3u, .node_type = 4u, .left_id = 2u, .right_id = 1u },
+            { .id = 4u, .node_type = 3u, .name = "GlobalGetFlag" },
+            { .id = 5u, .node_type = 4u, .left_id = 3u, .right_id = 4u, .right_adapter_id = 1u },
+            { .id = 6u, .node_type = 7u, .left_id = 5u, .action_name = "Flag" }
+        };
+        uint8_t o2i_map[] = { 0u };
+        div_osiris_adapter_t adapter = { .id = 1u, .o2i_len = 1u, .const_count = 1u };
+        div_osiris_adapter_const_t constant = { .col = 1u, .val = { .kind = DIV_OSI_VAL_INT, .i32 = 7 } };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 6u,
+            .adapters = &adapter, .adapter_count = 1u, .adapter_o2i = o2i_map, .adapter_o2i_count = 1u,
+            .adapter_consts = &constant, .adapter_const_count = 1u };
+        char flag512[513], flag512_upper[513];
+        for (size_t i = 0u; i < 512u; ++i) {
+            flag512[i] = (i % 2u == 0u) ? 'a' : 'B';
+            flag512_upper[i] = (i % 2u == 0u) ? 'A' : 'B';
+        }
+        flag512[512] = '\0'; flag512_upper[512] = '\0';
+        div_osi_rt_action_t acts[1];
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_FlagName", flag512, 0));
+        rt_flag_cb_ctx_t ctx = { .rt = &rt };
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, rt_global_flag_cb, &ctx) == 0u);
+        CHECK(ctx.calls == 1u && ctx.last_kind == DIV_OSI_RT_VAL_DIGEST && ctx.last_digest_len == 512u);
+        CHECK(memcmp(ctx.last_digest, rt.facts[0].sarg0_sha256, 32u) == 0);
+        CHECK(div_osiris_rt_set_flag(&rt, flag512_upper, 7));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, rt_global_flag_cb, &ctx) == 1u);
+        CHECK(ctx.calls == 2u && ctx.last_kind == DIV_OSI_RT_VAL_DIGEST && ctx.last_digest_len == 512u);
+        CHECK(memcmp(ctx.last_digest, rt.facts[0].sarg0_sha256, 32u) == 0);
+        rt.facts[0].sarg0_off = 0u;
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u, rt_global_flag_cb, &ctx) == 1u);
+        CHECK(ctx.calls == 3u && ctx.last_kind == DIV_OSI_RT_VAL_DIGEST && ctx.last_digest_len == 512u);
+        CHECK(memcmp(ctx.last_digest, rt.facts[0].sarg0_sha256, 32u) == 0);
     }
     {
         div_osiris_rete_node_t nodes[37] = {0};

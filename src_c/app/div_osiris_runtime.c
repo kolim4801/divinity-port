@@ -687,15 +687,25 @@ bool div_osiris_rt_set_flag(div_osiris_runtime_t *rt, const char *key, int32_t v
     return true;
 }
 
-bool div_osiris_rt_get_flag(const div_osiris_runtime_t *rt, const char *key, int32_t *out_val)
+bool div_osiris_rt_get_flag_digest(const div_osiris_runtime_t *rt, const uint8_t digest[32],
+                                   uint64_t key_len, int32_t *out_val)
 {
-    if (!rt || !key || !key[0] || rt->flag_count > DIV_OSI_RT_MAX_FLAGS) return false;
-    size_t klen = strlen(key); uint8_t digest[32]; osi_ci_sha256(key, klen, digest);
+    if (!rt || !digest || key_len == 0u || rt->flag_count > DIV_OSI_RT_MAX_FLAGS) return false;
     for (uint32_t i = 0u; i < rt->flag_count; ++i) {
         const div_osi_rt_flag_t *f = &rt->flags[i];
-        if (f->active == 1u && f->key_len == (uint64_t)klen && !memcmp(f->key_sha256, digest, 32u)) { if (out_val) *out_val = f->value; return true; }
+        if (f->active == 1u && f->key_len == key_len && !memcmp(f->key_sha256, digest, 32u)) {
+            if (out_val) *out_val = f->value;
+            return true;
+        }
     }
     return false;
+}
+
+bool div_osiris_rt_get_flag(const div_osiris_runtime_t *rt, const char *key, int32_t *out_val)
+{
+    if (!rt || !key || !key[0]) return false;
+    size_t klen = strlen(key); uint8_t digest[32]; osi_ci_sha256(key, klen, digest);
+    return div_osiris_rt_get_flag_digest(rt, digest, (uint64_t)klen, out_val);
 }
 
 bool div_osiris_rt_set_default_dialog(div_osiris_runtime_t *rt, const char *npc, const char *dlg)
@@ -2038,13 +2048,21 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
         cb_out = calloc(DIV_OSI_BAG_MAX_COLS, sizeof(*cb_out));
         if (!cb_in || !cb_out) { if (ctx->overflow) *ctx->overflow = true; goto done; }
         for (uint32_t i = 0u; i < in_argc; ++i) {
-            if (v[i].kind == DIV_OSI_VAL_DIGEST) { status = DIV_OSI_Q_UNKNOWN; goto done; }
             cb_in[i].kind = v[i].kind; cb_in[i].i32 = v[i].i32; cb_in[i].f32 = v[i].f32;
-            if (v[i].kind == DIV_OSI_VAL_STR) {
+            if (v[i].kind == DIV_OSI_VAL_DIGEST) {
+                if (!v[i].digest) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                memcpy(cb_in[i].digest, v[i].digest, sizeof(cb_in[i].digest));
+                cb_in[i].digest_len = v[i].digest_len;
+            } else if (v[i].kind == DIV_OSI_VAL_STR) {
                 const char *s = v[i].str ? v[i].str : "";
                 size_t sl = strlen(s);
-                if (sl >= sizeof(cb_in[i].str)) { status = DIV_OSI_Q_UNKNOWN; goto done; }
-                memcpy(cb_in[i].str, s, sl + 1u);
+                if (sl >= sizeof(cb_in[i].str)) {
+                    cb_in[i].kind = DIV_OSI_RT_VAL_DIGEST;
+                    osi_ci_sha256(s, sl, cb_in[i].digest);
+                    cb_in[i].digest_len = (uint64_t)sl;
+                } else {
+                    memcpy(cb_in[i].str, s, sl + 1u);
+                }
             }
         }
         status = ctx->query_cb(ctx->query_user, name, cb_in, (uint8_t)in_argc, cb_out, &out_argc);

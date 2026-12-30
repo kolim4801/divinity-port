@@ -1787,8 +1787,14 @@ static div_osi_query_res_t cb_story_builtin_query(void *user, const char *name,
     }
     if (play_ci_eq(name, "GlobalGetFlag")) {
         int32_t val;
-        if (!ctx->story || argc < 1u || args[0].kind != DIV_OSI_VAL_STR || cap < 1u) return DIV_OSI_Q_UNKNOWN;
-        if (!div_osiris_rt_get_flag(&ctx->story->osiris_rt, args[0].str, &val)) return DIV_OSI_Q_FALSE;
+        if (!ctx->story || argc < 1u || cap < 1u) return DIV_OSI_Q_UNKNOWN;
+        bool found;
+        if (args[0].kind == DIV_OSI_VAL_STR)
+            found = div_osiris_rt_get_flag(&ctx->story->osiris_rt, args[0].str, &val);
+        else if (args[0].kind == DIV_OSI_RT_VAL_DIGEST)
+            found = div_osiris_rt_get_flag_digest(&ctx->story->osiris_rt, args[0].digest, args[0].digest_len, &val);
+        else return DIV_OSI_Q_UNKNOWN;
+        if (!found) return DIV_OSI_Q_FALSE;
         out_args[0] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = val };
         *out_argc = 1u;
         return DIV_OSI_Q_TRUE;
