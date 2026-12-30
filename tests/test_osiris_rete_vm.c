@@ -782,7 +782,8 @@ static div_osi_query_res_t relational_time_status(void *user, const char *name,
                                                   const div_osi_rt_val_t *args, uint8_t argc,
                                                   div_osi_rt_val_t *out, uint8_t *count)
 {
-    (void)name; (void)args; (void)argc; (void)out; (void)count;
+    (void)name; (void)args; (void)argc; (void)out;
+    if (count) *count = 0u;
     return *(const div_osi_query_res_t *)user;
 }
 
@@ -820,6 +821,17 @@ static div_osi_query_res_t relational_string_flag(void *user, const char *name,
     CHECK(strcmp(args[0].str, "ENGINE_GAME") == 0);
     CHECK(*count >= 1u);
     out[0] = (div_osi_rt_val_t){ .kind = DIV_OSI_VAL_INT, .i32 = 1 };
+    *count = 1u;
+    return DIV_OSI_Q_TRUE;
+}
+
+static div_osi_query_res_t relational_digest(void *user, const char *name,
+                                             const div_osi_rt_val_t *args, uint8_t argc,
+                                             div_osi_rt_val_t *out, uint8_t *count)
+{
+    (void)args;
+    if (strcmp(name, "Time") != 0 || argc != 0u || *count < 1u) return DIV_OSI_Q_UNKNOWN;
+    out[0] = *(const div_osi_rt_val_t *)user;
     *count = 1u;
     return DIV_OSI_Q_TRUE;
 }
@@ -1650,6 +1662,51 @@ static void test_relational_queries(void)
         memset(&rt, 0, sizeof(rt));
         CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u,
                                          relational_string_flag, NULL) == 1u);
+    }
+    {
+        char strings[] = "\0Action";
+        div_osiris_rete_node_t n[] = {
+            { .id = 1u, .node_type = 2u, .arity_kind = 1u, .name = "NewHour" },
+            { .id = 2u, .node_type = 3u, .name = "Time" },
+            { .id = 3u, .node_type = 4u, .left_id = 1u, .right_id = 2u },
+            { .id = 4u, .node_type = 1u, .node_arity = 1u, .name = "DB_QueryDigest" },
+            { .id = 5u, .node_type = 4u, .left_id = 3u, .right_id = 4u },
+            { .id = 6u, .node_type = 7u, .left_id = 3u, .action_count = 1u }
+        };
+        div_osiris_rete_action_t action = { .name_off = 1u, .arg_count = 1u };
+        div_osiris_rete_action_arg_t arg = { .is_var = 1u, .var_slot = 0u };
+        div_osiris_story_db_t g = { .rete_graph = n, .parsed_rete_count = 6u,
+            .rete_actions = &action, .rete_action_count = 1u, .rete_action_args = &arg,
+            .rete_action_arg_count = 1u, .rete_action_strings = strings, .rete_action_strings_len = sizeof(strings) };
+        div_osi_rt_action_t acts[1];
+        const char target[] = "QueryDigestTarget";
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_QueryDigest", target, 0));
+        div_osi_rt_val_t expected = { .kind = DIV_OSI_RT_VAL_DIGEST, .digest_len = strlen(target) };
+        memcpy(expected.digest, rt.facts[0].sarg0_sha256, 32u);
+
+        /* Deliver the query output directly, then join it with a digest-only fact. */
+        rt.facts[0].sarg0_off = 0u;
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            n[5].left_id = pass == 0u ? 3u : 5u;
+            CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u,
+                                             relational_digest, &expected) == 1u);
+            CHECK(acts[0].arg_count == 1u && acts[0].args[0].kind == DIV_OSI_RT_VAL_DIGEST);
+            CHECK(acts[0].args[0].digest_len == expected.digest_len);
+            CHECK(memcmp(acts[0].args[0].digest, expected.digest, 32u) == 0);
+        }
+
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_QueryDigest", target, 0));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u,
+                                         relational_digest, &expected) == 1u);
+        CHECK(acts[0].arg_count == 1u && acts[0].args[0].kind == DIV_OSI_VAL_STR);
+        CHECK(strcmp(acts[0].args[0].str, target) == 0);
+
+        div_osiris_rt_init(&rt);
+        CHECK(div_osiris_rt_assert_fact(&rt, "DB_QueryDigest", "QueryDigestOtherX", 0));
+        CHECK(div_osiris_rt_fire_event_q(&rt, &g, "NewHour", NULL, 0, acts, 1u,
+                                         relational_digest, &expected) == 0u);
     }
     char over_str[521];
     memset(over_str, 'z', 520u);

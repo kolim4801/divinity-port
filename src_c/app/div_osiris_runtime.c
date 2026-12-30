@@ -1615,12 +1615,10 @@ static void osi_arena_free(osi_str_arena_t *a)
     free(a->items); *a = (osi_str_arena_t){0};
 }
 
-static const char *osi_arena_dup(const osi_rel_ctx_t *ctx, const char *s)
+static void *osi_arena_dup_bytes(const osi_rel_ctx_t *ctx, const void *src, size_t len)
 {
-    if (!ctx->arena) goto fail;
-    size_t len = strlen(s);
-    if (len == SIZE_MAX) goto fail;
-    char *copy = malloc(len + 1u);
+    if (!ctx->arena || (!src && len != 0u)) goto fail;
+    char *copy = malloc(len ? len : 1u);
     if (!copy) goto fail;
     if (ctx->arena->count == ctx->arena->cap) {
         uint32_t cap = ctx->arena->cap ? ctx->arena->cap * 2u : 8u;
@@ -1629,12 +1627,19 @@ static const char *osi_arena_dup(const osi_rel_ctx_t *ctx, const char *s)
         if (!items) { free(copy); goto fail; }
         ctx->arena->items = items; ctx->arena->cap = cap;
     }
-    memcpy(copy, s, len + 1u);
+    if (len) memcpy(copy, src, len);
     ctx->arena->items[ctx->arena->count++] = copy;
     return copy;
 fail:
     if (ctx->overflow) *ctx->overflow = true;
     return NULL;
+}
+
+static const char *osi_arena_dup(const osi_rel_ctx_t *ctx, const char *s)
+{
+    size_t len = strlen(s);
+    if (len == SIZE_MAX) { if (ctx->overflow) *ctx->overflow = true; return NULL; }
+    return (const char *)osi_arena_dup_bytes(ctx, s, len + 1u);
 }
 
 static bool rel_bag_push(const osi_rel_ctx_t *ctx, osi_bag_t *b, const osi_row_t *r)
@@ -2019,6 +2024,7 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
         if (out_argc > DIV_OSI_BAG_MAX_COLS) { status = DIV_OSI_Q_UNKNOWN; goto done; }
         if (status == DIV_OSI_Q_TRUE) {
             for (uint32_t oi = 0u; oi < out_argc; ++oi) {
+                result->cols[oi] = (osi_val_t){0};
                 result->cols[oi].kind = cb_out[oi].kind;
                 result->cols[oi].i32 = cb_out[oi].i32;
                 result->cols[oi].f32 = cb_out[oi].f32;
@@ -2026,6 +2032,13 @@ static div_osi_query_res_t rel_eval_builtin(const osi_rel_ctx_t *ctx, const div_
                     if (!memchr(cb_out[oi].str, '\0', sizeof(cb_out[oi].str))) { saw_unk = true; continue; }
                     result->cols[oi].str = osi_arena_dup(ctx, cb_out[oi].str);
                     if (!result->cols[oi].str) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                } else if (cb_out[oi].kind == DIV_OSI_VAL_DIGEST) {
+                    result->cols[oi].digest = (const uint8_t *)osi_arena_dup_bytes(
+                        ctx, cb_out[oi].digest, sizeof(cb_out[oi].digest));
+                    if (!result->cols[oi].digest) { status = DIV_OSI_Q_UNKNOWN; goto done; }
+                    result->cols[oi].digest_len = cb_out[oi].digest_len;
+                } else if (cb_out[oi].kind != DIV_OSI_VAL_INT && cb_out[oi].kind != DIV_OSI_VAL_FLOAT) {
+                    saw_unk = true; continue;
                 }
                 result->present_mask |= UINT32_C(1) << oi;
                 if (a || hint) {
