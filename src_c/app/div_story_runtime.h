@@ -9,6 +9,7 @@
 
 #define DIV_STORY_MAX_PENDING_EFFECTS 4096u
 #define DIV_STORY_MAX_LOADED_EFFECT_TARGETS 256u
+#define DIV_STORY_MAX_TIMERS 64u
 /* DD1 (!is_bd) campaign-global retail targets, including doors and actors; rejected for BD. */
 #define DIV_STORY_EFFECT_ANY_MAP 6u
 
@@ -34,7 +35,7 @@ enum { DIV_DLG_EFF_CLOSE = 0, DIV_DLG_EFF_NEXT = 1, DIV_DLG_EFF_HEAL = 2,
 
 typedef struct { uint32_t id; char title[96]; char description[256]; char reward[96]; int32_t morality; uint8_t state; } div_story_quest_t;
 typedef struct { char text[128]; uint32_t osiris_fact_id; uint32_t quest_id; uint32_t next_stage; uint8_t effect; uint32_t node_gidx; uint32_t dialog_id; bool is_dd1; bool is_page_turn; uint32_t choice_page; } div_story_dialog_choice_t;
-typedef struct { char speaker[64]; char body[320]; div_story_dialog_choice_t choices[5]; uint32_t choice_count; uint32_t voice_cue_id; uint32_t dialog_id; } div_story_dialog_t;
+typedef struct { char speaker[64]; char body[320]; div_story_dialog_choice_t choices[5]; uint32_t choice_count; uint32_t voice_cue_id; char voice_cue_name[64]; uint32_t dialog_id; } div_story_dialog_t;
 typedef struct {
     uint32_t map_id;
     uint32_t entity_id;
@@ -53,7 +54,10 @@ typedef struct {
 typedef struct {
     char speaker[64];
     char filename[64];
+    uint32_t act_id;
+    int32_t dlg_id;
     char (*npc_lines)[240];
+    char (*npc_voice_names)[48];
     uint32_t npc_line_count;
     uint32_t npc_line_cap;
     char (*hero_choices)[128];
@@ -65,6 +69,12 @@ typedef struct {
     uint32_t map_id;
     uint64_t world_instance_id;
 } div_story_effect_target_t;
+
+typedef struct {
+    char name[64];
+    double remaining;
+    bool active;
+} div_story_timer_t;
 
 typedef struct {
     void (*on_set_hp)(void *user, const char *npc_name, int32_t hp);
@@ -93,6 +103,19 @@ typedef struct {
                                    uint32_t loaded_count, int32_t value);
     /* Optional read-only relational RETE builtin query handler; user is its context. */
     div_osi_rt_builtin_query_fn on_builtin_query;
+    void (*on_give_item)(void *user, const char *npc_name, const char *item_name, int32_t qty);
+    void (*on_take_item)(void *user, const char *npc_name, const char *item_name, int32_t qty);
+    void (*on_add_gold)(void *user, int32_t amount);
+    void (*on_lock_door)(void *user, const char *obj_name, bool locked);
+    void (*on_close_door)(void *user, const char *obj_name);
+    void (*on_kill_actor)(void *user, const char *npc_name);
+    void (*on_move_actor)(void *user, const char *npc_name, const char *loc_name);
+    void (*on_destroy_object)(void *user, const char *obj_name);
+    void (*on_play_sound)(void *user, const char *sound_name);
+    void (*on_party_change)(void *user, const char *npc_name, bool joined);
+    void (*on_set_reputation)(void *user, int32_t amount, bool delta);
+    void (*on_open_trade)(void *user, const char *npc_name);
+    void (*on_change_map)(void *user, uint32_t map_or_act);
 } div_story_callbacks_t;
 
 typedef struct {
@@ -147,12 +170,18 @@ typedef struct {
     uint32_t pending_effect_count;
     uint32_t pending_effect_cap;
     void *active_effect_plans;
+    div_story_timer_t timers[DIV_STORY_MAX_TIMERS];
+    bool is_bd_story_loaded;
 } div_story_runtime_t;
 
 /* The caller must initialize divinity and Ada before initializing this runtime. */
 div_status_t div_story_runtime_init(div_story_runtime_t *rt, const char *data_dir, bool is_bd);
 /* Loads story assets into *rt without mutating Ada VM state; call div_story_runtime_sync_ada() to commit. */
 div_status_t div_story_runtime_load(div_story_runtime_t *rt, const char *data_dir, bool is_bd);
+bool div_story_runtime_reload_bd_act_story(div_story_runtime_t *rt, const char *data_dir, uint32_t act);
+bool div_story_runtime_start_timer(div_story_runtime_t *rt, const char *name, float seconds);
+/* Returns the number of timers that expired during this tick. */
+uint32_t div_story_runtime_tick_timers(div_story_runtime_t *rt, float dt, const div_story_callbacks_t *cbs, void *user);
 void div_story_runtime_sync_ada(const div_story_runtime_t *rt);
 bool div_story_runtime_build_dd1_tree(div_story_runtime_t *rt, uint32_t dialog_id, uint32_t node_gidx, div_story_dialog_t *out_dlg);
 void div_story_runtime_set_dd1_flag(div_story_runtime_t *rt, uint32_t flag_id, bool value);

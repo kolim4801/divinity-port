@@ -178,28 +178,272 @@ div_status_t div_bd_gr2_get_section_payload(const div_bd_gr2_file_t *file,
     return DIV_OK;
 }
 
+/*
+ * Oodle0 format reference (independent implementation):
+ * https://github.com/Rasetsuu/blendergranny/blob/main/io_scene_gr2/gr2/decompress/oodle0.py
+ * Three parameter records precede one arithmetic bitstream. The GR2 section
+ * table supplies the output stops, where the symbol models reset.
+ */
+enum {
+    OODLE0_HEADER_BYTES = 36,
+    OODLE0_LENGTH_CODES = 65,
+    OODLE0_RESCALE = 16384
+};
+
+typedef struct {
+    const uint8_t *input;
+    size_t size, next;
+    unsigned byte, bits_left, tail_bits;
+    uint32_t low, high, code;
+} oodle0_range_t;
+
+typedef struct {
+    uint16_t weight, value;
+} oodle0_entry_t;
+
+typedef struct {
+    oodle0_entry_t *entries;
+    uint32_t capacity, used, total;
+} oodle0_model_t;
+
+static bool oodle0_bit(oodle0_range_t *range, uint32_t *bit)
+{
+    if (!range->bits_left) {
+        if (range->next == range->size) {
+            /* The arithmetic terminator is extended with zero lookahead. */
+            if (range->tail_bits == 31u) return false;
+            ++range->tail_bits;
+            *bit = 0;
+            return true;
+        }
+        range->byte = range->input[range->next++];
+        range->bits_left = 8;
+    }
+    *bit = range->byte & 1u;
+    range->byte >>= 1;
+    --range->bits_left;
+    return true;
+}
+
+static div_status_t oodle0_interval(oodle0_range_t *range, uint32_t scale,
+                                     uint32_t *symbol, const oodle0_model_t *model)
+{
+    const uint32_t half = UINT32_C(0x40000000);
+    const uint32_t quarter = half >> 1;
+    if (!scale || range->code < range->low || range->code > range->high) {
+        return DIV_ERR_INVALID;
+    }
+    uint64_t width = (uint64_t)range->high - range->low + 1u;
+    uint32_t point = (uint32_t)((((range->code - range->low + 1u) * (uint64_t)scale) - 1u) /
+                                width);
+    uint32_t start = point, weight = 1u;
+    *symbol = point;
+    if (model) {
+        start = 0;
+        for (uint32_t i = 0; i <= model->used; ++i) {
+            weight = model->entries[i].weight;
+            if (point - start < weight) {
+                *symbol = i;
+                break;
+            }
+            start += weight;
+        }
+        if (start >= scale || weight == 0u) return DIV_ERR_INVALID;
+    }
+
+    uint32_t lower = range->low + (uint32_t)(width * start / scale);
+    uint32_t upper = range->low + (uint32_t)(width * (start + weight) / scale);
+    if (lower >= upper) return DIV_ERR_INVALID;
+    range->low = lower;
+    range->high = upper - 1u;
+    for (;;) {
+        uint32_t base;
+        if (range->high < half) {
+            base = 0;
+        } else if (range->low >= half) {
+            base = half;
+        } else if (range->low >= quarter && range->high < half + quarter) {
+            base = quarter;
+        } else {
+            return DIV_OK;
+        }
+        uint32_t bit;
+        if (!oodle0_bit(range, &bit)) return DIV_ERR_BOUNDS;
+        range->low = (range->low - base) << 1;
+        range->high = ((range->high - base) << 1) | 1u;
+        range->code = ((range->code - base) << 1) | bit;
+    }
+}
+
+static void oodle0_decay(oodle0_model_t *model)
+{
+    uint32_t population = model->used + 1u;
+    uint32_t bin_width = 1u, last_bin = 0u, best = UINT32_MAX;
+    for (uint32_t width = 1; population >= 6u && width <= population * 2u; width *= 2u) {
+        uint32_t bins = (population + width - 1u) / width;
+        if (bins > 16u) bins = 16u;
+        uint32_t last = population - (bins - 1u) * width;
+        uint32_t largest = last > width ? last : width;
+        if (largest < best) {
+            best = largest;
+            bin_width = width;
+            last_bin = 15u * width;
+        }
+    }
+
+    oodle0_entry_t *entries = model->entries;
+    entries[0].weight >>= 1;
+    uint32_t total = entries[0].weight, heaviest = 0;
+    for (uint32_t i = 1; i <= model->used;) {
+        if (entries[i].weight <= 1u) {
+            entries[i] = entries[model->used--];
+            continue;
+        }
+        entries[i].weight >>= 1;
+        total += entries[i].weight;
+        if (!heaviest || entries[i].weight > entries[heaviest].weight) heaviest = i;
+        ++i;
+    }
+    if (heaviest) {
+        uint32_t slot = model->used < last_bin
+            ? (model->used / bin_width) * bin_width : last_bin;
+        if (!slot) slot = 1;
+        oodle0_entry_t saved = entries[slot];
+        entries[slot] = entries[heaviest];
+        entries[heaviest] = saved;
+    }
+    if (!entries[0].weight && model->used < model->capacity) {
+        entries[0].weight = 2;
+        total += 2;
+    }
+    model->total = total;
+}
+
+static div_status_t oodle0_symbol(oodle0_range_t *range, oodle0_model_t *model,
+                                  uint32_t alphabet, uint32_t *value)
+{
+    if (model->total >= OODLE0_RESCALE) oodle0_decay(model);
+    uint32_t index;
+    div_status_t status = oodle0_interval(range, model->total, &index, model);
+    if (status != DIV_OK) return status;
+    ++model->entries[index].weight;
+    ++model->total;
+    if (index) {
+        *value = model->entries[index].value;
+        return DIV_OK;
+    }
+
+    if (model->used >= model->capacity || model->used >= OODLE0_RESCALE) {
+        return DIV_ERR_INVALID;
+    }
+    status = oodle0_interval(range, alphabet, value, NULL);
+    if (status != DIV_OK) return status;
+    model->entries[++model->used] = (oodle0_entry_t){2u, (uint16_t)*value};
+    model->total += 2u;
+    if (model->used == model->capacity) {
+        model->total -= model->entries[0].weight;
+        model->entries[0].weight = 0;
+    }
+    return DIV_OK;
+}
+
+static oodle0_model_t oodle0_model(oodle0_entry_t *entries, uint32_t capacity)
+{
+    entries[0] = (oodle0_entry_t){3u, 0u};
+    return (oodle0_model_t){entries, capacity, 0u, 3u};
+}
+
+static div_status_t oodle0_block(oodle0_range_t *range, const uint8_t *header,
+                                 uint8_t *dst, size_t pos, size_t end)
+{
+    const uint32_t limits = read_le32(header);
+    const uint32_t capacities = read_le32(header + 4);
+    const uint32_t length_caps = read_le32(header + 8);
+    const uint32_t literals = limits & 511u;
+    const uint32_t window = limits >> 9;
+    const uint32_t low_alphabet = window < 4u ? window : 4u;
+    const size_t block_start = pos;
+    if (!literals || literals > 256u || (capacities & 511u) > literals) return DIV_ERR_INVALID;
+
+    oodle0_entry_t length_entries[OODLE0_LENGTH_CODES][OODLE0_LENGTH_CODES + 1];
+    oodle0_entry_t literal_entries[257], low_entries[5], high_entries[OODLE0_RESCALE + 1];
+    oodle0_model_t lengths[OODLE0_LENGTH_CODES];
+    for (unsigned i = 0; i < OODLE0_LENGTH_CODES; ++i) {
+        unsigned shift = i < 48u ? 24u - (i / 16u) * 8u : 0u;
+        uint32_t cap = (length_caps >> shift) & 255u;
+        if (cap > OODLE0_LENGTH_CODES) return DIV_ERR_INVALID;
+        lengths[i] = oodle0_model(length_entries[i], cap);
+    }
+    oodle0_model_t literal = oodle0_model(literal_entries, capacities & 511u);
+    oodle0_model_t low = oodle0_model(low_entries, low_alphabet);
+    oodle0_model_t high = oodle0_model(high_entries, capacities >> 9);
+    uint32_t previous = 0;
+    while (pos < end) {
+        uint32_t symbol;
+        div_status_t status = oodle0_symbol(range, &lengths[previous], OODLE0_LENGTH_CODES, &symbol);
+        if (status != DIV_OK) return status;
+        previous = symbol;
+        if (!symbol) {
+            status = oodle0_symbol(range, &literal, literals, &symbol);
+            if (status != DIV_OK) return status;
+            dst[pos++] = (uint8_t)symbol;
+            continue;
+        }
+
+        static const uint16_t long_lengths[] = {128, 192, 256, 512};
+        size_t length = symbol < 61u ? symbol + 1u : long_lengths[symbol - 61u];
+        if (length > end - pos) return DIV_ERR_BOUNDS;
+        size_t produced = pos - block_start;
+        uint32_t history = produced < window ? (uint32_t)produced : window;
+        uint32_t lo, hi;
+        status = oodle0_symbol(range, &low, low_alphabet, &lo);
+        if (status != DIV_OK) return status;
+        status = oodle0_symbol(range, &high, (history >> 2) + 1u, &hi);
+        if (status != DIV_OK) return status;
+        size_t distance = (uint32_t)(hi * 4u + lo + 1u);
+        if (distance > pos || distance > window) return DIV_ERR_INVALID;
+        for (size_t i = 0; i < length; ++i, ++pos) dst[pos] = dst[pos - distance];
+    }
+    return DIV_OK;
+}
+
 div_status_t div_bd_gr2_decode_oodle0_bounded(const div_bd_gr2_section_t *section,
                                              uint8_t *dst, size_t dst_capacity)
 {
     if (!section) return DIV_ERR_INVALID;
     if (section->compression > DIV_BD_GR2_FMT_OODLE0) return DIV_ERR_UNSUPPORTED;
-    if (section->compression == DIV_BD_GR2_FMT_NONE &&
-        section->expanded_size != section->data_size) return DIV_ERR_INVALID;
-    if (section->compression == DIV_BD_GR2_FMT_OODLE0 && section->data_size != 0u) {
-        if (!section->raw_data) return DIV_ERR_INVALID;
-        if (section->data_size > section->raw_len) return DIV_ERR_BOUNDS;
-        if (section->expanded_size != 0u && !dst) return DIV_ERR_INVALID;
-        if (section->expanded_size > dst_capacity) return DIV_ERR_BOUNDS;
-        return DIV_ERR_UNSUPPORTED;
-    }
-    if (section->expanded_size == 0) return DIV_OK;
-    if (!section->raw_data || !dst) return DIV_ERR_INVALID;
     if (section->expanded_size > dst_capacity || section->data_size > section->raw_len) {
         return DIV_ERR_BOUNDS;
     }
-    /* Oodle0 decompression is intentionally unimplemented in clean-room mode; callers receive DIV_ERR_UNSUPPORTED after bounds checks. */
-    if (section->compression == DIV_BD_GR2_FMT_OODLE0) return DIV_ERR_UNSUPPORTED;
-    memmove(dst, section->raw_data, section->expanded_size);
+    if ((section->data_size && !section->raw_data) || (section->expanded_size && !dst)) {
+        return DIV_ERR_INVALID;
+    }
+    if (section->compression == DIV_BD_GR2_FMT_NONE) {
+        if (section->expanded_size != section->data_size) return DIV_ERR_INVALID;
+        if (section->data_size) memmove(dst, section->raw_data, section->data_size);
+        return DIV_OK;
+    }
+
+    const uint32_t stops[] = {0, section->first_16bit, section->first_8bit, section->expanded_size};
+    if (stops[1] > stops[2] || stops[2] > stops[3]) return DIV_ERR_BOUNDS;
+    if (!section->data_size && !section->expanded_size) return DIV_OK;
+    if (section->data_size < OODLE0_HEADER_BYTES + 4u) return DIV_ERR_BOUNDS;
+
+    oodle0_range_t range = {
+        .input = section->raw_data, .size = section->data_size,
+        .next = OODLE0_HEADER_BYTES, .high = UINT32_C(0x7fffffff)
+    };
+    for (unsigned i = 0; i < 31; ++i) {
+        uint32_t bit;
+        if (!oodle0_bit(&range, &bit)) return DIV_ERR_BOUNDS;
+        range.code = (range.code << 1) | bit;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        if (stops[i] == stops[i + 1]) continue;
+        div_status_t status = oodle0_block(&range, section->raw_data + 12u * i,
+                                           dst, stops[i], stops[i + 1]);
+        if (status != DIV_OK) return status;
+    }
     return DIV_OK;
 }
 

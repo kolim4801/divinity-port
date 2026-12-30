@@ -242,9 +242,15 @@ static void test_spatial_audio_and_voice_cmp(void) {
     CHECK(audio.voice_index_loaded && audio.voice_archive.count == 2u, "voice.cmp loaded");
 
     div_live_audio_update_spatial(&audio, 0, 0, false);
-    CHECK(audio.active_reverb_preset == DIV_EAX_CATACOMBS, "tile (0,0) selects Cave/Catacombs");
+    CHECK(audio.active_reverb_preset == DIV_EAX_FOREST_PLAINS, "no region defaults to outdoors");
     div_live_audio_update_spatial(&audio, 1, 0, false);
-    CHECK(audio.active_reverb_preset == DIV_EAX_TAVERN, "tile (1,0) selects Tavern");
+    CHECK(audio.active_reverb_preset == DIV_EAX_FOREST_PLAINS, "coordinates do not change outdoor preset");
+    div_live_audio_update_zone_ex(&audio, "REGION_Cave", false, 0, 0, false);
+    CHECK(audio.active_reverb_preset == DIV_EAX_CATACOMBS, "cave region selects Catacombs");
+    div_live_audio_update_zone_ex(&audio, "REGION_Tavern", false, 1, 0, false);
+    CHECK(audio.active_reverb_preset == DIV_EAX_TAVERN, "tavern region selects Tavern");
+    div_live_audio_update_zone_ex(&audio, NULL, true, 0, 0, false);
+    CHECK(audio.active_reverb_preset == DIV_EAX_TAVERN, "DD1 indoor fallback selects Tavern");
     div_live_audio_update_spatial(&audio, 1, 0, true);
     CHECK(audio.active_reverb_preset == DIV_EAX_BATTLEFIELDS, "combat selects Battlefields");
     CHECK(audio.music_fade_t > 0.0f && audio.music_track_index == 1u, "combat crossfade advances");
@@ -253,6 +259,7 @@ static void test_spatial_audio_and_voice_cmp(void) {
     CHECK(div_live_audio_play_voice_cue(&audio, 0u) == DIV_OK, "play voice cue 0");
     div_live_audio_tick(&audio, 800u);
     CHECK(div_live_audio_play_voice_cue(&audio, 1u) == DIV_OK, "replace voice cue 1");
+    CHECK(div_live_audio_play_voice_cue(&audio, 2u) == DIV_ERR_BOUNDS, "voice cue index does not wrap");
     div_live_audio_tick(&audio, 800u);
     CHECK(audio.rms_samples > 0u && audio.rms_accum > 0.0, "voice cue produced non-zero RMS");
 

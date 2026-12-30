@@ -162,11 +162,55 @@ static void test_gr2(void)
     CHECK(file.sections[0].compression == DIV_BD_GR2_FMT_OODLE0);
     memset(decoded, 0xa5, sizeof decoded);
     memset(guard, 0xa5, sizeof guard);
-    CHECK(div_bd_gr2_decode_oodle0_bounded(&file.sections[0], decoded + 1, 12) == DIV_ERR_UNSUPPORTED);
+    CHECK(div_bd_gr2_decode_oodle0_bounded(&file.sections[0], decoded + 1, 12) == DIV_ERR_BOUNDS);
+    CHECK(memcmp(decoded, guard, sizeof decoded) == 0);
+    div_bd_gr2_section_t unsupported = file.sections[0];
+    unsupported.compression = 2;
+    CHECK(div_bd_gr2_decode_oodle0_bounded(&unsupported, decoded + 1, 12) == DIV_ERR_UNSUPPORTED);
     CHECK(memcmp(decoded, guard, sizeof decoded) == 0);
     CHECK(div_bd_gr2_decode_oodle0_bounded(&file.sections[0], decoded + 1, 11) == DIV_ERR_BOUNDS);
     CHECK(memcmp(decoded, guard, sizeof decoded) == 0);
     puts("[GR2] synthetic v6 cases passed");
+}
+
+static void test_gr2_real_oodle0(void)
+{
+    const char *bd = getenv("DIVINITY_TEST_BD_DIR");
+    if (!bd || !*bd) return;
+    char paths[2][4096];
+    int n = snprintf(paths[0], sizeof paths[0], "%s/nvidialogo.GR2", bd);
+    CHECK(n >= 0 && (size_t)n < sizeof paths[0]);
+    n = snprintf(paths[1], sizeof paths[1], "%s/Artwork/Raan/Raan_Child_Armed.gr2", bd);
+    CHECK(n >= 0 && (size_t)n < sizeof paths[1]);
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i) {
+        FILE *input = fopen(paths[i], "rb");
+        if (!input) continue;
+        CHECK(fseek(input, 0, SEEK_END) == 0);
+        long length = ftell(input);
+        CHECK(length > 0 && fseek(input, 0, SEEK_SET) == 0);
+        uint8_t *bytes = malloc((size_t)length);
+        CHECK(bytes != NULL);
+        CHECK(fread(bytes, 1, (size_t)length, input) == (size_t)length);
+        CHECK(fclose(input) == 0);
+        div_bd_gr2_file_t file;
+        OK(div_bd_gr2_parse(bytes, (size_t)length, &file));
+        CHECK(file.crc32_valid && file.has_oodle0);
+        for (uint32_t j = 0; j < file.section_count; ++j) {
+            const div_bd_gr2_section_t *section = &file.sections[j];
+            if (!section->compressed || !section->expanded_size) continue;
+            uint8_t *decoded = malloc(section->expanded_size);
+            CHECK(decoded != NULL);
+            OK(div_bd_gr2_decode_oodle0_bounded(section, decoded, section->expanded_size));
+            free(decoded);
+        }
+        free(bytes);
+        div_bd_mesh_t mesh = {0};
+        div_status_t status = div_bd_gr2_load_mesh_file(paths[i], NULL, &mesh);
+        if (status != DIV_OK) fprintf(stderr, "GR2 mesh load failed: %s: %d\n", paths[i], (int)status);
+        CHECK(status == DIV_OK);
+        CHECK(mesh.vertex_count > 0 && mesh.index_count > 0);
+        div_bd_gr2_free_mesh(&mesh);
+    }
 }
 
 static char batch_fixture_path[80];
@@ -851,6 +895,7 @@ int main(void)
 {
     test_textured_mesh_and_ring();
     test_gr2();
+    test_gr2_real_oodle0();
     test_gr2_batch_helper_filter();
     test_gr2_material_texture_names();
     test_joint_palette();

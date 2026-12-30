@@ -71,6 +71,65 @@ static bool sw_ci_contains(const char *hay, const char *needle)
     return false;
 }
 
+uint32_t div_dd1_sprite_for_agent(const char *name, bool is_hostile, bool is_merchant)
+{
+    if (is_merchant) return 21500u;
+    if (sw_ci_contains(name, "merchant") ||
+        sw_ci_contains(name, "trader") ||
+        sw_ci_contains(name, "healer") ||
+        sw_ci_contains(name, "cook") ||
+        sw_ci_contains(name, "vendor") ||
+        sw_ci_contains(name, "lanilor") ||
+        sw_ci_contains(name, "joram") ||
+        sw_ci_contains(name, "elora")) return 21500u;
+    if (sw_ci_contains(name, "wizard") ||
+        sw_ci_contains(name, "mage") ||
+        sw_ci_contains(name, "mardaneus") ||
+        sw_ci_contains(name, "shaman") ||
+        sw_ci_contains(name, "necromancer") ||
+        sw_ci_contains(name, "sorcerer")) return 16000u;
+    if (sw_ci_contains(name, "guard") ||
+        sw_ci_contains(name, "soldier") ||
+        sw_ci_contains(name, "knight") ||
+        sw_ci_contains(name, "captain") ||
+        sw_ci_contains(name, "paladin") ||
+        sw_ci_contains(name, "watcher")) return 12000u;
+    if (sw_ci_contains(name, "skeleton") ||
+        sw_ci_contains(name, "skelet") ||
+        sw_ci_contains(name, "lich") ||
+        sw_ci_contains(name, "bone") ||
+        sw_ci_contains(name, "revenant") ||
+        sw_ci_contains(name, "wraith")) return 4019u;
+    if (sw_ci_contains(name, "zombie") ||
+        sw_ci_contains(name, "undead") ||
+        sw_ci_contains(name, "ghoul") ||
+        sw_ci_contains(name, "mummy")) return 6000u;
+    if (sw_ci_contains(name, "orc") ||
+        sw_ci_contains(name, "troll") ||
+        sw_ci_contains(name, "ogre") ||
+        sw_ci_contains(name, "goblin") ||
+        sw_ci_contains(name, "imp")) return 10000u;
+    if (sw_ci_contains(name, "spider") ||
+        sw_ci_contains(name, "beetle") ||
+        sw_ci_contains(name, "scorpion") ||
+        sw_ci_contains(name, "crab") ||
+        sw_ci_contains(name, "insect")) return 8000u;
+    if (sw_ci_contains(name, "boar") ||
+        sw_ci_contains(name, "wolf") ||
+        sw_ci_contains(name, "bear") ||
+        sw_ci_contains(name, "rat") ||
+        sw_ci_contains(name, "beast") ||
+        sw_ci_contains(name, "dog") ||
+        sw_ci_contains(name, "animal")) return 60000u;
+    if (sw_ci_contains(name, "demon") ||
+        sw_ci_contains(name, "dragon") ||
+        sw_ci_contains(name, "elemental") ||
+        sw_ci_contains(name, "gargoyle") ||
+        sw_ci_contains(name, "mutant") ||
+        sw_ci_contains(name, "demonarch")) return 50000u;
+    return is_hostile ? 4019u : 24000u;
+}
+
 static bool sw_is_valid_ascii_str(const uint8_t *s, size_t slen)
 {
     if (slen < 2u || slen > 64u || s[slen - 1u] != 0u) return false;

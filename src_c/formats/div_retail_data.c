@@ -250,7 +250,7 @@ void div_osiobjects_free(div_osiobject_table_t *t)
     memset(t, 0, sizeof(*t));
 }
 
-/* ---- location.000 ---- */
+/* ---- location.000 through location.002 ---- */
 div_status_t div_locations_parse(const uint8_t *buf, size_t len, div_location_table_t *out)
 {
     if (!out) return DIV_ERR_INVALID;
@@ -261,22 +261,22 @@ div_status_t div_locations_parse(const uint8_t *buf, size_t len, div_location_ta
     size_t p = (size_t)(nul1 - buf) + 1u;
     if (p + 4u > len) return DIV_ERR_BOUNDS;
     uint32_t ver = rd_le32(buf + p); p += 4u;
-    const uint8_t *nul2 = memchr(buf + p, 0, (len - p) < 64u ? (len - p) : 64u);
+    const uint8_t *nul2 = memchr(buf + p, 0, len - p);
     if (!nul2) return DIV_ERR_INVALID;
     p = (size_t)(nul2 - buf) + 1u;
     if (p + 4u > len) return DIV_ERR_BOUNDS;
     uint32_t count = rd_le32(buf + p); p += 4u;
-    if (count > 32768u) return DIV_ERR_BOUNDS;
+    if (count > 32768u || count > (len - p) / 16u) return DIV_ERR_BOUNDS;
     div_location_entry_t *entries = count ? calloc(count, sizeof(*entries)) : NULL;
     if (count && !entries) return DIV_ERR_INTERNAL;
     for (uint32_t i = 0; i < count; ++i) {
-        if (p + 16u > len) { free(entries); return DIV_ERR_BOUNDS; }
+        if (len - p < 16u) { free(entries); return DIV_ERR_BOUNDS; }
         entries[i].x = rd_lei32(buf + p);
         entries[i].y = rd_lei32(buf + p + 4u);
         entries[i].z = rd_lei32(buf + p + 8u);
         uint32_t sl = rd_le32(buf + p + 12u);
         p += 16u;
-        if (sl > 256u || p + sl > len) { free(entries); return DIV_ERR_BOUNDS; }
+        if (sl > len - p) { free(entries); return DIV_ERR_BOUNDS; }
         rd_copy_str(entries[i].name, sizeof(entries[i].name), (const char *)(buf + p), sl);
         p += sl;
     }
@@ -290,6 +290,18 @@ void div_locations_free(div_location_table_t *t)
     if (!t) return;
     free(t->entries);
     memset(t, 0, sizeof(*t));
+}
+static void div_locations_merge(div_location_table_t *dst, const div_location_table_t *src)
+{
+    if (!src->count) return;
+    if (src->count > 32768u || dst->count > 32768u - src->count) return;
+    uint32_t count = dst->count + src->count;
+    div_location_entry_t *entries = realloc(dst->entries, (size_t)count * sizeof(*entries));
+    if (!entries) return;
+    memcpy(entries + dst->count, src->entries, (size_t)src->count * sizeof(*entries));
+    if (!dst->version) dst->version = src->version;
+    dst->entries = entries;
+    dst->count = count;
 }
 const div_location_entry_t *div_locations_find(const div_location_table_t *t, const char *name)
 {
@@ -911,6 +923,311 @@ div_status_t div_alignment_parse(const char *text, size_t len, div_alignment_tab
     free(copy); if (status != DIV_OK) div_alignment_free(out); return status;
 }
 
+static bool rd_has_term(const char *name, const char *term)
+{
+    size_t n = strlen(term);
+    for (const char *p = name; (p = strstr(p, term)) != NULL; ++p) {
+        if ((p == name || !isalpha((unsigned char)p[-1])) &&
+            !isalpha((unsigned char)p[n])) return true;
+    }
+    return false;
+}
+
+static uint32_t rd_treasure_kind(const char *name)
+{
+    static const char *const weapons[] = {
+        "knife", "dirk", "dagger", "sword", "cutlass", "scimitar", "sabre", "saber",
+        "axe", "chair leg", "club", "bat", "mace", "maul", "morning star", "hammer",
+        "warhammer", "scythe", "blade", "bardiche", "halberd", "pike", "spear",
+        "partisan", "lance", "staff", "bow", "crossbow"
+    };
+    static const char *const armor[] = {
+        "armor", "armour", "robe", "mail", "chest plate", "leggings", "helmet",
+        "cap", "gloves", "gauntlets", "shoes", "boots", "sandals", "belt", "sash",
+        "hat", "shield", "buckler"
+    };
+    static const char *const food[] = {
+        "food", "bread", "cheese", "apple", "pear", "meat", "fish", "chicken",
+        "ham", "egg", "carrot", "potato", "mushroom", "fruit", "wine", "beer", "ale"
+    };
+    char lower[sizeof(((div_treasure_item_t *)0)->name)];
+    size_t i = 0u;
+    do { lower[i] = (char)tolower((unsigned char)name[i]); } while (name[i++]);
+
+    if (strstr(lower, "potion")) {
+        if (strstr(lower, "mana") || rd_has_term(lower, "mp") ||
+            strstr(lower, "magic")) return 2u;
+        if (strstr(lower, "heal") || strstr(lower, "health") ||
+            strstr(lower, "life") || rd_has_term(lower, "hp")) return 1u;
+        return 8u;
+    }
+    if (rd_has_term(lower, "key") || rd_has_term(lower, "keys")) return 6u;
+    for (i = 0u; i < sizeof(weapons) / sizeof(*weapons); ++i)
+        if (rd_has_term(lower, weapons[i])) return 3u;
+    for (i = 0u; i < sizeof(armor) / sizeof(*armor); ++i)
+        if (rd_has_term(lower, armor[i])) return 4u;
+    for (i = 0u; i < sizeof(food) / sizeof(*food); ++i)
+        if (rd_has_term(lower, food[i])) return 7u;
+    return 8u;
+}
+
+void div_treasure_free(div_treasure_table_t *t)
+{
+    if (t) { free(t->items); memset(t, 0, sizeof(*t)); }
+}
+
+div_status_t div_treasure_cmp_parse(const uint8_t *buf, size_t len, div_treasure_table_t *out)
+{
+    static const char magic[] = "Divinity Treasure tables V1.0";
+    if (!out) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    const size_t header = 4u + sizeof(magic) + 4u;
+    if (!buf || len < header) return DIV_ERR_BOUNDS;
+    if (rd_le32(buf) != sizeof(magic) || memcmp(buf + 4u, magic, sizeof(magic)) != 0)
+        return DIV_ERR_INVALID;
+    if (!rd_le32(buf + header - 4u)) return DIV_OK;
+
+    /* Retail names are preceded by their little-endian length including NUL. */
+    for (size_t p = header; len - p >= 5u && out->count < 2048u; ++p) {
+        uint32_t n = rd_le32(buf + p);
+        if (n < 2u || n > sizeof(out->items->name) || n > len - p - 4u) continue;
+        const uint8_t *s = buf + p + 4u;
+        if (s[n - 1u] != 0u) continue;
+        bool alpha = false;
+        uint32_t j = 0u;
+        for (; j + 1u < n && s[j] >= 32u && s[j] <= 126u; ++j)
+            alpha |= isalpha(s[j]) != 0;
+        if (j + 1u != n || !alpha) continue;
+        p += 3u + n;
+
+        const char *name = (const char *)s;
+        uint32_t i = 0u;
+        while (i < out->count && !rd_ci_eq(out->items[i].name, name)) ++i;
+        if (i < out->count) continue;
+        if (!out->items) {
+            out->items = calloc(2048u, sizeof(*out->items));
+            if (!out->items) return DIV_ERR_INTERNAL;
+        }
+        memcpy(out->items[i].name, name, n);
+        out->items[i].kind = rd_treasure_kind(name);
+        ++out->count;
+    }
+    return DIV_OK;
+}
+
+static bool rd_take(char **p, const char *token)
+{
+    while (isspace((unsigned char)**p)) ++*p;
+    size_t n = strlen(token);
+    if (strncmp(*p, token, n) != 0) return false;
+    *p += n;
+    return true;
+}
+
+static bool rd_int_fields(char **p, int32_t *values, size_t count)
+{
+    for (size_t i = 0u; i < count; ++i) {
+        if (!rd_number(p, &values[i]) || (i + 1u < count && !isspace((unsigned char)**p)))
+            return false;
+    }
+    return true;
+}
+
+void div_modifiers_free(div_modifier_table_t *t)
+{
+    if (t) { free(t->defs); memset(t, 0, sizeof(*t)); }
+}
+
+div_status_t div_modifiers_parse(const char *text, size_t len, div_modifier_table_t *out)
+{
+    if (!out) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!text || memchr(text, '\0', len)) return DIV_ERR_INVALID;
+    char *copy = rd_text_copy(text, len);
+    if (!copy) return DIV_ERR_INTERNAL;
+    char *cursor = copy, *line;
+    char group[24] = {0};
+    div_status_t status = DIV_OK;
+    while ((line = rd_line(&cursor)) != NULL) {
+        char *p = rd_directive_arg(line, "modifier");
+        if (!p) continue;
+        char *arg = rd_directive_arg(p, "type");
+        if (arg) {
+            if (rd_quoted(arg, group, sizeof(group), false) && group[0]) continue;
+            status = DIV_ERR_INVALID;
+            break;
+        }
+        if (out->count == 1024u) { status = DIV_ERR_BOUNDS; break; }
+        div_modifier_def_t def = {0};
+        if (!rd_quoted_ex(p, def.name, sizeof(def.name), false, &p) || !def.name[0] ||
+            !rd_take(&p, ",") || !rd_quoted(p, def.value_type, sizeof(def.value_type), false) ||
+            !def.value_type[0]) {
+            status = DIV_ERR_INVALID;
+            break;
+        }
+        if (!out->defs) {
+            out->defs = calloc(1024u, sizeof(*out->defs));
+            if (!out->defs) { status = DIV_ERR_INTERNAL; break; }
+        }
+        memcpy(def.group, group, strlen(group) + 1u);
+        out->defs[out->count++] = def;
+    }
+    free(copy);
+    if (status != DIV_OK) div_modifiers_free(out);
+    return status;
+}
+
+void div_bf_config_free(div_bf_config_t *t)
+{
+    if (t) { free(t->dungeons); memset(t, 0, sizeof(*t)); }
+}
+
+div_status_t div_bf_config_parse(const char *text, size_t len, div_bf_config_t *out)
+{
+    if (!out) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!text || memchr(text, '\0', len)) return DIV_ERR_INVALID;
+    char *copy = rd_text_copy(text, len);
+    if (!copy) return DIV_ERR_INTERNAL;
+    char *cursor = copy, *line;
+    div_status_t status = DIV_OK;
+    while ((line = rd_line(&cursor)) != NULL) {
+        char *p;
+        char *file;
+        size_t cap;
+        if ((p = rd_directive_arg(line, "SET MAP"))) {
+            file = out->map_file; cap = sizeof(out->map_file);
+        } else if ((p = rd_directive_arg(line, "SET LAYOUT"))) {
+            file = out->layout_file; cap = sizeof(out->layout_file);
+        } else if ((p = rd_directive_arg(line, "SET STORY"))) {
+            file = out->story_file; cap = sizeof(out->story_file);
+        } else if ((p = rd_directive_arg(line, "SET STARTPOS"))) {
+            int32_t x, y;
+            if (rd_number(&p, &x) && isspace((unsigned char)*p) && rd_number_eol(&p, &y)) {
+                out->start_x = x;
+                out->start_y = y;
+                continue;
+            }
+            status = DIV_ERR_INVALID;
+            break;
+        } else {
+            continue;
+        }
+        if (*p == '"') {
+            if (rd_quoted(p, file, cap, false) && file[0]) continue;
+        } else if (*p && strlen(p) < cap) {
+            memcpy(file, p, strlen(p) + 1u);
+            continue;
+        }
+        status = DIV_ERR_INVALID;
+        break;
+    }
+    free(copy);
+    if (status != DIV_OK) div_bf_config_free(out);
+    return status;
+}
+
+div_status_t div_bf_dgen_parse(const char *text, size_t len, div_bf_config_t *out)
+{
+    if (!out || !text || memchr(text, '\0', len)) return DIV_ERR_INVALID;
+    char *copy = rd_text_copy(text, len);
+    if (!copy) return DIV_ERR_INTERNAL;
+    char *cursor = copy, *line;
+    void *storage = NULL;
+    uint32_t count = 0u;
+    div_status_t status = DIV_OK;
+    while ((line = rd_line(&cursor)) != NULL) {
+        char *p;
+        div_bf_dungeon_t *dungeons = storage;
+        if ((p = rd_directive_arg(line, "CREATE DUNGEON"))) {
+            div_bf_dungeon_t dungeon = {0};
+            int32_t rect[4];
+            if (!rd_quoted_ex(p, dungeon.style, sizeof(dungeon.style), false, &p) ||
+                !dungeon.style[0] || !rd_int_fields(&p, rect, 4u) || !rd_take(&p, "=>") ||
+                !rd_quoted(p, dungeon.id, sizeof(dungeon.id), false) || !dungeon.id[0] ||
+                rect[0] > rect[2] || rect[1] > rect[3]) {
+                status = DIV_ERR_INVALID;
+                break;
+            }
+            uint32_t i = 0u;
+            while (i < count && !rd_ci_eq(dungeons[i].id, dungeon.id)) ++i;
+            if (i < count) { status = DIV_ERR_INVALID; break; }
+            if (count == 1024u) { status = DIV_ERR_BOUNDS; break; }
+            if (!rd_grow(&storage, count, sizeof(dungeon))) { status = DIV_ERR_INTERNAL; break; }
+            dungeon.x0 = rect[0]; dungeon.y0 = rect[1];
+            dungeon.x1 = rect[2]; dungeon.y1 = rect[3];
+            dungeons = storage;
+            dungeons[count++] = dungeon;
+        } else if ((p = rd_directive_arg(line, "SET MONSTER REGION"))) {
+            char id[24];
+            uint32_t i = 0u;
+            if (!rd_quoted_ex(p, id, sizeof(id), false, &p) || !id[0]) {
+                status = DIV_ERR_INVALID;
+                break;
+            }
+            while (i < count && !rd_ci_eq(dungeons[i].id, id)) ++i;
+            if (i == count || !rd_quoted(p, dungeons[i].monster_region,
+                                        sizeof(dungeons[i].monster_region), false) ||
+                !dungeons[i].monster_region[0]) {
+                status = DIV_ERR_INVALID;
+                break;
+            }
+        }
+    }
+    free(copy);
+    if (status == DIV_OK) {
+        free(out->dungeons);
+        out->dungeons = storage;
+        out->dungeon_count = count;
+    } else {
+        free(storage);
+    }
+    return status;
+}
+
+void div_monstergen_free(div_monstergen_table_t *t)
+{
+    if (t) { free(t->entries); memset(t, 0, sizeof(*t)); }
+}
+
+div_status_t div_monstergen_parse(const char *text, size_t len, div_monstergen_table_t *out)
+{
+    if (!out) return DIV_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!text || memchr(text, '\0', len)) return DIV_ERR_INVALID;
+    char *copy = rd_text_copy(text, len);
+    if (!copy) return DIV_ERR_INTERNAL;
+    char *cursor = copy, *line;
+    char group[24] = {0};
+    div_status_t status = DIV_OK;
+    while ((line = rd_line(&cursor)) != NULL) {
+        char *p = rd_directive_arg(line, "new group");
+        if (p) {
+            if (rd_quoted(p, group, sizeof(group), false) && group[0]) continue;
+            status = DIV_ERR_INVALID;
+            break;
+        }
+        p = rd_directive_arg(line, "add class");
+        if (!p) continue;
+        div_monstergen_entry_t entry = {0};
+        if (!group[0] || !rd_quoted_ex(p, entry.cls, sizeof(entry.cls), false, &p) ||
+            !entry.cls[0] || !(p = rd_directive_arg(p + strspn(p, " \t"), "probability")) ||
+            !rd_number_eol(&p, &entry.prob)) {
+            status = DIV_ERR_INVALID;
+            break;
+        }
+        if (out->count == 4096u) { status = DIV_ERR_BOUNDS; break; }
+        void *storage = out->entries;
+        if (!rd_grow(&storage, out->count, sizeof(entry))) { status = DIV_ERR_INTERNAL; break; }
+        out->entries = storage;
+        memcpy(entry.group, group, strlen(group) + 1u);
+        out->entries[out->count++] = entry;
+    }
+    free(copy);
+    if (status != DIV_OK) div_monstergen_free(out);
+    return status;
+}
+
 /* ---- Unified loader ---- */
 div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, bool is_bd, uint32_t act_or_map)
 {
@@ -921,6 +1238,26 @@ div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, 
     size_t len = 0u;
     uint8_t *buf = NULL;
     if (!is_bd) {
+        char rel[128];
+        if ((buf = rd_load_rel(data_dir, "global/location.000", &len)) != NULL) {
+            (void)div_locations_parse(buf, len, &out->locations); free(buf);
+        }
+        for (unsigned i = 1u; i <= 2u; ++i) {
+            div_location_table_t locations = {0};
+            snprintf(rel, sizeof(rel), "global/location.%03u", i);
+            if ((buf = rd_load_rel(data_dir, rel, &len)) != NULL) {
+                if (div_locations_parse(buf, len, &locations) == DIV_OK)
+                    div_locations_merge(&out->locations, &locations);
+                div_locations_free(&locations); free(buf);
+            }
+        }
+        snprintf(rel, sizeof(rel), "global/region.%03u", (unsigned)act_or_map);
+        buf = rd_load_rel(data_dir, rel, &len);
+        if (!buf) buf = rd_load_rel(data_dir, "global/region.000", &len);
+        if (buf) { (void)div_regions_parse(buf, len, &out->regions); free(buf); }
+        if ((buf = rd_load_rel(data_dir, "dat/treasure.cmp", &len)) != NULL) {
+            (void)div_treasure_cmp_parse(buf, len, &out->treasure); free(buf);
+        }
         if ((buf = rd_load_rel(data_dir, "dat/magic.cmp", &len)) != NULL) {
             (void)div_magic_cmp_parse(buf, len, &out->magic); free(buf);
         }
@@ -940,6 +1277,9 @@ div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, 
             (void)div_dialogs000_parse(buf, len, &out->dialogs000); free(buf);
         }
     } else {
+        if ((buf = rd_load_rel(data_dir, "Common/modifiers.txt", &len)) != NULL) {
+            (void)div_modifiers_parse((const char *)buf, len, &out->modifiers); free(buf);
+        }
         if ((buf = rd_load_rel(data_dir, "Common/skills.dat", &len)) != NULL) {
             (void)div_bd_skills_parse((const char *)buf, len, &out->bd_skills); free(buf);
         }
@@ -954,6 +1294,18 @@ div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, 
         }
         uint32_t act = act_or_map >= 1u && act_or_map <= 5u ? act_or_map : 1u;
         char rel[128];
+        snprintf(rel, sizeof(rel), "Acts/Act%u/Dat/bf_config.txt", (unsigned)act);
+        if ((buf = rd_load_rel(data_dir, rel, &len)) != NULL) {
+            (void)div_bf_config_parse((const char *)buf, len, &out->bf_config); free(buf);
+        }
+        snprintf(rel, sizeof(rel), "Acts/Act%u/Dat/bf_dgen_layout.txt", (unsigned)act);
+        if ((buf = rd_load_rel(data_dir, rel, &len)) != NULL) {
+            (void)div_bf_dgen_parse((const char *)buf, len, &out->bf_config); free(buf);
+        }
+        snprintf(rel, sizeof(rel), "Acts/Act%u/Dat/monstergen.dat", (unsigned)act);
+        if ((buf = rd_load_rel(data_dir, rel, &len)) != NULL) {
+            (void)div_monstergen_parse((const char *)buf, len, &out->monstergen); free(buf);
+        }
         if ((buf = rd_load_rel(data_dir, "Common/props.000", &len)) != NULL) {
             (void)div_props_parse(buf, len, &out->props); free(buf);
         }
@@ -986,6 +1338,10 @@ div_status_t div_retail_data_load(div_retail_data_t *out, const char *data_dir, 
 void div_retail_data_free(div_retail_data_t *d)
 {
     if (!d) return;
+    div_treasure_free(&d->treasure);
+    div_modifiers_free(&d->modifiers);
+    div_bf_config_free(&d->bf_config);
+    div_monstergen_free(&d->monstergen);
     div_telpstates_free(&d->telpstates);
     div_quest_log_free(&d->quest_log);
     div_props_free(&d->props);

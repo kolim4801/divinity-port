@@ -262,6 +262,9 @@ int main(void)
     div_world_sim_tick(&sim, NULL, NULL, 0.01f, 0, 0, NULL, NULL);
     CHECK(sim.dk_hero.mp > 1 && sim.hero.mp == hero_mp);
     sim.party_active = 1;
+    sim.dk_skill_levels[3] = 1;
+    sim.skill_levels[3] = 1;
+    div_world_sim_recalc_stats(&sim);
     int32_t dk_atk = sim.dk_hero.atk;
     int32_t hero_atk = sim.hero.atk;
     CHECK(div_world_sim_use_skill(&sim, 3, NULL, NULL, 0) && sim.dk_hero.atk == dk_atk + 5);
@@ -274,6 +277,9 @@ int main(void)
     CHECK(sim.dk_hero.atk == dk_atk);
     sim.party_active = 1;
     sim.entity_count = 0;
+    sim.dk_skill_levels[32] = 1;
+    sim.dk_skill_levels[35] = 1;
+    CHECK(sim.dk_skill_levels[33] == 0 && !div_world_sim_use_skill(&sim, 33, NULL, NULL, 0));
     int32_t dk_mp = sim.dk_hero.mp;
     CHECK(!div_world_sim_use_skill(&sim, 32, NULL, NULL, 0) && sim.dk_hero.mp == dk_mp && sim.dk_skill_cds[32] == 0.0f);
     sim.dk_hero.hp = 1;

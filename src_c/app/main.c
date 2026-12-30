@@ -306,7 +306,9 @@ static int play_cutscene(const config_t *cfg)
                                        .headless = cfg->headless, .vsync = true };
         if (div_platform_init(&plat, &pcfg) != DIV_OK) goto cleanup;
         bool quit = false;
-        while (!quit && played < limit) {
+        div_mpeg1_stream_t stream = {0};
+        div_status_t stream_status = div_mpeg1_stream_init(&stream, buf, read_len);
+        while (stream_status == DIV_OK && !quit && played < limit) {
             div_platform_event_t ev;
             while (div_platform_poll_event(&plat, &ev)) {
                 if (ev.kind == DIV_EVENT_QUIT ||
@@ -314,13 +316,14 @@ static int play_cutscene(const config_t *cfg)
             }
             if (quit) break;
             div_mpeg1_video_frame_t vf = {0};
-            if (div_mpeg1_video_decode_ps_frame_n(buf, read_len, played, &vf) != DIV_OK) break;
+            if (div_mpeg1_stream_next_frame(&stream, &vf) != DIV_OK) break;
             w = vf.width; h = vf.height;
             (void)div_platform_present_rgba(&plat, vf.rgba, vf.width, vf.height, (size_t)vf.width * 4u);
             div_mpeg1_video_frame_free(&vf);
             ++played;
             if (!cfg->headless) div_platform_sleep_ms(33u);
         }
+        div_mpeg1_stream_free(&stream);
         result = played > 0u ? 0 : 1;
     }
 
@@ -1711,7 +1714,7 @@ int main(int argc, char **argv)
         }
     }
     if (help) { usage(); return 0; }
-    if (version) { puts("divinity-port 4.1.0 (abi=1)"); return 0; }
+    if (version) { puts("divinity-port 5.0.0 (abi=1)"); return 0; }
     if (cfg.replay && cfg.soak_bd) {
         fputs("--replay cannot be combined with --soak-bd\n", stderr);
         return 1;

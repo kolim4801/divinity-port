@@ -24,6 +24,79 @@
 #include <xlocale.h>
 #endif
 
+static const uint8_t DIV_CMP_KEY32[32] = {
+    0xf3, 0xbf, 0xaa, 0xf3, 0xd2, 0xbe, 0x9d, 0xd2,
+    0xfc, 0xf9, 0xb7, 0xe1, 0xfa, 0xb7, 0xeb, 0xfa,
+    0xcf, 0xcd, 0xcc, 0xcb, 0x9c, 0x9c, 0xb9, 0xcc,
+    0xe7, 0xf6, 0xd7, 0xf0, 0xf9, 0xdd, 0xc6, 0xe8
+};
+
+div_status_t div_cmp_decode_name_default(const char *raw_name, size_t raw_len,
+                                         char *out_buf, size_t out_cap,
+                                         size_t *out_len)
+{
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (raw_name == NULL || out_buf == NULL) {
+        return DIV_ERR_INVALID;
+    }
+    if (out_cap <= raw_len) {
+        return DIV_ERR_BOUNDS;
+    }
+    for (size_t k = 0; k < raw_len; ++k) {
+        out_buf[k] = (char)((uint8_t)raw_name[k] ^ DIV_CMP_KEY32[k & 31u]);
+    }
+    out_buf[raw_len] = '\0';
+    if (out_len != NULL) {
+        *out_len = raw_len;
+    }
+    return DIV_OK;
+}
+
+static bool cmp_name_eq_norm(const char *a, size_t alen, const char *b)
+{
+    for (size_t i = 0; i < alen; ++i) {
+        unsigned char ac = (unsigned char)a[i];
+        unsigned char bc = (unsigned char)b[i];
+        if (bc == 0) {
+            return false;
+        }
+        if (ac == '\\') {
+            ac = '/';
+        }
+        if (bc == '\\') {
+            bc = '/';
+        }
+        if (tolower(ac) != tolower(bc)) {
+            return false;
+        }
+    }
+    return b[alen] == '\0';
+}
+
+int32_t div_cmp_find_by_name(const div_cmp_archive_t *archive,
+                             const char *target_name)
+{
+    if (archive == NULL || archive->entries == NULL ||
+        target_name == NULL || target_name[0] == '\0') {
+        return -1;
+    }
+    for (uint32_t i = 0; i < archive->count; ++i) {
+        const div_cmp_entry_t *e = &archive->entries[i];
+        char dec[DIV_MAX_NAME_LEN];
+        if (div_cmp_decode_name_default(e->raw_name, e->name_len, dec,
+                                        sizeof(dec), NULL) != DIV_OK) {
+            continue;
+        }
+        if (cmp_name_eq_norm(dec, e->name_len, target_name) ||
+            cmp_name_eq_norm(e->raw_name, e->name_len, target_name)) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
 typedef struct {
     const uint8_t *buf;
     size_t len;

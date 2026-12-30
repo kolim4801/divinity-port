@@ -328,7 +328,7 @@ static void test_closed_door(void)
     div_world_sim_t sim;
     div_world_sim_init(&sim, false, false, 500.0, 500.0);
     sim.entity_count = 1;
-    sim.entities[0] = (div_sim_entity_t){ .id = 1, .kind = DIV_ENT_DOOR, .x = 520.0, .y = 500.0 };
+    sim.entities[0] = (div_sim_entity_t){ .id = 1, .kind = DIV_ENT_DOOR, .x = 520.0, .y = 500.0, .alive = true };
     CHECK(div_world_sim_find_path(&sim, NULL, 500.0, 500.0, 520.0, 500.0) == 0);
     div_world_sim_tick(&sim, NULL, NULL, 0.1f, 1, 0, NULL, NULL);
     CHECK(sim.x == 500.0);

@@ -343,6 +343,16 @@ div_status_t div_bd_gr2_skin_mesh(const div_bd_mesh_t *src_mesh, const div_bd_gr
                                   div_bd_mesh_t *out_skinned_mesh);
 void div_bd_blit_mesh_shadow(uint8_t *fb_rgba, uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
                              uint8_t *shadow_mask, const div_bd_mesh_t *mesh, const div_bd_mesh_blit_t *params);
+/* Animation states: 0 idle, 1 walk, 2 attack, 3 death; weapon classes follow the simulation. */
+const char *div_bd_hero_anim_for(uint8_t anim_state, bool is_female, uint8_t weapon_class);
+/* RGB scales and ambient are linear; direction supplies the XY components of a light direction. */
+void div_bd_set_scene_light(float r, float g, float b, float dir_x, float dir_y, float ambient);
+div_status_t div_bd_render_real_actor_ex(const char *data_dir, uint8_t *fb_rgba,
+    uint32_t fb_w, uint32_t fb_h, size_t fb_stride, float foot_x, float foot_y,
+    float scale, float yaw_rad, const char *anim_rel_path, float anim_time,
+    bool is_dk, bool is_female, uint8_t armor_tier, uint8_t weapon_class,
+    uint32_t ring_rgb, bool hd2d);
+
 div_status_t div_bd_render_real_actor(const char *data_dir, uint8_t *fb_rgba,
                                       uint32_t fb_w, uint32_t fb_h, size_t fb_stride,
                                       float foot_x, float foot_y, float scale, float yaw_rad,

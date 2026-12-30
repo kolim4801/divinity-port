@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef DIV_WORLD_SIM_H
 #define DIV_WORLD_SIM_H
+#include <stdalign.h>
 #include "divinity/abi.h"
 #include "divinity/formats.h"
 #include "div_story_runtime.h"
@@ -18,6 +19,9 @@
 #define DIV_SIM_MAX_FX 32u
 #define DIV_SIM_MAX_MERCHANT_ITEMS 8u
 #define DIV_SIM_MAX_SKILLS 96u
+enum { DIV_SIM_MAX_KILLED_QUEUE = DIV_SIM_MAX_ENTITIES, DIV_SIM_MAX_ITEM_QUEUE = 16u };
+typedef struct { uint32_t npc_index; uint64_t world_instance_id; char name[40]; int32_t x, y; } div_sim_killed_ev_t;
+typedef struct { uint32_t kind; char name[32]; int32_t qty; } div_sim_item_ev_t;
 enum { DIV_ITEM_POTION_HP=1, DIV_ITEM_POTION_MP, DIV_ITEM_WEAPON, DIV_ITEM_ARMOR, DIV_ITEM_PYRAMID, DIV_ITEM_KEY, DIV_ITEM_FOOD, DIV_ITEM_MISC };
 enum { DIV_ENT_NPC=1, DIV_ENT_ENEMY, DIV_ENT_CHEST, DIV_ENT_BARREL, DIV_ENT_DOOR, DIV_ENT_LOOT, DIV_ENT_PORTAL=7, DIV_ENT_TRAP=8, DIV_ENT_LEVER=9, DIV_ENT_SWITCH=10 };
 enum { DIV_DOLL_WARRIOR=0, DIV_DOLL_MAGE=1, DIV_DOLL_RANGER=2, DIV_DOLL_ROGUE=3 };
@@ -34,6 +38,13 @@ typedef struct { uint32_t id, kind; uint64_t world_instance_id; char name[40]; d
 typedef struct { bool active; uint32_t kind; double x, y, vx, vy, tx, ty; int32_t damage; float ttl; uint32_t target_id; bool from_enemy; uint8_t status_apply; } div_sim_proj_t;
 typedef struct { bool active; double x, y; float ttl; uint32_t rgb; char text[32]; } div_sim_popup_t;
 typedef struct { bool active; uint8_t kind; double x, y; float age, max_age; uint32_t rgb; } div_sim_fx_t;
+enum { DIV_WPN_UNARMED=0, DIV_WPN_SWORD=1, DIV_WPN_AXE=2, DIV_WPN_SPEAR=3, DIV_WPN_BOW=4, DIV_WPN_CROSSBOW=5, DIV_WPN_STAFF=6, DIV_WPN_DAGGER=7, DIV_WPN_CLUB=8 };
+enum { DIV_DK_STANCE_AGGRESSIVE=0, DIV_DK_STANCE_DEFENSIVE=1, DIV_DK_STANCE_PASSIVE=2 };
+enum { DIV_SIM_MAX_MERCHANTS=16u, DIV_SIM_MAX_LOG=32u };
+typedef struct { int32_t speed, survival, offense, defense, max_stamina, reputation, sight, min_dmg, max_dmg, crit_chance; int32_t resists[7]; uint8_t weapon_class, running; float invisible_timer; uint32_t aura_mask; } div_sim_hero_ext_t;
+typedef struct { int32_t min_dmg, max_dmg, resist_bonus[7], stat_bonus[4], charm_bonuses[7]; uint8_t weapon_class, sockets_max, sockets_used, rarity; bool unidentified; char affix[24]; uint32_t sprite_icon_id; } div_sim_item_ext_t;
+typedef struct { float ent_anim_time; int32_t level, defense, min_dmg, max_dmg, resists[7]; uint8_t faction_id; bool fleeing, is_summon; float summon_ttl; bool has_move_target; double move_tx, move_ty; } div_sim_ent_ext_t;
+typedef struct { uint64_t merchant_key; int32_t gold, attitude; uint32_t item_count; div_sim_item_t items[DIV_SIM_MAX_MERCHANT_ITEMS]; } div_sim_merchant_t;
 typedef struct {
  uint32_t current_map_or_act; uint8_t character_class, character_gender; uint32_t portrait_id; uint8_t hero_dir8, hero_anim_state, dk_dir8, dk_anim_state; bool map_transition_pending; uint32_t pending_target_map; int32_t pending_target_tx, pending_target_ty;
  uint32_t map_defeated_mask[6], map_looted_mask[6], map_door_mask[6];
@@ -84,7 +95,51 @@ typedef struct {
  float dk_skill_cds[DIV_SIM_MAX_SKILLS];
  int32_t dk_skill_points;
  float dk_warcry_timer, dk_haste_timer;
+ bool retail_world_active;
+ /* Status timer order follows the status bits: poison, freeze, stun, burn. */
+ float hero_status_timers[4];
+ float dk_status_timers[4];
+ float ent_status_timers[DIV_SIM_MAX_ENTITIES][4];
+ div_sim_killed_ev_t killed_queue[DIV_SIM_MAX_KILLED_QUEUE];
+ uint32_t killed_queue_len;
+ div_sim_item_ev_t item_queue[DIV_SIM_MAX_ITEM_QUEUE];
+ uint32_t item_queue_len;
+ bool dd1_game_over_enabled;
+ div_sim_hero_ext_t hero_ext, dk_ext;
+ div_sim_item_ext_t item_ext[DIV_SIM_TOTAL_ITEMS], dk_item_ext[DIV_SIM_MAX_ITEMS];
+ div_sim_ent_ext_t ent_ext[DIV_SIM_MAX_ENTITIES];
+ bool pyr_placed[2]; double pyr_x[2], pyr_y[2]; uint32_t pyr_map[2];
+ uint8_t dk_stance;
+ int32_t doll_atk, doll_def, doll_level; char doll_equip[4][32];
+ div_sim_merchant_t merchants[DIV_SIM_MAX_MERCHANTS]; uint32_t merchant_count, active_merchant_slot;
+ char combat_log[DIV_SIM_MAX_LOG][96]; uint32_t combat_log_count, combat_log_head;
+ uint32_t extra_sight_radius;
+ bool bd_bf_unlocked, shift_run;
+ char retail_skill_names[DIV_SIM_MAX_SKILLS][48];
+ const div_treasure_table_t *loot_treasure;
+ const div_itemgen_table_t *loot_itemgen;
+ double hero_stamina_accum, dk_stamina_accum;
+ float dk_attack_cd;
+ div_sim_item_t doll_items[2]; div_sim_item_ext_t doll_item_ext[2];
+ div_sim_item_ext_t merchant_item_ext[DIV_SIM_MAX_MERCHANT_ITEMS];
+ div_sim_item_ext_t merchants_item_ext[DIV_SIM_MAX_MERCHANTS][DIV_SIM_MAX_MERCHANT_ITEMS];
 } div_world_sim_t;
+bool div_world_sim_generate_loot(div_world_sim_t *, const div_treasure_table_t *, const div_itemgen_table_t *, int32_t, char *, size_t, uint32_t *, int32_t *, int32_t *, uint8_t *);
+void div_world_sim_set_loot_tables(div_world_sim_t *, const div_treasure_table_t *, const div_itemgen_table_t *);
+void div_world_sim_log(div_world_sim_t *, const char *);
+void div_world_sim_set_skill_names(div_world_sim_t *, const char *const *, uint32_t);
+void div_world_sim_set_dk_stance(div_world_sim_t *, uint8_t);
+bool div_world_sim_drop_pyramid_at(div_world_sim_t *, uint32_t, double, double, char *, size_t);
+bool div_world_sim_pickup_pyramid(div_world_sim_t *, uint32_t, char *, size_t);
+bool div_world_sim_identify_item(div_world_sim_t *, uint32_t, char *, size_t);
+bool div_world_sim_equip_doll(div_world_sim_t *, uint32_t, char *, size_t);
+bool div_world_sim_select_merchant(div_world_sim_t *, uint64_t, const char *);
+bool div_world_sim_cast_at(div_world_sim_t *, div_story_runtime_t *, uint32_t, double, double, char *, size_t);
+bool div_world_sim_cast_at_scene(div_world_sim_t *, div_world_scene_t *, div_story_runtime_t *, uint32_t, double, double, char *, size_t);
+void div_world_sim_set_retail_mode(div_world_sim_t *s, bool retail_active);
+void div_world_sim_add_xp(div_world_sim_t *s, int32_t amount);
+bool div_world_sim_pop_killed_event(div_world_sim_t *s, div_sim_killed_ev_t *out);
+bool div_world_sim_pop_item_event(div_world_sim_t *s, div_sim_item_ev_t *out);
 uint32_t div_world_sim_total_items(const div_world_sim_t *s);
 div_sim_item_t *div_world_sim_item_at(div_world_sim_t *s, uint32_t idx);
 const div_sim_item_t *div_world_sim_item_at_const(const div_world_sim_t *s, uint32_t idx);
@@ -114,6 +169,7 @@ int32_t div_world_sim_carry_weight(const div_world_sim_t *);
 int32_t div_world_sim_max_carry_weight(const div_world_sim_t *);
 bool div_world_sim_learn_skill(div_world_sim_t *, uint32_t skill_id, char *, size_t);
 bool div_world_sim_use_skill(div_world_sim_t *, uint32_t skill_id, div_story_runtime_t *, char *, size_t);
+bool div_world_sim_use_skill_scene(div_world_sim_t *, div_world_scene_t *, uint32_t skill_id, div_story_runtime_t *, char *, size_t);
 bool div_world_sim_set_doll_class(div_world_sim_t *, uint8_t doll_class, char *, size_t);
 bool div_world_sim_enter_battlefield(div_world_sim_t *, char *, size_t);
 bool div_world_sim_exit_battlefield(div_world_sim_t *, char *, size_t);
@@ -137,6 +193,7 @@ bool div_world_sim_interact_entity(div_world_sim_t *, div_story_runtime_t *, uin
 bool div_world_sim_allocate_stat(div_world_sim_t *, uint32_t);
 /* Switch active leader, clearing the previous leader's path, melee target and queued commands; return true if changed. */
 bool div_world_sim_set_party_active(div_world_sim_t *s, uint32_t next);
+void drop_queued_item_slot(div_world_sim_t *, bool, uint32_t);
 void div_world_sim_queue_cmd(div_world_sim_t *, uint32_t, uint32_t, double, double);
 void div_world_sim_apply_enemy_damage(div_world_sim_t *, div_story_runtime_t *, div_sim_entity_t *, int32_t);
 void div_world_sim_tick(div_world_sim_t *, div_world_scene_t *, div_story_runtime_t *, float, double, double, bool *, bool *);

@@ -1193,16 +1193,14 @@ div_status_t div_retail_gfx_load(div_retail_gfx_t *out, const char *data_dir, bo
     char path[4096];
     const char *img_dir = is_bd ? "Static/ImageLists" : "static/imagelists";
     char rel[256];
-    snprintf(rel, sizeof rel, "%s/Collide.8", img_dir);
-    b = load_file_cap(data_dir, rel, 4u * 1024u * 1024u, &len);
-    if (b) {
-        if (div_collide_parse(b, len, &out->collide) == DIV_OK) out->has_collide = true;
-        free(b);
-    }
-    snprintf(rel, sizeof rel, "%s/Collide.0", img_dir);
-    b = load_file_cap(data_dir, rel, 4u * 1024u * 1024u, &len);
-    if (b) {
-        if (div_collide_parse(b, len, &out->collide_world) == DIV_OK) out->has_collide_world = true;
+    for (uint32_t i = 0; i < 13u; ++i) {
+        snprintf(rel, sizeof rel, "%s/Collide.%u", img_dir, (unsigned)i);
+        b = load_file_cap(data_dir, rel, 4u * 1024u * 1024u, &len);
+        if (!b) continue;
+        if (div_collide_parse(b, len, &out->collide_extra[i]) == DIV_OK)
+            out->collide_loaded_mask |= 1u << i;
+        if (i == 8u && div_collide_parse(b, len, &out->collide) == DIV_OK) out->has_collide = true;
+        if (i == 0u && div_collide_parse(b, len, &out->collide_world) == DIV_OK) out->has_collide_world = true;
         free(b);
     }
     if (!is_bd) {
@@ -1286,6 +1284,7 @@ void div_retail_gfx_free(div_retail_gfx_t *gfx)
     div_ml_font_free(&gfx->font);
     div_collide_free(&gfx->collide);
     div_collide_free(&gfx->collide_world);
+    for (size_t i = 0; i < 13u; ++i) div_collide_free(&gfx->collide_extra[i]);
     div_roof_table_free(&gfx->roofs);
     div_roof_stream_close(&gfx->roof_stream);
     div_automap_img_free(&gfx->automap_img);

@@ -1879,6 +1879,20 @@ static div_osi_query_res_t rel_apply_adapter(const osi_rel_ctx_t *ctx, uint32_t 
 static bool builtin_known_in_argc(const char *name, uint32_t *out_in_argc)
 {
     if (osi_ci_eq(name, "Time")) { *out_in_argc = 0u; return true; }
+    if (osi_ci_eq(name, "GetGold") || osi_ci_eq(name, "CharacterGetGold")) {
+        *out_in_argc = 0u; return true;
+    }
+    if (osi_ci_eq(name, "CharacterHasItem") || osi_ci_eq(name, "CharacterInRegion")) {
+        *out_in_argc = 2u; return true;
+    }
+    if (osi_ci_eq(name, "ItemInInventory") || osi_ci_eq(name, "HasItem") ||
+        osi_ci_eq(name, "GetRegion") || osi_ci_eq(name, "CharacterIsDead") ||
+        osi_ci_eq(name, "IsDead") || osi_ci_eq(name, "CharacterIsEnemy") ||
+        osi_ci_eq(name, "ObjectIsOpen") || osi_ci_eq(name, "IsOpen") ||
+        osi_ci_eq(name, "GetQuestStatus") || osi_ci_eq(name, "GetDistance") ||
+        osi_ci_eq(name, "CharacterDistance")) {
+        *out_in_argc = 1u; return true;
+    }
     if (osi_ci_eq(name, "GlobalGetFlag") || osi_ci_eq(name, "CharacterGetLevel") ||
         osi_ci_eq(name, "CharacterLevel") || osi_ci_eq(name, "CharacterGetHitpointsPercentage") ||
         osi_ci_eq(name, "IsPlayer") || osi_ci_eq(name, "IsPartyMember")) {

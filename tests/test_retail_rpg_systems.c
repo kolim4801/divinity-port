@@ -12,17 +12,22 @@ static void test_skills_and_passives(void)
     div_world_sim_init(&sim, false, false, 120 * 64.0, 304 * 64.0);
     int32_t atk0 = sim.hero.atk, mp0 = sim.hero.max_mp;
     char msg[96] = {0};
+    CHECK(!div_world_sim_use_skill(&sim, 3u, NULL, msg, sizeof msg));
+    sim.skill_points = 6;
     CHECK(div_world_sim_learn_skill(&sim, 0u, msg, sizeof msg));
     CHECK(sim.hero.atk == atk0 + 1);
     CHECK(div_world_sim_learn_skill(&sim, 48u, msg, sizeof msg));
     CHECK(sim.hero.max_mp == mp0 + 10);
     CHECK(div_world_sim_learn_skill(&sim, 64u, msg, sizeof msg));
     CHECK(sim.hero.trade_skill >= 2u);
+    CHECK(div_world_sim_learn_skill(&sim, 3u, msg, sizeof msg));
+    CHECK(div_world_sim_learn_skill(&sim, 32u, msg, sizeof msg));
+    CHECK(div_world_sim_learn_skill(&sim, 65u, msg, sizeof msg));
     CHECK(!div_world_sim_learn_skill(&sim, 1u, msg, sizeof msg)); /* 0 skill pts left */
 
     /* Active skills across Warrior (3=War Cry), Mage (32=burn), Survivor (65=haste) */
     CHECK(div_world_sim_use_skill(&sim, 3u, NULL, msg, sizeof msg));
-    CHECK(sim.warcry_timer > 0.0f && sim.hero.atk == atk0 + 6);
+    CHECK(sim.warcry_timer > 0.0f && sim.hero.atk == atk0 + 7);
     CHECK(div_world_sim_use_skill(&sim, 32u, NULL, msg, sizeof msg));
     CHECK(sim.skill_cds[32u] > 0.0f);
     CHECK(!div_world_sim_use_skill(&sim, 32u, NULL, msg, sizeof msg)); /* cooldown blocks recast */

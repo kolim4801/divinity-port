@@ -189,6 +189,21 @@ typedef struct {
     div_openal_status_t status;
 } div_openal_bridge_t;
 
+typedef enum {
+    DIV_SFX_FOOTSTEP = 0, DIV_SFX_UI_CLICK, DIV_SFX_MELEE_SWING,
+    DIV_SFX_MELEE_HIT, DIV_SFX_SPELL_CAST, DIV_SFX_FIREBALL, DIV_SFX_HEAL,
+    DIV_SFX_LEVEL_UP, DIV_SFX_DOOR, DIV_SFX_CHEST, DIV_SFX_PICKUP,
+    DIV_SFX_GOLD, DIV_SFX_POTION, DIV_SFX_BOW, DIV_SFX_ENEMY_DIE,
+    DIV_SFX_HERO_HURT, DIV_SFX_COUNT
+} div_sfx_event_t;
+#define DIV_LIVE_AUDIO_SFX_CACHE 24u
+typedef struct {
+    int32_t event_id;
+    float *pcm;
+    uint32_t frames;
+    uint64_t last_used;
+    uint32_t voice_id;
+} div_sfx_cache_entry_t;
 #define DIV_LIVE_AUDIO_MAX_SFX 8u
 #define DIV_LIVE_AUDIO_PATH_CAP 4096u
 typedef struct {
@@ -248,17 +263,31 @@ typedef struct {
     double rms_accum;
     uint64_t rms_samples;
     double peak_rms;
+    div_sfx_cache_entry_t sfx_cache[DIV_LIVE_AUDIO_SFX_CACHE];
+    uint64_t sfx_cache_clock;
+    int32_t sfx_event_indices[DIV_SFX_COUNT];
+    char sfx_event_paths[DIV_SFX_COUNT][256];
+    uint32_t dd1_music_entries[64];
+    uint32_t dd1_music_count;
+    uint32_t loaded_music_track_index;
+    uint32_t active_bd_voice_act;
+    char last_voice_cue_name[64];
+
 } div_live_audio_t;
 
 div_status_t div_live_audio_decode_wav(const uint8_t *data, size_t len, float **out_mono_48k, uint32_t *out_frames);
 div_status_t div_live_audio_decode_ogg(const uint8_t *data, size_t len, float **out_mono_48k, uint32_t *out_frames);
 div_status_t div_live_audio_init(div_live_audio_t *audio, const char *data_dir, bool is_bd, bool headless);
+void div_live_audio_play_event(div_live_audio_t *audio, div_sfx_event_t ev, float gain);
+void div_live_audio_update_zone_ex(div_live_audio_t *audio, const char *zone_name, bool is_indoor, int32_t tile_x, int32_t tile_y, bool in_combat);
+div_status_t div_live_audio_load_bd_act_voice(div_live_audio_t *audio, uint32_t act);
 void div_live_audio_play_sfx(div_live_audio_t *audio, uint32_t sfx_slot, float gain);
 void div_live_audio_set_volumes(div_live_audio_t *audio, uint8_t music_vol_pct, uint8_t sfx_vol_pct);
 void div_live_audio_update_spatial(div_live_audio_t *audio, int32_t tile_x, int32_t tile_y, bool in_combat);
 void div_live_audio_update_zone(div_live_audio_t *audio, const char *zone_name, int32_t tile_x, int32_t tile_y, bool in_combat);
 div_status_t div_live_audio_play_sound_cue(div_live_audio_t *audio, uint32_t cue_id, float gain);
 div_status_t div_live_audio_play_voice_cue(div_live_audio_t *audio, uint32_t voice_cue_id);
+div_status_t div_live_audio_play_voice_name(div_live_audio_t *audio, const char *cue_name);
 div_status_t div_live_audio_select_track(div_live_audio_t *audio, uint32_t track_idx);
 uint32_t div_live_audio_bd_voice_count(const div_live_audio_t *audio);
 void div_live_audio_push_pcm_s16(div_live_audio_t *audio, const int16_t *pcm, size_t frames, uint32_t sample_rate, uint32_t channels);

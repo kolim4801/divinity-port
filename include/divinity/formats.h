@@ -70,6 +70,11 @@ typedef div_status_t (*div_cmp_name_decode_fn)(const char *raw_name, size_t name
 div_status_t div_cmp_read_name(const div_cmp_entry_t *entry,
                                div_cmp_name_decode_fn decode, void *context,
                                char *out_buf, size_t out_cap, size_t *out_size);
+div_status_t div_cmp_decode_name_default(const char *raw_name, size_t raw_len,
+                                         char *out_buf, size_t out_cap,
+                                         size_t *out_len);
+int32_t div_cmp_find_by_name(const div_cmp_archive_t *archive,
+                             const char *target_name);
 
 typedef struct {
     char cue[DIV_MAX_NAME_LEN];
@@ -261,7 +266,10 @@ typedef struct {
     uint32_t bank, sprite_id;
     bool draw_ring;
     uint32_t ring_rgb;
+    const div_sprite_rgba_t *custom_sprite;
 } div_world_actor_overlay_t;
+typedef void (*div_world_bd_actor_draw_fn)(void *user, int64_t actor_idx, uint8_t *fb_rgba, uint32_t fb_w, uint32_t fb_h, size_t fb_stride, int64_t cam_x, int64_t cam_y);
+uint32_t div_dd1_sprite_for_agent(const char *name, bool is_hostile, bool is_merchant);
 
 /* Open initializes scene, including on failure. Close before reopening.
  * save_dir may be NULL. Calls on the same scene must be serialized. */
@@ -304,6 +312,17 @@ div_status_t div_world_scene_render_px(div_world_scene_t *scene, uint8_t *fb_rgb
                                        int64_t cam_x, int64_t cam_y,
                                        bool hd2d, bool draw_hud, bool is_bd,
                                        const div_world_actor_overlay_t *actors, size_t actor_count);
+div_status_t div_world_scene_render_px_ex(div_world_scene_t *scene, uint8_t *fb, uint32_t w, uint32_t h, size_t stride, int64_t cam_x, int64_t cam_y, bool hd2d, bool draw_hud, bool is_bd, const div_world_actor_overlay_t *actors, size_t actor_count, div_world_bd_actor_draw_fn bd_draw_cb, void *bd_draw_user);
+
+#define DIV_DD1_HERO_KEY_MAX 1024u
+typedef struct { char tag[32]; uint32_t start, end; } div_dd1_hero_key_t;
+typedef struct { div_dd1_hero_key_t keys[DIV_DD1_HERO_KEY_MAX]; size_t count; } div_dd1_hero_bank_t;
+div_status_t div_dd1_hero_key_parse(div_dd1_hero_bank_t *bank, const char *text, size_t len);
+/* Loads one raw 40-byte index entry and the corresponding bounded blob span.
+ * The caller owns *data and must free it. */
+div_status_t div_dd1_hero_sprite_load(const char *prefix, char part, uint32_t index, uint8_t record[40], uint8_t **data, size_t *data_size);
+div_status_t div_dd1_hero_decode_frame_rgba(const uint8_t *frame, size_t len, div_sprite_rgba_t *out_sprite);
+const div_sprite_rgba_t *div_world_scene_dd1_hero_sprite(div_world_scene_t *scene, uint8_t hero_class, bool is_female, uint8_t anim_state, uint8_t dir8, float anim_time);
 bool div_world_scene_is_walkable(div_world_scene_t *scene, int64_t world_x,
                                  int64_t world_y, bool is_bd);
 bool div_world_scene_is_indoor_tile(div_world_scene_t *scene, int64_t wx, int64_t wy);
@@ -776,6 +795,23 @@ typedef struct { uint32_t count; div_bd_skill_entry_t *entries; } div_bd_skill_t
 typedef struct { char name[64]; int32_t default_rel; uint32_t entity_count; } div_alignment_entry_t;
 typedef struct { uint32_t count; div_alignment_entry_t *entries; } div_alignment_table_t;
 
+typedef struct { char name[48]; uint32_t kind; } div_treasure_item_t;
+typedef struct { uint32_t count; div_treasure_item_t *items; } div_treasure_table_t;
+typedef struct { char name[48]; char value_type[32]; char group[24]; } div_modifier_def_t;
+typedef struct { uint32_t count; div_modifier_def_t *defs; } div_modifier_table_t;
+typedef struct {
+    char id[24], style[40], monster_region[32];
+    int32_t x0, y0, x1, y1;
+} div_bf_dungeon_t;
+typedef struct {
+    char map_file[64], layout_file[96], story_file[96];
+    int32_t start_x, start_y;
+    uint32_t dungeon_count;
+    div_bf_dungeon_t *dungeons;
+} div_bf_config_t;
+typedef struct { char group[24], cls[32]; int32_t prob; } div_monstergen_entry_t;
+typedef struct { uint32_t count; div_monstergen_entry_t *entries; } div_monstergen_table_t;
+
 typedef struct {
     bool is_bd;
     div_telpstate_table_t telpstates;
@@ -792,7 +828,22 @@ typedef struct {
     div_bd_skill_table_t bd_skills;
     div_skill_prop_table_t skillprops;
     div_alignment_table_t alignments;
+    div_treasure_table_t treasure;
+    div_modifier_table_t modifiers;
+    div_bf_config_t bf_config;
+    div_monstergen_table_t monstergen;
 } div_retail_data_t;
+
+div_status_t div_treasure_cmp_parse(const uint8_t *buf, size_t len, div_treasure_table_t *out);
+void div_treasure_free(div_treasure_table_t *t);
+div_status_t div_modifiers_parse(const char *text, size_t len, div_modifier_table_t *out);
+void div_modifiers_free(div_modifier_table_t *t);
+div_status_t div_bf_config_parse(const char *text, size_t len, div_bf_config_t *out);
+/* Replaces only the dungeon list on success. Initialize out to zero or parse the config first. */
+div_status_t div_bf_dgen_parse(const char *text, size_t len, div_bf_config_t *out);
+void div_bf_config_free(div_bf_config_t *t);
+div_status_t div_monstergen_parse(const char *text, size_t len, div_monstergen_table_t *out);
+void div_monstergen_free(div_monstergen_table_t *t);
 
 div_status_t div_magic_cmp_parse(const uint8_t *buf, size_t len, div_magic_table_t *out);
 div_status_t div_magic_dat_parse(const char *text, size_t len, div_magic_table_t *out);
@@ -952,6 +1003,8 @@ typedef struct {
     div_ml_font_t font;
     div_collide_table_t collide;
     div_collide_table_t collide_world;
+    div_collide_table_t collide_extra[13];
+    uint32_t collide_loaded_mask;
     div_roof_table_t roofs;
     div_roof_stream_t roof_stream;
     div_automap_index_t automap;

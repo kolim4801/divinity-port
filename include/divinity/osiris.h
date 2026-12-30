@@ -279,7 +279,9 @@ typedef enum {
     DIV_OSI_EV_OBJECT_USED = 7,
     DIV_OSI_EV_TELEPORT = 8,
     DIV_OSI_EV_NEW_HOUR = 9,
-    DIV_OSI_EV_STORY_STARTS = 10
+    DIV_OSI_EV_STORY_STARTS = 10,
+    DIV_OSI_EV_REGION_LEFT = 11,
+    DIV_OSI_EV_TIMER_FINISHED = 12
 } div_osiris_engine_event_t;
 
 typedef struct {

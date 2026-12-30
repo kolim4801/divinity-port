@@ -17,6 +17,7 @@ typedef struct { const uint8_t *data; uint32_t size; } section_t;
 typedef struct { uint64_t key; ref_t target; } fix_t;
 typedef struct {
     uint8_t *bytes; char *texture_names; section_t sections[DIV_BD_GR2_MAX_SECTIONS];
+    uint8_t *decompressed[DIV_BD_GR2_MAX_SECTIONS];
     uint32_t count; fix_t *fix; size_t nfix; jmp_buf *error;
     div_status_t status; div_bd_mesh_t mesh; div_bd_texture_t texture;
     div_bd_gr2_skeleton_t skeleton; div_bd_gr2_anim_t anim;
@@ -34,7 +35,7 @@ static const uint8_t *span(reader_t *r, ref_t p, uint64_t n)
 {
     if (p.sec >= r->count || p.off > r->sections[p.sec].size || n > r->sections[p.sec].size - p.off)
         fail(r, DIV_ERR_BOUNDS);
-    return r->sections[p.sec].data + p.off;
+    return r->sections[p.sec].data ? r->sections[p.sec].data + p.off : NULL;
 }
 static int cmp_fix(const void *a, const void *b)
 {
@@ -85,8 +86,30 @@ static object_t load(reader_t *r, const char *path)
     uint64_t count=0;
     for (uint32_t i=0;i<r->count;i++) {
         p=table+(size_t)i*44;
-        if (le32(p) || le32(p+8)!=le32(p+12)) fail(r,DIV_ERR_INVALID);
-        r->sections[i]=(section_t){file_span(r,le32(p+4),le32(p+8),header,total),le32(p+8)};
+        uint32_t comp=le32(p);
+        if (comp==DIV_BD_GR2_FMT_NONE) {
+            if (le32(p+8)!=le32(p+12)) fail(r,DIV_ERR_INVALID);
+            r->sections[i]=(section_t){file_span(r,le32(p+4),le32(p+8),header,total),le32(p+8)};
+        } else if (comp==DIV_BD_GR2_FMT_OODLE0) {
+            uint32_t data_off=le32(p+4), data_sz=le32(p+8), exp_sz=le32(p+12);
+            uint32_t first_16=le32(p+20), first_8=le32(p+24);
+            const uint8_t *raw=file_span(r,data_off,data_sz,header,total);
+            if (exp_sz>(64u<<20)) fail(r,DIV_ERR_BOUNDS);
+            if (!exp_sz) {
+                if (data_sz) fail(r,DIV_ERR_INVALID);
+                r->sections[i]=(section_t){NULL,0};
+            } else {
+                uint8_t *dec=malloc(exp_sz);
+                if (!dec) fail(r,DIV_ERR_INTERNAL);
+                r->decompressed[i]=dec;
+                div_bd_gr2_section_t sec={.compression=comp,.data_offset=data_off,
+                    .data_size=data_sz,.expanded_size=exp_sz,.first_16bit=first_16,
+                    .first_8bit=first_8,.raw_data=raw,.raw_len=data_sz,.compressed=true};
+                div_status_t ds=div_bd_gr2_decode_oodle0_bounded(&sec,dec,exp_sz);
+                if (ds!=DIV_OK) fail(r,ds);
+                r->sections[i]=(section_t){dec,exp_sz};
+            }
+        } else fail(r,DIV_ERR_UNSUPPORTED);
         (void)file_span(r,le32(p+28),(uint64_t)le32(p+32)*12,header,total);
         (void)file_span(r,le32(p+36),(uint64_t)le32(p+40)*16,header,total);
         count += le32(p+32);
@@ -99,7 +122,8 @@ static object_t load(reader_t *r, const char *path)
         p=table+(size_t)i*44; uint32_t n=le32(p+32); const uint8_t *q=r->bytes+le32(p+28);
         for (uint32_t j=0;j<n;j++,q+=12) {
             ref_t from={i,le32(q)}, to={le32(q+4),le32(q+8)};
-            (void)span(r,from,4); (void)span(r,to,0);
+            (void)span(r,from,4);
+            if (to.sec >= r->count || to.off > r->sections[to.sec].size) fail(r,DIV_ERR_BOUNDS);
             r->fix[k++]=(fix_t){(uint64_t)i<<32 | from.off,to};
         }
     }
@@ -232,7 +256,7 @@ static const char *string_field(reader_t *r, object_t o, const char *key)
     field_t f=field(r,o,key);
     return f.kind==STRING ? str(r,pointer(r,f.data)) : NULL;
 }
-static void cleanup(reader_t *r) { free(r->texture_names); free(r->fix); free(r->bytes); }
+static void cleanup(reader_t *r) { for (size_t i=0;i<DIV_BD_GR2_MAX_SECTIONS;i++) free(r->decompressed[i]); free(r->texture_names); free(r->fix); free(r->bytes); }
 void div_bd_texture_free(div_bd_texture_t *tex) { if (tex) { free(tex->rgba); memset(tex,0,sizeof *tex); } }
 void div_bd_mesh_material_free(div_bd_mesh_material_t *mat)
 {

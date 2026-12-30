@@ -990,6 +990,8 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         draw_btn(fb, layout, body_font, l + 210, t + INV_ACTION_Y, 88, 26, "ENCHANT", true);
         for (int32_t r = 0; r < 4; ++r)
             draw_btn(fb, layout, body_font, l + 16 + r * 72, t + INV_RECIPE_Y, 66, 24, k_recipe_names[r], true);
+        draw_btn(fb, layout, body_font, l + 16, t + 374, 90, 24, "IDENT", true);
+        draw_btn(fb, layout, body_font, l + 112, t + 374, 90, 24, "SPLIT", true);
 
         uint32_t count = inventory_count(view), pages;
         uint32_t page = inventory_page(ui, count, &pages);
@@ -1010,8 +1012,12 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
                 if (sp) div_ui_blit_sprite_fit(sp, fb, l + 326, iy + 1, 15, 15);
             }
             if (it->qty <= 0) snprintf(line, sizeof line, "(empty)");
-            else snprintf(line, sizeof line, "%s x%d%s", it->name, it->qty, it->equipped ? " [E]" : "");
-            (void)div_ui_draw_text(fb, layout, l + 344, iy + 4, line, 0xf4e8d0ffu, 1);
+            else snprintf(line, sizeof line, "%s x%d%s%s", it->name, it->qty,
+                          it->equipped ? " [E]" : "", view->item_unidentified[i] ? " [?]" : "");
+            uint32_t color = view->item_rarity[i] == 1u ? 0x6098ffffu :
+                             view->item_rarity[i] == 2u ? 0xffd060ffu :
+                             view->item_rarity[i] == 3u ? 0x70d878ffu : 0xf4e8d0ffu;
+            (void)div_ui_draw_text(fb, layout, l + 344, iy + 4, line, color, 1);
         }
         if (count > 0u) {
             uint32_t tip_idx = ui->selected_idx < count ? ui->selected_idx : 0u;
@@ -1029,6 +1035,10 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         }
         if (view->status_line[0])
             (void)div_ui_draw_text(fb, layout, l + 16, t + h - 24, view->status_line, 0xfff0a0ffu, 1);
+        if (view->hover_tooltip[0]) {
+            draw_box(fb, l + 16, t + h - 62, w - 32, 18, 0x241a10u, 0xc8a056u, 245);
+            (void)div_ui_draw_text(fb, layout, l + 20, t + h - 58, view->hover_tooltip, 0xf4e8d0ffu, 1);
+        }
     } else if (ui->screen == DIV_UI_SCREEN_SKILLS) {
         for (int c = 0; c < (ui->is_bd ? 4 : 3); ++c) {
             draw_btn(fb, layout, body_font, l + 16 + c * 116, t + 40, 108, 24, k_cat_names[c], ui->skill_category == c);
@@ -1048,6 +1058,14 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
             for (int32_t c = 0; c < 4; ++c)
                 draw_btn(fb, layout, body_font, l + 34 + c * 104, t + 142, 98, 22, k_doll_buttons[c], view && view->doll_class == c);
             draw_btn(fb, layout, body_font, l + 34, t + 176, 180, 28, view && view->doll_active ? "DISMISS DOLL" : "SUMMON DOLL", true);
+            draw_btn(fb, layout, body_font, l + 224, t + 176, 120, 28, "EQUIP DOLL", true);
+            draw_btn(fb, layout, body_font, l + 354, t + 176, 112, 28,
+                     view && view->dk_stance == 1u ? "DK: DEF" :
+                     view && view->dk_stance == 2u ? "DK: PASS" : "DK: AGGR", true);
+            if (view) {
+                snprintf(line, sizeof line, "DOLL ATK %d  DEF %d", view->doll_atk, view->doll_def);
+                (void)div_ui_draw_text(fb, layout, l + 34, t + 212, line, 0xf2e2c2ffu, 1);
+            }
             draw_box(fb, l + 20, t + 240, w - 40, 128, 0x241a10u, 0xc8a056u, 245);
             (void)div_ui_draw_text(fb, layout, l + 34, t + 256, "BATTLEFIELDS (ENDLESS RIFT FLOORS)", 0xffd888ffu, 1);
             if (view && view->in_battlefield) {
@@ -1124,10 +1142,13 @@ div_status_t div_retail_ui_draw(const div_retail_ui_t *ui, const div_retail_ui_v
         }
         snprintf(line, sizeof line, "REPAIR ALL (%dg)", view->repair_all_cost);
         draw_btn(fb, layout, body_font, l + 16, t + h - 46, 190, 28, line, view->repair_all_cost > 0 && view->gold >= view->repair_all_cost);
+        draw_btn(fb, layout, body_font, l + 220, t + h - 46, 110, 28, "GIFT 25g", view->gold >= 25);
+        snprintf(line, sizeof line, "MERCHANT GOLD: %d  ATTITUDE: %d", view->merchant_gold, view->merchant_attitude);
+        (void)div_ui_draw_text(fb, layout, l + 32 + half, t + h - 64, line, 0xc8b488ffu, 1);
         snprintf(line, sizeof line, "BARTER: SELL %d%% / BUY %d%%", view->barter_sell_pct, view->barter_buy_pct);
         (void)div_ui_draw_text(fb, layout, l + w - 220, t + h - 36, line, 0xc8b488ffu, 1);
         if (view->status_line[0])
-            (void)div_ui_draw_text(fb, layout, l + 220, t + h - 36, view->status_line, 0xfff0a0ffu, 1);
+            (void)div_ui_draw_text(fb, layout, l + 16, t + h - 80, view->status_line, 0xfff0a0ffu, 1);
     }
     return DIV_OK;
 }
@@ -1196,6 +1217,8 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
         if (hit(px, py, l + 16, t + INV_ACTION_Y, 104, 26)) return DIV_UI_ACT_INV_REPAIR_ALL;
         if (hit(px, py, l + 126, t + INV_ACTION_Y, 78, 26)) return DIV_UI_ACT_SOCKET_CHARM;
         if (hit(px, py, l + 210, t + INV_ACTION_Y, 88, 26)) return DIV_UI_ACT_ENCHANT;
+        if (hit(px, py, l + 16, t + 374, 90, 24)) return DIV_UI_ACT_INV_IDENTIFY;
+        if (hit(px, py, l + 112, t + 374, 90, 24)) return DIV_UI_ACT_INV_SPLIT;
         for (int32_t r = 0; r < 4; ++r) {
             if (hit(px, py, l + 16 + r * 72, t + INV_RECIPE_Y, 66, 24)) {
                 if (out_index) *out_index = r;
@@ -1229,6 +1252,8 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
                 }
             }
             if (hit(px, py, l + 34, t + 176, 180, 28)) return DIV_UI_ACT_SKILL_SUMMON_DOLL;
+            if (hit(px, py, l + 224, t + 176, 120, 28)) return DIV_UI_ACT_DOLL_EQUIP;
+            if (hit(px, py, l + 354, t + 176, 112, 28)) return DIV_UI_ACT_DK_STANCE;
             if (hit(px, py, l + 34, t + 314, 180, 32)) {
                 if (out_index) *out_index = 0;
                 return DIV_UI_ACT_BATTLEFIELD_TOGGLE;
@@ -1268,6 +1293,7 @@ div_retail_ui_action_t div_retail_ui_hit_test(const div_retail_ui_t *ui, const d
             }
         }
         if (hit(px, py, l + 16, t + h - 46, 190, 28)) return DIV_UI_ACT_TRADE_REPAIR;
+        if (hit(px, py, l + 220, t + h - 46, 110, 28)) return DIV_UI_ACT_TRADE_GIFT;
     }
     return DIV_UI_ACT_NONE;
 }

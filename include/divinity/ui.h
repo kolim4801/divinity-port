@@ -274,7 +274,12 @@ typedef enum {
     DIV_UI_ACT_INV_PAGE = 34,
     DIV_UI_ACT_ALCHEMY_RECIPE = 35,
     DIV_UI_ACT_SOCKET_CHARM = 36,
-    DIV_UI_ACT_DOLL_CLASS = 37
+    DIV_UI_ACT_DOLL_CLASS = 37,
+    DIV_UI_ACT_INV_IDENTIFY = 38,
+    DIV_UI_ACT_INV_SPLIT = 39,
+    DIV_UI_ACT_DK_STANCE = 40,
+    DIV_UI_ACT_TRADE_GIFT = 41,
+    DIV_UI_ACT_DOLL_EQUIP = 42
 } div_retail_ui_action_t;
 
 typedef struct {
@@ -347,6 +352,12 @@ typedef struct {
     char status_line[96];
     const uint8_t *load_thumb_rgb;
     bool has_load_thumb;
+    uint8_t dk_stance;
+    int32_t doll_atk, doll_def;
+    int32_t merchant_gold, merchant_attitude;
+    bool item_unidentified[DIV_RETAIL_MAX_ITEMS];
+    uint8_t item_rarity[DIV_RETAIL_MAX_ITEMS];
+    char hover_tooltip[128];
 } div_retail_ui_view_t;
 
 typedef struct {

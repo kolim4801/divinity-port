@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <inttypes.h>
+#include <math.h>
+#include <errno.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -185,9 +188,11 @@ static void free_bd_dialog(div_story_bd_dialog_t *d)
 {
     if (!d) return;
     free(d->npc_lines);
+    free(d->npc_voice_names);
     free(d->hero_choices);
     free(d->hero_reply_stage);
     d->npc_lines = NULL;
+    d->npc_voice_names = NULL;
     d->hero_choices = NULL;
     d->hero_reply_stage = NULL;
     d->npc_line_count = d->npc_line_cap = 0;
@@ -228,6 +233,30 @@ static bool grow_nodes(dialog_node_t **arr, uint32_t *cap, uint32_t need)
     return true;
 }
 
+static bool parse_i32_token(const char **pp, int32_t *out)
+{
+    char *end;
+    errno = 0;
+    long value = strtol(*pp, &end, 10);
+    if (errno != 0 || end == *pp || value < INT32_MIN || value > INT32_MAX) return false;
+    *pp = end;
+    *out = (int32_t)value;
+    return true;
+}
+
+static bool parse_ref_tokens(const char **pp, int32_t *values, unsigned count, bool trailing_comma)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        if (!parse_i32_token(pp, &values[i])) return false;
+        while (isspace((unsigned char)**pp)) ++*pp;
+        if (i + 1u < count || trailing_comma) {
+            if (**pp != ',') return false;
+            ++*pp;
+        }
+    }
+    return true;
+}
+
 static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, const char *name, bool populate_preview)
 {
     char file[PATH_CAP];
@@ -238,6 +267,17 @@ static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, co
     if (!buf) return DIV_OK;
     div_status_t status = DIV_OK;
     div_story_bd_dialog_t dlg = {0};
+    uint32_t act_id = 1u;
+    for (const char *p = path; *p; ++p) {
+        if ((p == path || p[-1] == '/' || p[-1] == '\\') &&
+            tolower((unsigned char)p[0]) == 'a' && p[1] && p[2] && p[3] &&
+            tolower((unsigned char)p[1]) == 'c' && tolower((unsigned char)p[2]) == 't' &&
+            p[3] >= '1' && p[3] <= '5' && (p[4] == '/' || p[4] == '\\' || p[4] == '\0')) {
+            act_id = (uint32_t)(p[3] - '0');
+            break;
+        }
+    }
+    dlg.act_id = act_id; dlg.dlg_id = -1;
     copy_text(dlg.filename, sizeof dlg.filename, name);
     char *fdot = strrchr(dlg.filename, '.');
     if (fdot) *fdot = '\0';
@@ -254,6 +294,11 @@ static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, co
         if (strncmp(line, "name", 4) == 0 && isspace((unsigned char)line[4])) {
             char *start = strchr(line, '"');
             if (start) { char *end = strchr(++start, '"'); if (end) { *end = '\0'; copy_text(dlg.speaker, sizeof dlg.speaker, start); } }
+        } else if (current_idx < 0 && strncmp(line, "id", 2) == 0 && isspace((unsigned char)line[2])) {
+            int32_t values[4];
+            const char *id = line + 2;
+            while (isspace((unsigned char)*id) || *id == '<') ++id;
+            if (parse_ref_tokens(&id, values, 4u, false)) dlg.dlg_id = values[3];
         } else if (strncmp(line, "node", 4) == 0 && isspace((unsigned char)line[4])) {
             char node[32];
             kind = 0;
@@ -267,26 +312,37 @@ static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, co
                 if (strcmp(node, "TEXT_NPC") == 0) kind = 1;
                 else if (strcmp(node, "TEXT_HERO") == 0) kind = 2;
                 else if (strncmp(node, "BLOCK_", 6) == 0) kind = 3;
-                cur->kind = kind;
-                char *id = line + 4;
+                else if (strcmp(node, "MONO") == 0) kind = 4;
+                cur->kind = kind == 4 ? 1 : kind;
+                const char *id = line + 4;
                 while (isspace((unsigned char)*id)) ++id;
                 while (*id && !isspace((unsigned char)*id)) ++id;
                 while (isspace((unsigned char)*id) || *id == '<') ++id;
-                cur->has_id = sscanf(id, "%d ,%d ,%d ,%d", &cur->id.v[0], &cur->id.v[1], &cur->id.v[2], &cur->id.v[3]) == 4;
+                cur->has_id = parse_ref_tokens(&id, cur->id.v, 4u, false);
             }
         } else if (current_idx >= 0 && strncmp(line, "connected to", 12) == 0) {
             dialog_node_t *cur = &nodes[current_idx];
-            char *id = line + 12;
+            const char *id = line + 12;
             while (isspace((unsigned char)*id) || *id == '<') ++id;
-            if (!cur->has_target) cur->has_target = sscanf(id, "%d ,%d ,%d ,%d", &cur->target.v[0], &cur->target.v[1], &cur->target.v[2], &cur->target.v[3]) == 4;
+            if (!cur->has_target) cur->has_target = parse_ref_tokens(&id, cur->target.v, 4u, false);
         } else if (current_idx >= 0 && strncmp(line, "id", 2) == 0 && isspace((unsigned char)line[2])) {
             dialog_node_t *cur = &nodes[current_idx];
-            char *id = line + 2;
+            const char *id = line + 2;
             while (isspace((unsigned char)*id) || *id == '<') ++id;
-            cur->has_id = sscanf(id, "%d ,%d ,%d ,%d", &cur->id.v[0], &cur->id.v[1], &cur->id.v[2], &cur->id.v[3]) == 4;
+            cur->has_id = parse_ref_tokens(&id, cur->id.v, 4u, false);
+        } else if (kind == 4 && strncmp(line, "mono ", 5) == 0) {
+            int32_t spk;
+            const char *p = line + 5;
+            dialog_ref_t ref;
+            if (parse_i32_token(&p, &spk) && isspace((unsigned char)*p) && parse_ref_tokens(&p, ref.v, 4u, false)) {
+                if (!grow_u32_refs(&npc, &npc_cap, nc + 1u)) { status = DIV_ERR_INTERNAL; break; }
+                npc[nc++] = ref;
+                if (current_idx >= 0 && nodes[current_idx].index < 0) nodes[current_idx].index = (int)(nc - 1u);
+            }
         } else if (strncmp(line, "text", 4) == 0 && isspace((unsigned char)line[4])) {
             dialog_ref_t ref;
-            if (sscanf(line, "text %d ,%d ,%d ,%d", &ref.v[0], &ref.v[1], &ref.v[2], &ref.v[3]) == 4) {
+            const char *p = line + 4;
+            if (parse_ref_tokens(&p, ref.v, 4u, false)) {
                 if (kind == 1) {
                     if (!grow_u32_refs(&npc, &npc_cap, nc + 1u)) { status = DIV_ERR_INTERNAL; break; }
                     if (current_idx >= 0) nodes[current_idx].index = (int)nc;
@@ -304,8 +360,9 @@ static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, co
     if (status != DIV_OK) goto cleanup;
     if (nc > 0u) {
         dlg.npc_lines = calloc(nc, sizeof(*dlg.npc_lines));
+        dlg.npc_voice_names = calloc(nc, sizeof(*dlg.npc_voice_names));
         npc_map = malloc(nc);
-        if (!dlg.npc_lines || !npc_map) { status = DIV_ERR_INTERNAL; goto cleanup; }
+        if (!dlg.npc_lines || !dlg.npc_voice_names || !npc_map) { status = DIV_ERR_INTERNAL; goto cleanup; }
         dlg.npc_line_cap = nc;
         memset(npc_map, UINT8_MAX, nc);
     }
@@ -320,16 +377,22 @@ static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, co
         buf = read_file(file, &len);
         if (buf) {
             for (char *line = strtok((char *)buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
-                int col, a, b, c, d, offset = 0;
-                if (sscanf(line, " %d ,%d ,%d ,%d ,%d , %n", &col, &a, &b, &c, &d, &offset) != 5 || !offset) continue;
-                char *text = line + offset;
+                int32_t values[5];
+                const char *p = line;
+                if (!parse_ref_tokens(&p, values, 5u, true)) continue;
+                while (isspace((unsigned char)*p)) ++p;
+                int32_t a = values[1], b = values[2], c = values[3], d = values[4];
+                char *text = line + (p - line);
                 if (*text++ != '"') continue;
                 char *end = strrchr(text, '"');
                 if (!end || end == text) continue;
                 *end = '\0';
                 for (uint32_t i = 0; i < nc; ++i)
-                    if (npc[i].v[0] == a && npc[i].v[1] == b && npc[i].v[2] == c && npc[i].v[3] == d)
+                    if (npc[i].v[0] == a && npc[i].v[1] == b && npc[i].v[2] == c && npc[i].v[3] == d) {
                         copy_text(dlg.npc_lines[i], sizeof dlg.npc_lines[i], text);
+                        if (dlg.npc_voice_names && dlg.act_id >= 1u && dlg.act_id <= 4u && dlg.dlg_id >= 0)
+                            snprintf(dlg.npc_voice_names[i], sizeof dlg.npc_voice_names[i], "voice_%u_%d_%d_%d_%d_%d.ogg", dlg.act_id, dlg.dlg_id, a, b, c, d);
+                    }
                 for (uint32_t i = 0; i < hc; ++i)
                     if (hero[i].v[0] == a && hero[i].v[1] == b && hero[i].v[2] == c && hero[i].v[3] == d)
                         copy_text(dlg.hero_choices[i], sizeof dlg.hero_choices[i], text);
@@ -341,8 +404,10 @@ static div_status_t scan_bd_dialog(div_story_runtime_t *rt, const char *path, co
     for (uint32_t i = 0; i < nc; ++i) {
         if (dlg.npc_lines[i][0]) {
             npc_map[i] = (uint8_t)(dlg.npc_line_count < 255u ? dlg.npc_line_count : 254u);
-            if (i != dlg.npc_line_count)
+            if (i != dlg.npc_line_count) {
                 memcpy(dlg.npc_lines[dlg.npc_line_count], dlg.npc_lines[i], sizeof dlg.npc_lines[i]);
+                memcpy(dlg.npc_voice_names[dlg.npc_line_count], dlg.npc_voice_names[i], sizeof dlg.npc_voice_names[i]);
+            }
             ++dlg.npc_line_count;
         }
     }
@@ -550,7 +615,58 @@ done:
 }
 
 static bool ci_eq(const char *a, const char *b);
+static bool ci_prefix(const char *s, const char *p);
 static void seed_dd1_quests_from_story(div_story_runtime_t *rt);
+
+bool div_story_runtime_reload_bd_act_story(div_story_runtime_t *rt, const char *data_dir, uint32_t act)
+{
+    if (!rt || !data_dir || !*data_dir) return false;
+    memset(rt->timers, 0, sizeof rt->timers);
+    /* The first catalog entry records the preferred act without changing the ABI. */
+    for (uint32_t i = 0; i < rt->all_bd_dialog_count; ++i) {
+        if (rt->all_bd_dialogs[i].act_id == act) {
+            div_story_bd_dialog_t tmp = rt->all_bd_dialogs[0];
+            rt->all_bd_dialogs[0] = rt->all_bd_dialogs[i];
+            rt->all_bd_dialogs[i] = tmp;
+            break;
+        }
+    }
+    static const char *const paths[] = {
+        "Acts/Act%" PRIu32 "/Dynamic/story.000",
+        "savegames/BD_ACT%" PRIu32 "_START/story.000"
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        char rel[64];
+        (void)snprintf(rel, sizeof rel, paths[i], act);
+        size_t len;
+        uint8_t *buf = load(data_dir, rel, &len);
+        if (!buf) continue;
+        div_osiris_story_db_t db = {0};
+        div_status_t st = div_story000_parse_full(buf, len, &db);
+        free(buf);
+        if (st != DIV_OK) {
+            div_story000_db_free(&db);
+            continue;
+        }
+        if (rt->has_story_db) div_story000_db_free(&rt->story_db);
+        rt->story_db = db;
+        rt->has_story_db = true;
+        rt->is_bd_story_loaded = true;
+        rt->compiled_func_count = db.func_count;
+        rt->compiled_rete_count = db.rete_node_count;
+        rt->init_meta_count = db.func_count < 256u ? db.func_count : 256u;
+        memset(rt->init_meta_a, 0, sizeof(rt->init_meta_a));
+        memset(rt->init_meta_b, 0, sizeof(rt->init_meta_b));
+        return true;
+    }
+    if (rt->has_story_db) {
+        div_story000_db_free(&rt->story_db);
+        memset(&rt->story_db, 0, sizeof(rt->story_db));
+        rt->has_story_db = false;
+        rt->is_bd_story_loaded = false;
+    }
+    return false;
+}
 
 /* Caller must pass uninitialized/zeroed *rt; call div_story_runtime_free() before reusing. */
 div_status_t div_story_runtime_load(div_story_runtime_t *rt, const char *data_dir, bool is_bd)
@@ -634,26 +750,16 @@ div_status_t div_story_runtime_load(div_story_runtime_t *rt, const char *data_di
             }
         }
         else {
-            buf = load(data_dir, "savegames/BD_ACT1_START/story.000", &len);
+            buf = div_story_runtime_reload_bd_act_story(rt, data_dir, 1u) ? NULL :
+                  load(data_dir, "savegames/BD_ACT1_START/story.000", &len);
             if (buf) {
-                div_osiris_story_db_t db = {0};
-                if (div_story000_parse_full(buf, len, &db) == DIV_OK) {
-                    rt->story_db = db;
-                    rt->has_story_db = true;
-                    rt->compiled_func_count = db.func_count;
-                    rt->compiled_rete_count = db.rete_node_count;
-                    for (uint32_t i = 0; i < db.func_count && i < 256u; ++i) {
-                        rt->init_meta_a[i] = 0u; rt->init_meta_b[i] = 0u; rt->init_meta_count = i + 1u;
+                div_osiris_compiled_story_t cs = {0};
+                if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
+                    rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
+                    for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i) {
+                        rt->init_meta_a[i] = cs.funcs[i].arity; rt->init_meta_b[i] = cs.funcs[i].tail_count; rt->init_meta_count = i + 1u;
                     }
-                } else {
-                    div_osiris_compiled_story_t cs = {0};
-                    if (div_story000_parse_compiled(buf, len, &cs) == DIV_OK) {
-                        rt->compiled_func_count = cs.func_count; rt->compiled_rete_count = cs.rete_node_count;
-                        for (uint32_t i = 0; i < cs.stored_func_count && i < 256u; ++i) {
-                            rt->init_meta_a[i] = cs.funcs[i].arity; rt->init_meta_b[i] = cs.funcs[i].tail_count; rt->init_meta_count = i + 1u;
-                        }
-                        div_story000_compiled_free(&cs);
-                    }
+                    div_story000_compiled_free(&cs);
                 }
                 free(buf);
             }
@@ -806,6 +912,9 @@ bool div_story_runtime_build_dd1_tree(div_story_runtime_t *rt, uint32_t dialog_i
         rt->current_dd1_open = true; rt->current_dd1_dialog_id = dialog_id; rt->current_dd1_node_gidx = node->global_index;
     }
     out_dlg->dialog_id = dialog_id; out_dlg->voice_cue_id = node->text_or_voice_id;
+    out_dlg->voice_cue_name[0] = '\0';
+    if (node->text_or_voice_id > 0u)
+        snprintf(out_dlg->voice_cue_name, sizeof out_dlg->voice_cue_name, "voice\\mv_%u.ogg", node->text_or_voice_id);
     const char *name = div_dd1_dialog_ids_find_dialog(&rt->dd1_ids, dialog_id);
     copy_text(out_dlg->speaker, sizeof out_dlg->speaker, name ? name : "NPC");
     if (!dd1_read_text(&rt->dd1_txt, node->global_index, out_dlg->body, sizeof out_dlg->body) || !out_dlg->body[0])
@@ -906,8 +1015,18 @@ static void choice(div_story_dialog_t *d, uint32_t i, const char *text, uint32_t
     copy_text(d->choices[i].text, sizeof(d->choices[i].text), text);
     d->choices[i].osiris_fact_id = fact; d->choices[i].quest_id = quest; d->choices[i].effect = effect;
 }
+static bool mentions_death_knight(const char *text)
+{
+    for (; *text; ++text)
+        if (ci_prefix(text, "Deathknight") || ci_prefix(text, "Death Knight")) return true;
+    return false;
+}
+
 static void fill_bd_dialog(div_story_runtime_t *rt, const div_story_bd_dialog_t *dlg, uint32_t stage, const char *fallback_body, div_story_dialog_t *d)
 {
+    d->voice_cue_name[0] = '\0';
+    if (dlg->npc_line_count > 0u && dlg->npc_voice_names)
+        copy_text(d->voice_cue_name, sizeof d->voice_cue_name, dlg->npc_voice_names[stage % dlg->npc_line_count]);
     if (rt && dlg && dlg->filename[0])
         copy_text(rt->current_dialog_name, sizeof(rt->current_dialog_name), dlg->filename);
     copy_text(d->speaker, sizeof d->speaker, dlg->speaker);
@@ -932,7 +1051,12 @@ static void fill_bd_dialog(div_story_runtime_t *rt, const div_story_bd_dialog_t 
             d->choices[d->choice_count++].next_stage = dlg->hero_reply_stage[i];
         }
     }
-    choice(d, d->choice_count++, "Bind the Death Knight ally", 14, 0, DIV_DLG_EFF_UNLOCK_DK);
+    if (!rt->has_story_db || mentions_death_knight(dlg->filename) || mentions_death_knight(dlg->speaker))
+        choice(d, d->choice_count++, "Bind the Death Knight ally", 14, 0, DIV_DLG_EFF_UNLOCK_DK);
+    if (total == 0u && stage < dlg->npc_line_count && dlg->npc_line_count - stage > 1u) {
+        choice(d, d->choice_count, "Continue", 0, 0, DIV_DLG_EFF_NEXT);
+        d->choices[d->choice_count++].next_stage = stage + 1u;
+    }
     choice(d, d->choice_count++, "Farewell", 0, 0, DIV_DLG_EFF_CLOSE);
     copy_text(d->body, sizeof d->body, dlg->npc_line_count ? dlg->npc_lines[stage % dlg->npc_line_count] : fallback_body);
 }
@@ -997,10 +1121,13 @@ static bool find_dd1_defined_dialog_id(const div_story_runtime_t *rt, const char
 
 static const div_story_bd_dialog_t *find_bd_dialog_by_name(const div_story_runtime_t *rt, const char *name)
 {
-    for (unsigned int pass = 0u; pass < 2u; ++pass) {
+    uint32_t active_act = rt->all_bd_dialog_count ? rt->all_bd_dialogs[0].act_id : 0u;
+    for (unsigned int scope = 0u; scope < 2u; ++scope) {
+      for (unsigned int pass = 0u; pass < 2u; ++pass) {
         const div_story_bd_dialog_t *hit = NULL;
         for (uint32_t i = 0u; i < rt->all_bd_dialog_count; ++i) {
             const div_story_bd_dialog_t *d = &rt->all_bd_dialogs[i];
+            if ((d->act_id == active_act) != (scope == 0u)) continue;
             if ((d->npc_line_count || d->hero_choice_count) &&
                 ci_eq(pass == 0u ? d->filename : d->speaker, name)) {
                 if (pass == 0u) return d;
@@ -1008,7 +1135,8 @@ static const div_story_bd_dialog_t *find_bd_dialog_by_name(const div_story_runti
                 hit = d;
             }
         }
-        if (pass == 1u) return hit;
+        if (hit) return hit;
+      }
     }
     return NULL;
 }
@@ -1083,11 +1211,14 @@ void div_story_runtime_build_dialog_for_npc(div_story_runtime_t *rt, bool is_bd,
     if (rt) { rt->current_dd1_open = false; rt->dd1_choice_page = 0u; }
     const char *body;
     if (is_bd) {
-        copy_text(d->speaker, sizeof(d->speaker), rt && rt->npc_dlg_count ? rt->npc_dlg_names[0] : "Bound Spirit");
-        body = stage ? "We must escape this cell and discover the truth of the Soul-Forge." : "You are bound here, as I am. Escape the prison cell, and seek the Soul-Forge beyond.";
-        choice(d, 0, "Help me escape this cell", 14, 1, DIV_DLG_EFF_COMPLETE_QUEST);
-        choice(d, 1, "Bind the Death Knight ally", 14, 3, DIV_DLG_EFF_UNLOCK_DK);
-        choice(d, 2, "Restore my strength", 10, 0, DIV_DLG_EFF_HEAL);
+        body = "No dialogue available.";
+        if (!rt || !rt->has_story_db) {
+            copy_text(d->speaker, sizeof(d->speaker), rt && rt->npc_dlg_count ? rt->npc_dlg_names[0] : "Bound Spirit");
+            body = stage ? "We must escape this cell and discover the truth of the Soul-Forge." : "You are bound here, as I am. Escape the prison cell, and seek the Soul-Forge beyond.";
+            choice(d, 0, "Help me escape this cell", 14, 1, DIV_DLG_EFF_COMPLETE_QUEST);
+            choice(d, 1, "Bind the Death Knight ally", 14, 3, DIV_DLG_EFF_UNLOCK_DK);
+            choice(d, 2, "Restore my strength", 10, 0, DIV_DLG_EFF_HEAL);
+        }
         const div_story_bd_dialog_t *dlg = NULL;
         if (rt && npc_name && npc_name[0] && rt->all_bd_dialog_count > 0u) {
             const char *dyn = div_osiris_rt_get_default_dialog(&rt->osiris_rt, npc_name);
@@ -1102,7 +1233,7 @@ void div_story_runtime_build_dialog_for_npc(div_story_runtime_t *rt, bool is_bd,
                 if (!dlg) dlg = find_bd_dialog_by_name(rt, npc_name);
             }
         }
-        if (!dlg && rt && rt->bd_dialog_count) {
+        if (!dlg && rt && !rt->has_story_db && rt->bd_dialog_count) {
             uint32_t selected = npc_index % rt->bd_dialog_count;
             if (npc_index == 0u)
                 for (uint32_t i = 0; i < rt->bd_dialog_count; ++i)
@@ -1111,6 +1242,13 @@ void div_story_runtime_build_dialog_for_npc(div_story_runtime_t *rt, bool is_bd,
         }
         if (dlg && (dlg->npc_line_count || dlg->hero_choice_count)) {
             fill_bd_dialog(rt, dlg, stage, body, d);
+            return;
+        }
+        if (rt && rt->has_story_db) {
+            copy_text(d->speaker, sizeof d->speaker, npc_name && npc_name[0] ? npc_name : "NPC");
+            copy_text(d->body, sizeof d->body, "No dialogue available.");
+            choice(d, 0, "Farewell", 0, 0, DIV_DLG_EFF_CLOSE);
+            d->choice_count = 1;
             return;
         }
     } else if (npc_index == 1u) {
@@ -1889,6 +2027,50 @@ static bool dispatch_rete_action_impl(div_story_runtime_t *rt, const div_osi_rt_
                 if (!story_dispatch_effect(rt, cbs, user, DIV_STORY_EFFECT_RESURRECT, act->arg0, 0)) return false;
             } else if (cbs->on_resurrect) cbs->on_resurrect(user, act->arg0);
         }
+    } else if (ci_eq(nm, "StartTimer")) {
+        float seconds = act->has_iarg && act->iarg > 0 ? (float)act->iarg * 0.001f : 1.0f;
+        (void)div_story_runtime_start_timer(rt, act->arg0, seconds);
+    } else if (cbs) {
+        int32_t amount = act->has_iarg ? act->iarg : 0;
+        if (ci_eq(nm, "GiveItem") || ci_eq(nm, "ItemToInventory") || ci_eq(nm, "CreateItemInInventory")) {
+            if (cbs->on_give_item && act->arg0[0] && act->arg1[0])
+                cbs->on_give_item(user, act->arg0, act->arg1, act->has_iarg ? amount : 1);
+        } else if (ci_eq(nm, "TakeItem") || ci_eq(nm, "RemoveItem")) {
+            if (cbs->on_take_item && act->arg0[0] && act->arg1[0])
+                cbs->on_take_item(user, act->arg0, act->arg1, act->has_iarg ? amount : 1);
+        } else if (ci_eq(nm, "AddExperience") || ci_eq(nm, "GiveExperience")) {
+            if (cbs->on_add_xp) cbs->on_add_xp(user, amount);
+        } else if (ci_eq(nm, "AddGold") || ci_eq(nm, "RemoveGold")) {
+            if (!act->has_iarg) amount = 10;
+            if (ci_eq(nm, "RemoveGold") && amount > 0) amount = -amount;
+            if (cbs->on_add_gold) cbs->on_add_gold(user, amount);
+        } else if (ci_eq(nm, "Lock") || ci_eq(nm, "Unlock")) {
+            if (cbs->on_lock_door && act->arg0[0]) cbs->on_lock_door(user, act->arg0, ci_eq(nm, "Lock"));
+        } else if (ci_eq(nm, "Close")) {
+            if (cbs->on_close_door && act->arg0[0]) cbs->on_close_door(user, act->arg0);
+        } else if (ci_eq(nm, "Kill") || ci_eq(nm, "CharacterDie")) {
+            if (cbs->on_kill_actor && act->arg0[0]) cbs->on_kill_actor(user, act->arg0);
+        } else if (ci_eq(nm, "CharacterMoveTo") || ci_eq(nm, "MoveTo") || ci_eq(nm, "WalkTo")) {
+            if (cbs->on_move_actor && act->arg0[0] && act->arg1[0]) cbs->on_move_actor(user, act->arg0, act->arg1);
+        } else if (ci_eq(nm, "DestroyObject") || ci_eq(nm, "RemoveObject")) {
+            if (cbs->on_destroy_object && act->arg0[0]) cbs->on_destroy_object(user, act->arg0);
+        } else if (ci_eq(nm, "PlaySound")) {
+            if (cbs->on_play_sound && act->arg0[0]) cbs->on_play_sound(user, act->arg0);
+        } else if (ci_eq(nm, "PlayMovie")) {
+            if (cbs->on_play_movie && act->arg0[0]) cbs->on_play_movie(user, act->arg0);
+        } else if (ci_eq(nm, "AddToParty") || ci_eq(nm, "RemoveFromParty")) {
+            if (cbs->on_party_change && act->arg0[0]) cbs->on_party_change(user, act->arg0, ci_eq(nm, "AddToParty"));
+        } else if (ci_eq(nm, "SetReputation") || ci_eq(nm, "AddReputation")) {
+            if (cbs->on_set_reputation) cbs->on_set_reputation(user, amount, ci_eq(nm, "AddReputation"));
+        } else if (ci_eq(nm, "OpenTrade") || ci_eq(nm, "StartTrade")) {
+            if (cbs->on_open_trade && act->arg0[0]) cbs->on_open_trade(user, act->arg0);
+        } else if (ci_eq(nm, "ChangeMap") || ci_eq(nm, "LoadMap")) {
+            if (cbs->on_change_map && act->has_iarg && amount >= 0) cbs->on_change_map(user, (uint32_t)amount);
+        } else if (ci_eq(nm, "SetHitpoints")) {
+            if (cbs->on_set_hp && act->arg0[0] && act->has_iarg) cbs->on_set_hp(user, act->arg0, amount);
+        } else if (ci_eq(nm, "SetAlignmentRelation") || ci_eq(nm, "SetEnemy")) {
+            if (cbs->on_set_enemy && act->arg0[0]) cbs->on_set_enemy(user, act->arg0, act->arg1);
+        }
     }
     if (cbs && cbs->on_rete_action) cbs->on_rete_action(user, nm);
     return true;
@@ -1931,7 +2113,8 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
     if (ev == DIV_OSI_EV_NEW_HOUR && (!subject || !subject[0])) subject = "ENGINE_GAME";
     static const char *const k_ev_names[] = {
         "", "NpcKilled", "DialogStarted", "DialogEnded", "ItemAdded",
-        "RegionEntered", "GlobalFlagSet", "ObjectUsed", "Teleport", "NewHour", "StoryStarts"
+        "RegionEntered", "GlobalFlagSet", "ObjectUsed", "Teleport", "NewHour", "StoryStarts",
+        "RegionLeft", "TimerFinished"
     };
     const char *ev_name = ((uint32_t)ev < sizeof(k_ev_names) / sizeof(k_ev_names[0])) ? k_ev_names[(uint32_t)ev] : "";
     bool run_rete = (rt->has_story_db && ev_name[0] != '\0');
@@ -2131,6 +2314,49 @@ uint32_t div_story_runtime_fire_event(div_story_runtime_t *rt, div_osiris_engine
     step(rt);
     rt->events_dispatched += fired + 1u;
     return fired;
+}
+
+bool div_story_runtime_start_timer(div_story_runtime_t *rt, const char *name, float seconds)
+{
+    if (!rt || !name || !*name || !isfinite(seconds) || seconds <= 0.0f) return false;
+    size_t len = strlen(name);
+    if (len >= sizeof(rt->timers[0].name)) return false;
+    div_story_timer_t *slot = NULL;
+    for (uint32_t i = 0; i < DIV_STORY_MAX_TIMERS; ++i) {
+        div_story_timer_t *timer = &rt->timers[i];
+        if (timer->active && ci_eq(timer->name, name)) {
+            slot = timer;
+            break;
+        }
+        if (!timer->active && !slot) slot = timer;
+    }
+    if (!slot) return false;
+    memmove(slot->name, name, len + 1u);
+    slot->remaining = seconds;
+    slot->active = true;
+    return true;
+}
+
+uint32_t div_story_runtime_tick_timers(div_story_runtime_t *rt, float dt, const div_story_callbacks_t *cbs, void *user)
+{
+    if (!rt || !isfinite(dt) || dt <= 0.0f) return 0u;
+    char expired[DIV_STORY_MAX_TIMERS][sizeof(rt->timers[0].name)];
+    uint32_t count = 0u;
+    /* Finish the tick before callbacks can start or restart timers. */
+    for (uint32_t i = 0; i < DIV_STORY_MAX_TIMERS; ++i) {
+        div_story_timer_t *timer = &rt->timers[i];
+        if (!timer->active) continue;
+        if (timer->remaining > dt) {
+            timer->remaining -= (double)dt;
+        } else {
+            memcpy(expired[count++], timer->name, sizeof(timer->name));
+            timer->remaining = 0.0f;
+            timer->active = false;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        (void)div_story_runtime_fire_event(rt, DIV_OSI_EV_TIMER_FINISHED, expired[i], 0, 0, cbs, user);
+    return count;
 }
 
 bool div_story_runtime_set_alias(div_story_runtime_t *rt, uint32_t map_id, uint32_t entity_id, uint64_t world_instance_id, uint32_t npc_index, const char *osiris_name)
