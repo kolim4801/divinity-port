@@ -2780,25 +2780,82 @@ static div_osi_query_res_t rel_pull_hint_through_adapter(const osi_rel_ctx_t *ct
     return DIV_OSI_Q_TRUE;
 }
 
+static int rel_adapter_col0_math_state(const div_osiris_story_db_t *db, uint32_t adapter_id)
+{
+    if (!rel_adapter_valid(db, adapter_id)) return -1;
+    const div_osiris_adapter_t *a = &db->adapters[adapter_id - 1u];
+    for (uint32_t i = 0u; i < a->const_count; ++i) {
+        const div_osiris_adapter_const_t *c = &db->adapter_consts[a->const_offset + i];
+        if (c->col == 0u) {
+            return (c->val.kind == DIV_OSI_VAL_STR &&
+                    osi_ci_eq(story_action_str(db, c->val.str_off), "FUNCTION_Math")) ? 1 : 0;
+        }
+    }
+    return -1;
+}
+
+static uint32_t rel_math_builtin_cols(const char *name)
+{
+    if (osi_ci_eq(name, "IntegerSum") || osi_ci_eq(name, "IntegerSubtract") ||
+        osi_ci_eq(name, "IntegerProduct") || osi_ci_eq(name, "IntegerDivide") ||
+        osi_ci_eq(name, "IntegerModulo") || osi_ci_eq(name, "IntegerMin") ||
+        osi_ci_eq(name, "IntegerMax") || osi_ci_eq(name, "RealSum") ||
+        osi_ci_eq(name, "RealSubtract") || osi_ci_eq(name, "RealProduct") ||
+        osi_ci_eq(name, "RealDivide") || osi_ci_eq(name, "RealMin") ||
+        osi_ci_eq(name, "RealMax")) return 3u;
+    if (osi_ci_eq(name, "IntegerToReal") || osi_ci_eq(name, "Real") ||
+        osi_ci_eq(name, "RealToInteger") || osi_ci_eq(name, "Integer") ||
+        osi_ci_eq(name, "Random")) return 2u;
+    return 0u;
+}
+
 static uint32_t rel_node_static_mask(const div_osiris_story_db_t *db, uint32_t node_id,
-                                     uint32_t adapter_id, bool *out_ok)
+                                     uint32_t adapter_id, uint32_t peer_adapter_id,
+                                     const osi_row_t *hint, uint32_t depth, bool *out_ok)
 {
     if (adapter_id) {
         *out_ok = rel_adapter_valid(db, adapter_id);
         return *out_ok ? rel_adapter_out_mask(db, adapter_id) : 0u;
     }
+    if (depth > DIV_OSI_REL_MAX_DEPTH) { *out_ok = false; return 0u; }
     if (node_id >= 1u && node_id <= db->parsed_rete_count) {
         const div_osiris_rete_node_t *n = &db->rete_graph[node_id - 1u];
-        if (n->id == node_id && (n->node_type == 1u || n->node_type == 2u)) {
-            if (n->arity_kind == 1u) { *out_ok = true; return 0u; }
-            if (n->node_arity > 0u && n->node_arity <= DIV_OSI_BAG_MAX_COLS) {
-                *out_ok = true;
-                return rel_dense_mask(n->node_arity);
-            }
-            if (n->node_type == 1u && n->ref >= 1u && n->ref <= db->init_db_count && db->init_dbs &&
-                db->init_dbs[n->ref - 1u].id == n->ref && db->init_dbs[n->ref - 1u].arity <= DIV_OSI_BAG_MAX_COLS) {
-                *out_ok = true;
-                return rel_dense_mask(db->init_dbs[n->ref - 1u].arity);
+        if (n->id == node_id) {
+            if (n->node_type == 1u || n->node_type == 2u) {
+                if (n->arity_kind == 1u) { *out_ok = true; return 0u; }
+                if (n->node_arity > 0u && n->node_arity <= DIV_OSI_BAG_MAX_COLS) {
+                    *out_ok = true;
+                    return rel_dense_mask(n->node_arity);
+                }
+                if (n->node_type == 1u && n->ref >= 1u && n->ref <= db->init_db_count && db->init_dbs &&
+                    db->init_dbs[n->ref - 1u].id == n->ref && db->init_dbs[n->ref - 1u].arity <= DIV_OSI_BAG_MAX_COLS) {
+                    *out_ok = true;
+                    return rel_dense_mask(db->init_dbs[n->ref - 1u].arity);
+                }
+            } else if (n->node_type == 3u) {
+                uint32_t cols = rel_math_builtin_cols(n->name);
+                if (cols > 0u) {
+                    int state = rel_adapter_col0_math_state(db, peer_adapter_id);
+                    if (state >= 0) {
+                        *out_ok = true;
+                        return rel_dense_mask(cols + (uint32_t)state);
+                    }
+                    if (hint && (hint->present_mask & 1u)) {
+                        bool math_tag = (hint->cols[0].kind == DIV_OSI_VAL_STR &&
+                                         osi_ci_eq(hint->cols[0].str, "FUNCTION_Math"));
+                        *out_ok = true;
+                        return rel_dense_mask(cols + (math_tag ? 1u : 0u));
+                    }
+                }
+            } else if (n->node_type == 5u || n->node_type == 6u) {
+                bool l_ok = false;
+                uint32_t lm = rel_node_static_mask(db, n->left_id, n->left_adapter_id, 0u, NULL, depth + 1u, &l_ok);
+                if (l_ok) { *out_ok = true; return rel_compact_mask(lm); }
+            } else if (n->node_type == 4u) {
+                bool l_ok = false, r_ok = false;
+                uint32_t lm = rel_node_static_mask(db, n->left_id, n->left_adapter_id, n->right_adapter_id, NULL, depth + 1u, &l_ok);
+                uint32_t rm = rel_node_static_mask(db, n->right_id, n->right_adapter_id, n->left_adapter_id, NULL, depth + 1u, &r_ok);
+                if (l_ok && r_ok) { *out_ok = true; return rel_compact_mask(lm | rm); }
             }
         }
     }
@@ -2835,19 +2892,6 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
     uint32_t *buckets = NULL, *next = NULL;
     div_osi_query_res_t status = DIV_OSI_Q_UNKNOWN;
     osi_row_t uncomp_hint = {0};
-    if (hint && hint->present_mask) {
-        if (!n->left_adapter_id && (n->node_type == 5u || !n->right_adapter_id)) uncomp_hint = *hint;
-        else if (n->node_type == 5u) {
-            rel_uncompact_hint_by_mask(&uncomp_hint, hint, rel_adapter_out_mask(db, n->left_adapter_id));
-        } else {
-            bool l_ok, r_ok;
-            uint32_t lm = rel_node_static_mask(db, n->left_id, n->left_adapter_id, &l_ok);
-            uint32_t rm = rel_node_static_mask(db, n->right_id, n->right_adapter_id, &r_ok);
-            if (l_ok && r_ok) rel_uncompact_hint_by_mask(&uncomp_hint, hint, lm | rm);
-        }
-    }
-    const osi_row_t *join_hint = uncomp_hint.present_mask ? &uncomp_hint : NULL;
-    const osi_row_t *rhs_join_hint = (n->node_type == 4u) ? join_hint : NULL;
     bool left_valid = n->left_id >= 1u && n->left_id <= db->parsed_rete_count &&
         db->rete_graph[n->left_id - 1u].id == n->left_id;
     bool left_is_db = left_valid && db->rete_graph[n->left_id - 1u].node_type == 1u;
@@ -2859,6 +2903,31 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
     bool right_is_random = builtin && osi_ci_eq(db->rete_graph[n->right_id - 1u].name, "Random");
     bool right_is_db = right_valid && db->rete_graph[n->right_id - 1u].node_type == 1u;
     bool right_is_ev = right_valid && db->rete_graph[n->right_id - 1u].node_type == 2u;
+    if (hint && hint->present_mask) {
+        if (!n->left_adapter_id && (n->node_type == 5u || !n->right_adapter_id)) uncomp_hint = *hint;
+        else if (n->node_type == 5u) {
+            if (rel_adapter_valid(db, n->left_adapter_id))
+                rel_uncompact_hint_by_mask(&uncomp_hint, hint, rel_adapter_out_mask(db, n->left_adapter_id));
+        } else {
+            bool l_ok = false, r_ok = false;
+            uint32_t lm = rel_node_static_mask(db, n->left_id, n->left_adapter_id, n->right_adapter_id, hint, 0u, &l_ok);
+            uint32_t rm = rel_node_static_mask(db, n->right_id, n->right_adapter_id, n->left_adapter_id, hint, 0u, &r_ok);
+            if (l_ok && r_ok) {
+                uint32_t mask = lm | rm;
+                if ((mask & (mask + 1u)) == 0u &&
+                    ((!n->left_adapter_id && left_is_builtin) || (!n->right_adapter_id && builtin))) {
+                    uncomp_hint = *hint;
+                } else {
+                    rel_uncompact_hint_by_mask(&uncomp_hint, hint, mask);
+                }
+            } else if (!(n->left_adapter_id && !l_ok) && !(n->right_adapter_id && !r_ok)) {
+                uint32_t known = (l_ok ? lm : 0u) | (r_ok ? rm : 0u);
+                if ((known & (known + 1u)) == 0u) uncomp_hint = *hint;
+            }
+        }
+    }
+    const osi_row_t *join_hint = uncomp_hint.present_mask ? &uncomp_hint : NULL;
+    const osi_row_t *rhs_join_hint = (n->node_type == 4u) ? join_hint : NULL;
     bool deferred_left_random = false;
     if (left_is_db) {
         status = rel_eval_db_filtered(ctx, &db->rete_graph[n->left_id - 1u], n->left_adapter_id, join_hint, 0u, 0u, left_mode, &left);
@@ -2970,6 +3039,28 @@ static div_osi_query_res_t rel_eval_join_pair(const osi_rel_ctx_t *ctx,
         if ((ctx->overflow && *ctx->overflow) || status == DIV_OSI_Q_FALSE) goto done;
         if (status == DIV_OSI_Q_UNKNOWN && !bag_has_unk(&left)) left.partial = true;
         left_mask = rel_bag_schema_mask(db, n->left_adapter_id, &left, &left_has_mask);
+    }
+
+    uint32_t r_math_cols = (n->node_type == 4u && !rhs_join_hint && hint && hint->present_mask &&
+                           r_is_builtin && !r_ad && left_has_mask)
+        ? rel_math_builtin_cols(db->rete_graph[r_id - 1u].name) : 0u;
+    if (r_math_cols > 0u) {
+        uint32_t math_mask = 0u;
+        for (uint32_t k = 0u; k < left.count; ++k) {
+            const osi_val_t *c0 = (left.rows[k].present_mask & 1u) ? &left.rows[k].cols[0]
+                : ((hint->present_mask & 1u) ? &hint->cols[0] : NULL);
+            bool tagged = c0 && c0->kind == DIV_OSI_VAL_STR && osi_ci_eq(c0->str, "FUNCTION_Math");
+            math_mask |= rel_dense_mask(r_math_cols + (tagged ? 1u : 0u));
+        }
+        if (!math_mask && (hint->present_mask & 1u)) {
+            bool tagged = hint->cols[0].kind == DIV_OSI_VAL_STR &&
+                          osi_ci_eq(hint->cols[0].str, "FUNCTION_Math");
+            math_mask = rel_dense_mask(r_math_cols + (tagged ? 1u : 0u));
+        }
+        if (math_mask) {
+            rel_uncompact_hint_by_mask(&uncomp_hint, hint, left_mask | math_mask);
+            rhs_join_hint = uncomp_hint.present_mask ? &uncomp_hint : NULL;
+        }
     }
 
     if (r_is_db && left.count > 1u && !r_db_materialized) {
